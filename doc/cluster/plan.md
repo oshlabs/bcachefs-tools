@@ -60,8 +60,11 @@ whose maintainer does not know it exists.
 - **Upstream waits.** Decided: nothing is raised with the maintainer until
   the [proof of concept](#the-proof-of-concept) works. The series is kept
   in a shape that can be shown then.
-- **The specification** of the group protocol, in Quint, model checked
-  ([verification.md](verification.md)).
+- **The specification** of the group protocol, in Quint
+  ([verification.md](verification.md)). Done but for backfill and the
+  trimming of the log, which are to be added before phase 2. It is in
+  `cluster/spec`, and what it changed is in [protocol.md](protocol.md):
+  the minimum now governs the commit, and with it reads below the minimum.
 - **Three spikes**, on throwaway branches, each written up in the notes
   with a verdict on the assumptions it tested:
   1. *A third data btree, end to end.* Declare `object_data`, write extents

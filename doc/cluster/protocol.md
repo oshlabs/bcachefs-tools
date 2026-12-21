@@ -2,8 +2,10 @@
 
 Status: *proposed*. Before any of it is coded it is written as a
 specification and model checked; see [verification.md](verification.md).
-The rules are numbered so that the specification, the simulator's checkers
-and the code can refer to them.
+The leases (2.3) and the group protocol (3 to 5) have been, and the rules
+below are as that left them; what the models still leave out is listed
+there. The rules are numbered so that the specification, the simulator's
+checkers and the code can refer to them.
 
 ## 1. Model
 
@@ -67,20 +69,27 @@ cannot reach has stopped serving.
   that it is still leader, by a round with a quorum of voters that it
   started after the heartbeat arrived. One round serves every heartbeat
   waiting for it. The acknowledgement carries the current epoch and the map
-  deltas the node lacks.
+  deltas the node lacks. Only a node that the map says is up is
+  acknowledged: one that is down is marked up first, and the deltas show it
+  what it lost.
 - **L3.** A node that receives the acknowledgement of a heartbeat it sent
   at its time *t* first applies the deltas, and then holds a lease until
   *t + D*.
 - **L4.** The leader marks a node down no earlier than
   *W = D (1 + rho) / (1 - rho)* plus a margin after the arrival of the last
   heartbeat it acknowledged. A new leader marks no node down during its
-  first *W*.
+  first *W*. From the moment a leader proposes to mark a node down until
+  that command is applied, it acknowledges no heartbeat of the node, and a
+  new leader acknowledges none before it has applied every command it
+  inherited.
 
 *Claim A.* When the map says a node is down, that node holds no lease. The
 node's lease runs from its send time, which is before the leader's receive
 time, and *W* covers the worst case of both clocks. A lease granted by a
-deposed leader is covered too: by L2 its confirming round ended before the
-new leader was elected, and the new leader waits *W* from its election.
+deposed leader is covered too: by L2 the heartbeat reached it before the
+new leader was elected, and the new leader waits *W* from its election. A
+command that marks a node down may be committed by a later leader than the
+one that proposed it; by L4 neither grants the node a lease in between.
 
 *Claim B.* A node whose heartbeat reports applied epoch *E* holds no role it
 lost in an epoch up to *E*. This is L3: the lease is only extended after
@@ -163,14 +172,18 @@ or a reference to payload stored beside it.
   first one appended. If an entry it holds has the same *seq* as an
   appended one and another epoch, it removes that entry and everything
   after it, then appends. It never removes an entry at or below the commit
-  point it knows.
+  point it knows; no append of a correct primary asks for that (I3).
 - **G3.** A replica acknowledges entries only when they and their payload
-  are durable.
+  are durable. The acknowledgement names the last entry the replica has
+  compared with the log of the primary of its epoch. That is not the end of
+  its own log, which may still carry a tail that an earlier primary left.
 - **G4.** The commit point is the highest *seq* that is durable on the
   primary, on every member of *S*, and on every learner whose promotion the
-  primary has proposed. It never moves back.
+  primary has proposed. It never moves back, and it does not move while
+  *S* is smaller than the pool's minimum (3.5).
 - **G5.** A replica applies entries in order, and only up to the commit
-  point.
+  point. It does not apply an entry to data that already reflects it: a
+  fetch may have brought part of an object ahead of the log (4.3).
 - **G6.** The primary replies to a client only after the entry is
   committed.
 - **G7.** A replica that has learned a newer epoch of a group acknowledges
@@ -184,9 +197,9 @@ drops the tail and nothing has to be undone.
 
 1. The client sends the operation to the primary, with a request id.
 2. The primary checks the request id against recent entries (3.7), the
-   operation's precondition against the object, and that *S* is not smaller
-   than the pool's minimum. It appends an entry (G1) and sends it to *S* and
-   to the learners.
+   operation's precondition against the object as the entries already in
+   its log leave it, and that *S* is not smaller than the pool's minimum.
+   It appends an entry (G1) and sends it to *S* and to the learners.
 3. Each replica makes the entry durable and acknowledges (G3). The primary
    does the same on its own store, in parallel.
 4. When G4 covers the entry it is committed, and the primary replies. It
@@ -213,11 +226,17 @@ at other replicas are not in the first version.
   the answer is in the map. The authority also removes a node from the
   in-sync sets when it marks the node down. The last member of *S* is never
   removed, whatever its state. A removed member stays a replica, as a
-  learner.
+  learner. When a node is marked down, every group it is a replica of gets
+  a new epoch, also where it is a learner or the last member, so that a
+  promotion proposed before lapses.
 - **Promote.** When a learner's log matches the primary's up to the commit
   point and the learner knows exactly what it is missing (4.1), the primary
-  proposes to promote it. From the proposal on, the primary counts the
-  learner in G4. If the proposal is refused, it stops counting it.
+  proposes to promote it. A primary that has not finished starting (3.6)
+  may know a lower commit point than the primary before it reached; until
+  it has, the learner must hold its whole log. From the proposal on, the
+  primary counts the learner in G4. The authority promotes no learner that
+  is down. A proposal lapses when the group's epoch changes, and only then
+  does the primary stop counting the learner.
 - **Change of primary.** Planned: P2. On failure: when the authority marks
   the primary down it names another member of *S* in the same epoch,
   preferring one that is complete (4.1).
@@ -226,13 +245,18 @@ at other replicas are not in the first version.
   every acknowledged write. An operator who knows the node is gone for good
   can force a learner in, accepting the loss.
 - **Below the minimum.** A group whose *S* is smaller than the pool's
-  minimum refuses writes. It still serves reads.
+  minimum commits nothing (G4), so that no entry is committed, answered or
+  read with fewer copies than the minimum. It refuses writes. It serves
+  reads only if its primary had nothing left to commit when it started
+  (3.6).
 
 ### 3.6 Starting as primary
 
 - **G8.** A new primary keeps its whole log. Before it serves, it makes the
   log of every member of *S* match its own (G2), commits every entry in it
-  (G4), and applies them.
+  (G4), and applies them. Every change of a group's configuration starts
+  its primary again in this way, also one that leaves the primary where it
+  was: a role belongs to one epoch (P1).
 
 In order:
 
@@ -242,7 +266,7 @@ In order:
    as in 3.5.
 3. Commit and apply the whole log. An entry whose fate was unknown is
    thereby committed; the client that sent it gets its answer when it
-   retries (3.7).
+   retries (3.7). Below the minimum (3.5) the primary waits here.
 4. Rebuild the table of recent request ids from the log.
 5. Serve.
 
@@ -311,6 +335,16 @@ up, it can be promoted, and it fetches the missing pieces at their current
 version from the primary or from any complete member. A short outage costs
 exactly what changed during it: for a blob the ranges written, for a map
 the keys written.
+
+Only entries that the primary has applied travel without their payload,
+and only to a learner. An entry that is not committed yet always carries
+it: G4 counts every replica that acknowledged the entry as holding the
+data.
+
+A fetched piece comes with the id of the last entry it reflects. The
+replica takes it only if that is not older than the last entry it has
+itself applied to the piece, and it keeps the id until its log has passed
+it: entries up to there are not applied to the piece again (G5).
 
 ### 4.4 Backfill
 
@@ -398,12 +432,16 @@ For the specification and the simulator's checkers.
 - **I6.** A request id takes effect at most once within the window.
 - **I7.** An in-sync set is never empty, and a new primary was in sync in
   the configuration before.
-- **I8.** A replica holds every object at the version its log gives it,
-  except those in its missing set.
+- **I8.** A replica holds every object at the version its log gives it, or
+  at a later committed one, except those in its missing set.
 - **I9.** A replica never returns data from its missing set.
 - **I10.** Map epochs only increase, and every group change was made
   against the epoch it replaced.
 - **I11.** A placement step does not lower the number of in-sync copies.
+- **I12.** When an entry is committed, at least the pool's minimum number
+  of replicas hold it durably, with its payload.
+- **I13.** An in-sync set of more than one member holds no node that the
+  map says is down.
 
 ## 8. Messages
 
@@ -413,7 +451,7 @@ For the specification and the simulator's checkers.
 | Heartbeat, acknowledgement | node, leader | L1 to L3. |
 | Map request, deltas | anyone | Catch up on the map. |
 | Request, reply | client, primary | An operation; its result, or "not the primary" with a newer epoch. |
-| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; the durable end of the log. |
+| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3). |
 | Log position, missing set | primary, replica | Starting as primary (3.6); reports of new damage (4.5). |
 | Log tail | primary, learner | Entries without payload (4.3). |
 | Scan records | primary, learner | Names and versions in hash order (4.4). |
@@ -438,7 +476,7 @@ Defaults to start the simulation with; none is settled.
 | Down to out | 10 min | Before a down store's replicas are rebuilt elsewhere. |
 | Log retention | 10 000 entries or 1 h per group | For recovery from the log and for request ids. |
 | Groups per pool | 256 | Fixed at creation in the first version. |
-| Minimum in-sync copies | 1 of 2, 2 of 3 | Below it a group refuses writes. |
+| Minimum in-sync copies | 1 of 2, 2 of 3 | Below it a group commits nothing. |
 
 ## 10. Open points
 
@@ -452,6 +490,10 @@ Defaults to start the simulation with; none is settled.
   more in the map as nodes go down can narrow this.
 - **Reads at other replicas.** Blobs that are never rewritten, as S3 data
   is, could be read from any complete replica.
+- **Reads below the minimum.** A primary that also led the configuration
+  before, in the same incarnation, knows the group's commit point and could
+  go on answering reads while its own entries wait. The first version does
+  not.
 - **Transactions across objects.** Not needed by S3 or the block device. A
   POSIX front end will want them, at least within a group.
 - **Pauses.** A node that is stopped and resumed (a stalled virtual machine)
