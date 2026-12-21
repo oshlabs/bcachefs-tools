@@ -32,3 +32,7 @@ indent_size = 4
 [*.sh]
 indent_size = 4
 indent_style = space
+
+[*.qnt]
+indent_size = 2
+indent_style = space

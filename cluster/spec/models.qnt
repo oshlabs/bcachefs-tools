@@ -1,0 +1,207 @@
+// -*- mode: Bluespec; -*-
+
+// The bounds the models are checked in.
+
+/// Three replicas of one group, in sync from the start.
+module three {
+  import group(
+    Nodes = Set("a", "b", "c"),
+    Groups = Set("g"),
+    Reqs = Set("w1", "w2", "p1"),
+    ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
+    Partial = Set("p1"),
+    InitInSync = Set("a", "b", "c"),
+    InitPrimary = "a",
+    Replicas = 3,
+    MinInSync = 2,
+    MaxEpoch = 12,
+    LeaseForWrites = true,
+    Flaws = Set()
+  ).* from "./group"
+
+  def at(n: str): Replica = replicas.get((n, "g"))
+
+  /// 3.3: a write, from the request to the answer.
+  run writeTest =
+    init
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .then(flush("a", "g"))
+      .then(sendFrom("a", "g", "b", 0, false))
+      .then(sendFrom("a", "g", "c", 0, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .expect(at("a").commit == 0)
+      .then(deliver("c", "g"))
+      .then(hear("c", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(reply("a", "g", "w1"))
+      .expect(ghost.replied == Set(("g", "w1")) and ghost.fewest == 3)
+      .expect(at("a").data.get("x") == [1])
+
+  /// 2.4 and G2: a primary dies with an entry it had sent but not flushed.
+  /// The next primary never saw it, and the replica that holds it drops it.
+  run lostTail =
+    init
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .then(sendFrom("a", "g", "b", 0, false))
+      .then(deliver("b", "g"))
+      .then(crash("a"))
+      .expect(at("a").log == [] and at("b").log == [{ epoch: 0, req: "w1" }])
+      .then(markDownTo("a", Map("g" -> "c")))
+      .expect(cfgNow("g").primary == "c" and cfgNow("g").insync == Set("b", "c"))
+      .then(heartbeat("c"))
+      .then(serve("c", "g"))
+      .then(heartbeat("b"))
+      .then(write("c", "g", "w2"))
+      .then(flush("c", "g"))
+      .then(sendFrom("c", "g", "b", 0, false))
+      .then(deliver("b", "g"))
+      .expect(at("b").log == [{ epoch: 1, req: "w2" }])
+      .then(hear("b", "g"))
+      .then(commit("c", "g"))
+      .then(apply("c", "g"))
+
+  run lostTailTest =
+    lostTail.expect(ghost.committed.get("g") == [{ epoch: 1, req: "w2" }] and ghost.fewest == 2)
+
+  /// 4.3 and 3.5: the node returns, gets the log without the payload, is
+  /// promoted, and fetches what it lacks.
+  run recoverTest =
+    lostTail
+      .then(restartTo("a", Map("g" -> "a")))
+      .then(markUp("a"))
+      .then(heartbeat("a"))
+      .then(sendFrom("c", "g", "a", 0, true))
+      .then(deliver("a", "g"))
+      .expect(at("a").log == at("c").log and at("a").nopay == Set(1))
+      .then(hear("a", "g"))
+      .then(propose("c", "g", "a"))
+      .then(promote)
+      .expect(cfgNow("g").insync == Set("a", "b", "c"))
+      .then(apply("a", "g"))
+      .expect(at("a").missing == Set("y"))
+      .then(fetch("a", "g", "y", "c"))
+      .expect(at("a").missing == Set() and at("a").data.get("y") == [1])
+}
+
+/// Two nodes, of which one is enough to write.
+module two {
+  import group(
+    Nodes = Set("a", "b"),
+    Groups = Set("g"),
+    Reqs = Set("w1", "w2", "p1"),
+    ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
+    Partial = Set("p1"),
+    InitInSync = Set("a", "b"),
+    InitPrimary = "a",
+    Replicas = 2,
+    MinInSync = 1,
+    MaxEpoch = 12,
+    LeaseForWrites = true,
+    Flaws = Set()
+  ).* from "./group"
+}
+
+/// One node that grows to three, and may shrink again.
+module grow {
+  import group(
+    Nodes = Set("a", "b", "c"),
+    Groups = Set("g"),
+    Reqs = Set("w1", "w2", "p1"),
+    ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
+    Partial = Set("p1"),
+    InitInSync = Set("a"),
+    InitPrimary = "a",
+    Replicas = 3,
+    MinInSync = 1,
+    MaxEpoch = 14,
+    LeaseForWrites = true,
+    Flaws = Set()
+  ).* from "./group"
+}
+
+/// Two groups on the same three nodes: they share incarnations, leases and
+/// the epochs of the map.
+module groups {
+  import group(
+    Nodes = Set("a", "b", "c"),
+    Groups = Set("g", "h"),
+    Reqs = Set("w1", "p1"),
+    ObjOf = Map("w1" -> "x", "p1" -> "x"),
+    Partial = Set("p1"),
+    InitInSync = Set("a", "b", "c"),
+    InitPrimary = "a",
+    Replicas = 3,
+    MinInSync = 2,
+    MaxEpoch = 12,
+    LeaseForWrites = true,
+    Flaws = Set()
+  ).* from "./group"
+}
+
+/// Three replicas whose primaries write without a lease: 3.8 says that
+/// acknowledged writes survive with any clocks.
+module clockless {
+  import group(
+    Nodes = Set("a", "b", "c"),
+    Groups = Set("g"),
+    Reqs = Set("w1", "w2", "p1"),
+    ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
+    Partial = Set("p1"),
+    InitInSync = Set("a", "b", "c"),
+    InitPrimary = "a",
+    Replicas = 3,
+    MinInSync = 2,
+    MaxEpoch = 12,
+    LeaseForWrites = false,
+    Flaws = Set()
+  ).* from "./group"
+}
+
+/// Two nodes, one request and two changes of the map: small enough to visit
+/// every state.
+module tiny {
+  import group(
+    Nodes = Set("a", "b"),
+    Groups = Set("g"),
+    Reqs = Set("w1"),
+    ObjOf = Map("w1" -> "x"),
+    Partial = Set(),
+    InitInSync = Set("a", "b"),
+    InitPrimary = "a",
+    Replicas = 2,
+    MinInSync = 1,
+    MaxEpoch = 2,
+    LeaseForWrites = true,
+    Flaws = Set()
+  ).* from "./group"
+}
+
+/// A clock runs at half to full speed: rho is a third, and W = 2 D.
+module leases {
+  import lease(
+    D = 3, W = 6, Slow = 1, Fast = 2, Terms = 3, Beats = 3, MaxTime = 14,
+    Flaws = Set()
+  ).* from "./lease"
+}
+
+/// The leader waits only as long as the lease lasts.
+module leasesShortWait {
+  import lease(
+    D = 3, W = 3, Slow = 1, Fast = 2, Terms = 3, Beats = 3, MaxTime = 14,
+    Flaws = Set()
+  ).* from "./lease"
+}
+
+/// The same, small enough to visit every state.
+module leasesSmall {
+  import lease(
+    D = 2, W = 4, Slow = 1, Fast = 2, Terms = 2, Beats = 2, MaxTime = 9,
+    Flaws = Set()
+  ).* from "./lease"
+}

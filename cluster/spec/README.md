@@ -1,0 +1,132 @@
+# The specification
+
+Quint models of [the protocol](../../doc/cluster/protocol.md). They are
+checked before the protocol is coded, and a change to the protocol is made
+here first. Rule and invariant numbers are the protocol's.
+
+| File | What |
+|---|---|
+| `group.qnt` | The group protocol: the map and its epochs, primaries, in-sync sets and learners, the log and its commit point, recovery from the log, missing sets. |
+| `lease.qnt` | Leases with their clocks, under a leader that changes. |
+| `models.qnt` | The bounds both are checked in, and three scenarios as tests. |
+| `check.sh` | Runs the checks. |
+
+## What is modelled
+
+- **The authority** is one sequence of maps. A command makes the next map in
+  one step, so Raft is not modelled. Every command of protocol 2.2 that
+  touches a group is there; a shrink may happen at any time, whoever asks.
+- **A lease** is, in `group.qnt`, a flag. A node gets it with a heartbeat,
+  which also brings it the current map, and loses it when its own clock says
+  so, at the latest when the authority marks the node down. That last part
+  is claim A. `lease.qnt` is where it is shown, with real time in ticks,
+  clocks that run at different rates, and a command to mark the node down
+  that is proposed by one leader and may be committed by the next.
+- **Messages** are a set that only grows. Any message may be delivered at
+  any time, and more than once; none has to be.
+- **A crash** loses what a node had not flushed, and everything it kept in
+  memory: its role, what its replicas acknowledged, the commit point beyond
+  what it applied.
+- **An object** is the list of the writes its data reflects. A write
+  replaces the object or changes part of it. A replica can lose an object
+  (4.5), receive an entry without its payload (4.3), and fetch an object
+  from another replica.
+- **Clients** are not modelled. Any request may reach a primary at any
+  time, again and again, and the primary knows the requests in its whole
+  log.
+- **What no node knows** is kept beside the state: the longest log prefix
+  any primary committed, how many nodes held each entry when it was
+  committed, and the requests that were answered. The invariants compare
+  the nodes with it.
+
+Not modelled yet: backfill and the trimming of the log (4.4), the
+operator's overrides (3.5, 2.5), splitting a group (6), the voters of the
+authority (2.5), and anything about progress. The models check safety
+only. The lease model follows a node until it is marked down, not beyond.
+
+## Invariants
+
+| Protocol | In the model | Says |
+|---|---|---|
+| I1 | `oneServes` | At most one node acts as primary of a group under a lease. |
+| I2 | `logsMatch` | Two logs that hold the same entry id are equal up to it. |
+| I3 | `committedStays`, `keepsCommitted` | What was committed is durable on every in-sync member of the group's configuration, and no append asks a replica to drop it. |
+| I4 | `appliedIsCommitted` | What a replica applied, or takes for committed, is committed. |
+| I5 | `servesAllCommitted` | The node that serves has the whole committed log committed, so a read sees every answered write. |
+| I6 | `requestOnce` | A request is in a log once. |
+| I7 | `inSyncSets` | No in-sync set is empty, and a new primary was in sync before. |
+| I8, I9 | `objectsRight` | The data a replica holds for an object outside its missing set is what the committed log gives the object. |
+| I10 | `epochsGrow` | A group's epoch is the epoch of the map that changed it. |
+| I11 | `placementKeepsCopies` | A placement step does not lower the in-sync copies. |
+| I12 | `committedIsDurable` | When an entry was committed, at least the minimum number of nodes held it with its data. |
+| I13 | `inSyncAreUp` | An in-sync set of more than one member holds no node the map says is down. |
+| G6 | `repliedIsCommitted` | An answered request is committed. |
+| Claim A | `downHasNoLease`, in `lease.qnt` | A node the map says is down holds no lease. |
+
+I5 is linearizability, which these models do not state as such. Its parts
+are here: one primary at a time (I1), which holds every committed entry
+before it serves, and a request that takes effect once (I6). The histories
+are for the simulator to check.
+
+## Flaws
+
+A model that holds proves little if its invariants could not fail. Each
+name below, put in `Flaws`, switches one rule off, and `check.sh all`
+expects the simulator to find a run that breaks an invariant. The last
+column says which it finds. Most flaws are tried in the bound `three`;
+`unflushed` and `resume` in `two`, and the three about fetching in
+`grow`, where the simulator reaches them far sooner.
+
+| Flaw | The rule it switches off | Breaks |
+|---|---|---|
+| `ack-log-end` | G3: an acknowledgement says how far the log equals the primary's, not where it ends | I3, I12 |
+| `old-epoch` | G2, G7: a replica takes appends only in the epoch it is in | I3, I12 |
+| `unflushed` | G4: the commit point is durable on the primary | I3, I4, I12 |
+| `uncounted` | 3.5: a learner counts in G4 once its promotion is proposed | I3 |
+| `commit-below` | 3.5: nothing is committed below the minimum | I12 |
+| `serve-early` | G8: a new primary commits its log before it serves | I5 |
+| `reply-early` | G6 | G6 |
+| `retry` | 3.7: a request that is in the log is not appended again | I6 |
+| `resume` | 2.4: a start gives the groups the node led a new epoch | I1, I2 |
+| `lease` | Claim A | I1 |
+| `fence` | P2 | I1 |
+| `drop-last` | 3.5: the last in-sync member stays | I7 |
+| `down-same-epoch` | 3.5: marking a node down gives its groups a new epoch | I13 |
+| `promote-down` | 3.5: a learner that is down is not promoted | I13 |
+| `stale-proposal` | 2.2: a command names the epoch it was computed against | I3, I13 |
+| `propose-early` | 3.5: a primary that is still starting proposes only a learner that holds its whole log | I3 |
+| `propose-behind` | 3.5: a learner is proposed when its log matches | I3 |
+| `strip-any` | 4.3: only applied entries travel without their payload | I12 |
+| `apply-old` | G5: an entry older than an object's data is not applied to it | I8 |
+| `fetch-old` | 4.1: a fetched copy is not older than the log here | I8 |
+| `fetch-missing` | I9 | I8 |
+| `remove-needed` | 5: an in-sync replica is removed once it is replaced | I11 |
+
+In `lease.qnt`: `unconfirmed` (L2: a leader that was replaced
+acknowledges a heartbeat that reached it afterwards), `acks-while-pending`
+(L4: a leader acknowledges a node whose mark-down is in its log),
+`hasty-leader` (L4: a new leader does not wait), and the bound
+`leasesShortWait`, where the leader waits only as long as a lease lasts.
+Each breaks claim A.
+
+## Running
+
+    npm ci
+    ./check.sh          # about two minutes on 32 cores
+    ./check.sh all      # every flaw, and Apalache: about twenty minutes
+
+Apalache needs the `java` on the path to be Java 17 or later; `JAVA_HOME`
+is not looked at. Quint fetches Apalache and its own simulator into
+`~/.quint` when they are first used.
+
+The simulator tries random runs: `calm` is the step of `group.qnt` in
+which trouble is rare enough for runs to get far, and `step` is the plain
+one, for a model checker. To look at one run:
+
+    node_modules/.bin/quint run models.qnt --main=three --step=calm \
+        --max-steps=120 --seed=0x... --verbosity=3
+
+`quint verify` checks every execution up to a number of steps with
+Apalache, or every state with `--backend=tlc`. Only `leasesSmall` is
+small enough for that to end soon; `tiny` is the bound to try the group
+model with.

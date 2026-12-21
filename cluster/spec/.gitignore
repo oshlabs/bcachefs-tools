@@ -1,0 +1,4 @@
+node_modules/
+_apalache-out/
+_flawed.qnt
+tmp/
