@@ -68,7 +68,8 @@ These are settled. Changing one means changing these documents first.
    copies on stores and never on disks.
 3. Built to merge upstream. The branch is rebased on Kent Overstreet's tree
    frequently, and ids in upstream-numbered tables are ours to renumber
-   until they are reserved.
+   until they are reserved. Upstream is approached once a proof of concept
+   works ([plan.md](plan.md#the-proof-of-concept)), not before.
 4. Userspace first. The first kernel target is a userspace daemon on a
    kernel-opened instance.
 5. The distributed logic is Sans-IO: cores take events and return actions.

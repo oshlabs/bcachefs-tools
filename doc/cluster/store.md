@@ -1,10 +1,10 @@
 # The native store
 
-Status: *proposed*. This is kernel-grade code in `fs/` and nothing here is
-to be implemented before the design is discussed. Statements about existing
-code were read at upstream commit 3be67b523 (December 2026) and name
-functions, not lines, because the tree moves fast. Read, not run: the first
-spike in [plan.md](plan.md) is there to test them.
+Status: *agreed as the basis for the work in `fs/`*. This is kernel-grade
+code: the first spike in [plan.md](plan.md) tests the design, and what it
+changes comes back here before anything is built on it. Statements about
+existing code were read at upstream commit 3be67b523 (December 2026) and
+name functions, not lines, because the tree moves fast. Read, not run.
 
 ## Principles
 

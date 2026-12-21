@@ -31,15 +31,35 @@ The protocol track (`cluster/`) has no dependency on `fs/`: it runs against
 the model store. The store track is tested against the same model. They
 meet behind the `LocalStore` trait.
 
+## The proof of concept
+
+Decided: the first goal is to see the design work end to end, before
+anyone else is asked to care about it. The proof of concept is phases 1 to
+5 and the node changes of phase 6, all in userspace:
+
+- three hosts, each with one instance that serves a local POSIX mount and
+  the cluster from the same disks;
+- S3 through the gateway;
+- the cluster grown from one node to three and shrunk again, under load;
+- a node killed and a disk pulled, under load, with no acknowledged write
+  lost and the cluster healing by itself;
+- every instance clean under fsck afterwards.
+
+Upstream is approached then, with these documents, the series and the test
+results, and whether to merge is decided again in that light. Until then
+the cost of the choice is ours: ids stay unreserved, every instance with
+the feature holds test data only, and the series is rebased onto a tree
+whose maintainer does not know it exists.
+
 ## Phase 0: groundwork
 
 - Done: the `cluster` branch on upstream master, the upstream remote, the
   notes directory.
-- Done, for discussion: these documents.
-- **Talk to upstream.** Built to merge means the maintainer has to want it,
-  and nothing has been asked yet. Three things to raise early: whether a
-  second personality in `fs/` is welcome at all; reserving ids; and the
-  small generic patches that stand on their own ([store.md](store.md)).
+- Done: these documents. [store.md](store.md) is agreed as the basis for
+  the work in `fs/`; the rest is still to be argued with.
+- **Upstream waits.** Decided: nothing is raised with the maintainer until
+  the [proof of concept](#the-proof-of-concept) works. The series is kept
+  in a shape that can be shown then.
 - **The specification** of the group protocol, model checked
   ([verification.md](verification.md)).
 - **Three spikes**, on throwaway branches, each written up in the notes
@@ -105,7 +125,8 @@ In `fs/`, so: design discussed first, then small patches, each building and
 passing the tests by itself. In this order:
 
 1. The patches that stand on their own (promote's btree, the lists that
-   should go by flag). These can go upstream at once.
+   should go by flag). They stay at the bottom of the series, ready to go
+   upstream first.
 2. The generic enablers: reconcile positions and cookies, the pool mode of
    `get_io_opts()`, the optional inode step in `extent_update()`, the write
    and read entry points.
@@ -184,8 +205,10 @@ end, multi-site.
 
 ## Risks
 
-1. **Upstream.** Acceptance is unknown and unasked. Until ids are reserved
-   no instance may hold data anyone cares about.
+1. **Upstream.** Acceptance is unknown, and by decision unasked until the
+   proof of concept works. The work may have to change shape then, or live
+   as a fork. Until ids are reserved no instance may hold data anyone cares
+   about.
 2. **Rebase load.** Upstream changes `fs/` fast, and the enablers touch its
    hottest paths: write, read, extent update, IO options.
 3. **Protocol correctness.** Answered by the specification and the
@@ -207,7 +230,7 @@ end, multi-site.
 ## Questions for now
 
 - Quint for the specification, as recommended, or TLA+?
-- When to approach upstream: now, with the standalone patches and these
-  documents, as recommended, or after the spikes?
+- Is the [proof of concept](#the-proof-of-concept) drawn at the right
+  line?
 - Scale and horizon are still assumptions: small clusters first, no fixed
   date.
