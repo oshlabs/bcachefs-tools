@@ -1,0 +1,213 @@
+# Implementation plan
+
+Status: *proposed*. Phases are ordered, not scheduled.
+
+## Shape
+
+Two tracks run side by side and meet in phase 4:
+
+```
+phase 0   groundwork: documents, specification, spikes
+              |
+      +-------+--------+
+      |                |
+phase 1  map, Raft,    phase 3  native store in fs/
+         simulator              (kernel-grade, small patches)
+      |                |
+phase 2  groups,       |
+         client        |
+      +-------+--------+
+              |
+phase 4   node daemon and CLI: one node, then three
+              |
+      +-------+--------+-----------+
+      |                |           |
+phase 5  S3       phase 6  operations   phase 7  block device
+                       |
+                  phase 8  kernel coexistence
+```
+
+The protocol track (`cluster/`) has no dependency on `fs/`: it runs against
+the model store. The store track is tested against the same model. They
+meet behind the `LocalStore` trait.
+
+## Phase 0: groundwork
+
+- Done: the `cluster` branch on upstream master, the upstream remote, the
+  notes directory.
+- Done, for discussion: these documents.
+- **Talk to upstream.** Built to merge means the maintainer has to want it,
+  and nothing has been asked yet. Three things to raise early: whether a
+  second personality in `fs/` is welcome at all; reserving ids; and the
+  small generic patches that stand on their own ([store.md](store.md)).
+- **The specification** of the group protocol, model checked
+  ([verification.md](verification.md)).
+- **Three spikes**, on throwaway branches, each written up in the notes
+  with a verdict on the assumptions it tested:
+  1. *A third data btree, end to end.* Declare `object_data`, write extents
+     through a minimal index update, read them back, let copygc and
+     reconcile move them, run fsck, pull a disk. Every site that had to
+     change is checked against the table in store.md. Also: the write
+     path's batches under a caller's index update, a wait for a journal
+     sequence number from outside the journal code, nonces under
+     encryption, and `snapshot_field` on a transactional btree.
+  2. *Sockets on the executors.* Accept, receive and send exist on the ring
+     already. Add connect, shutdown, timeouts and cancellation; exchange
+     framed messages between two processes; measure. Settle the shape of
+     the socket port in `os/`.
+  3. *The ordered map.* The burst trie against an in-memory model, with ten
+     million keys shaped like S3's: depth, fill, lookup and scan cost.
+- **Measurements**: a disk pulled under load; repair time on a filled
+  instance; where one journal limits an all-flash host.
+- **Test infrastructure.** No cargo test opens an instance today, and the
+  tree has no block device that simulates a crash or injects errors. Both
+  are needed in phase 3; decide their shape now. A device is a file
+  descriptor behind `os/linux_user/blkdev.rs`, which is where a simulated
+  one would go.
+
+Exit: the documents agreed; the specification checked; each spike's verdict
+in the notes.
+
+## Phase 1: types, wire, map, Raft, simulator
+
+- The core crate: ids and types, the wire encoding with versions.
+- The cluster map: its structure, deltas, the policy compiler, the
+  balancer.
+- Raft: election with pre-vote, replication, snapshots, single-server
+  membership changes, non-voters, leadership confirmation.
+- Leases and the node life cycle (protocol.md, section 2).
+- The simulator: virtual time, network and stores; seeds; fault schedules;
+  the map's invariants as checkers.
+
+Exit: in the simulator a cluster goes from one node to two, to three, back
+to two and to one, with crashes and partitions throughout, and the map's
+invariants hold over thousands of seeds. Two nodes with a witness fail over
+by themselves; two nodes without one need the promotion.
+
+## Phase 2: groups and the client
+
+- The model store: the `LocalStore` trait and its in-memory implementation
+  with flush, crash, dead-disk and media-error behaviour.
+- The group core: append, commit, apply; starting as primary; shrink and
+  promote; the stream; recovery from the log; backfill; missing sets;
+  damage reports.
+- The client core: targeting, resend, request ids.
+- Checkers: linearizability, the group invariants, convergence.
+- Traces from the specification replayed against the cores.
+
+Exit: linearizable through crashes, partitions and dead disks while the
+cluster grows and shrinks. A disk that dies under single local copies heals
+from peers.
+
+## Phase 3: the native store
+
+In `fs/`, so: design discussed first, then small patches, each building and
+passing the tests by itself. In this order:
+
+1. The patches that stand on their own (promote's btree, the lists that
+   should go by flag). These can go upstream at once.
+2. The generic enablers: reconcile positions and cookies, the pool mode of
+   `get_io_opts()`, the optional inode step in `extent_update()`, the write
+   and read entry points.
+3. The feature bit and the formats: btrees, key types, validation, text.
+4. The store's transactions: stage, persist, apply, read, drop a tail,
+   install.
+5. Loss: the hook in device drop and in the read path, the missing index.
+6. Accounting and the capacity cap.
+7. fsck: the passes, their errors, a test for each.
+8. kvdb support for the new keys; the differential and crash tests.
+
+Exit: differential and crash tests clean against the model; fsck clean
+after every test; copygc and reconcile move object data; a pulled disk is
+reported exactly; the module builds under ktest with the feature off and
+on.
+
+## Phase 4: node daemon and CLI
+
+- The socket port in `os/`; connections, framing, the cluster secret.
+- The node shell: timers, store calls, one executor per group shard.
+- The adapter from `LocalStore` to `fs/cluster/`.
+- `bcachefs cluster`: init, join, node, witness, status, pool, promote.
+- The POSIX side mounted through FUSE from inside the daemon.
+- Tests with real daemons on loopback.
+
+Exit: one node serving objects and a POSIX mount from the same disks; then
+three nodes on loopback surviving the simulator's faults for real; a pulled
+disk heals from peers.
+
+## Phase 5: S3 gateway MVP
+
+The gateway as in [frontends.md](frontends.md); users and buckets through
+the CLI; the pinned s3-tests subset; warp.
+
+Exit: the subset passes on three nodes with faults injected.
+
+## Phase 6: operations
+
+Adding and removing nodes and disks on a live cluster, throttled
+rebalancing, scrub and repair across replicas, the witness, rolling
+upgrades, health reporting and metrics.
+
+## Phase 7: block device
+
+Client credentials first. Then images, the lease, the ublk server, and
+after it vhost-user-blk.
+
+## Phase 8: kernel coexistence
+
+The instance opened by the kernel, its POSIX side mounted natively, the
+daemon attached through a narrow interface. Measure before deciding whether
+anything else moves in.
+
+## Phase 9: later
+
+Mutual TLS, erasure coding across hosts, indexes sharded by key range,
+group splitting, object clones, S3 versioning and lifecycle, a POSIX front
+end, multi-site.
+
+## Working method
+
+- **Branches.** `cluster` is the integration branch, on top of upstream
+  master. It is rebased at least weekly; upstream moved 81 commits in the
+  day before the branch was made, most of them in `fs/`. The `fs/` work
+  stays a tidy series so that a rebase is tractable. Spikes live on
+  throwaway branches.
+- **Ids.** Numbered per table as [store.md](store.md#ids-and-the-feature-gate)
+  says, and renumbered when a rebase collides, until upstream reserves
+  them.
+- **fs/ is kernel-grade.** Research, then design discussion, then small
+  patches. Error paths, transaction restarts and locking get the care the
+  rest of `fs/` gets.
+- **Notes** go in `.claude/`, dated. Decisions go into these documents.
+- **One node is first class** from phase 1: the same code path with an
+  in-sync set of one.
+
+## Risks
+
+1. **Upstream.** Acceptance is unknown and unasked. Until ids are reserved
+   no instance may hold data anyone cares about.
+2. **Rebase load.** Upstream changes `fs/` fast, and the enablers touch its
+   hottest paths: write, read, extent update, IO options.
+3. **Protocol correctness.** Answered by the specification and the
+   simulator, before real IO exists.
+4. **The store is filesystem code.** Slow, careful work; its fsck and
+   repair are ours to write.
+5. **Scarce ids.** 22 key types, 12 pass slots and 64 error ids are left
+   in the whole filesystem. The design spends 5, 3 and about 16.
+6. **One instance per host.** A fault of the instance is a host wide.
+7. **In sync but incomplete.** A richer replica state than Ceph's. The
+   specification has to cover it first.
+8. **Ordered maps.** A data structure of our own. Spike first.
+9. **Test infrastructure.** Crash simulation and in-test instances do not
+   exist yet.
+10. **Timing.** Reads at a primary rely on bounded clock rates and on a
+    paused node noticing the pause.
+11. **S3 breadth.** Pin the s3-tests subset early.
+
+## Questions for now
+
+- Quint for the specification, as recommended, or TLA+?
+- When to approach upstream: now, with the standalone patches and these
+  documents, as recommended, or after the spikes?
+- Scale and horizon are still assumptions: small clusters first, no fixed
+  date.

@@ -1,0 +1,459 @@
+# Protocol
+
+Status: *proposed*. Before any of it is coded it is written as a
+specification and model checked; see [verification.md](verification.md).
+The rules are numbered so that the specification, the simulator's checkers
+and the code can refer to them.
+
+## 1. Model
+
+- **Nodes** crash and restart. What a node flushed before a crash is still
+  there after it; nothing else is promised. Every start of a node daemon is
+  a new *incarnation*.
+- **The network** is asynchronous. Messages are lost, delayed, duplicated
+  and reordered. Partitions happen, also in one direction only.
+- **Clocks** are not synchronised. Each node measures an interval with a
+  relative error of at most *rho*. Clocks are used for leases only: reads at
+  a primary, and how long the authority waits before it gives up on a node.
+  The safety of writes does not depend on them.
+- **No Byzantine faults.** Authenticated peers follow the protocol. A disk
+  returns what was written or an error; bcachefs checksums turn silent
+  corruption into errors.
+
+## 2. The authority
+
+### 2.1 What it is
+
+A Raft group. Its state machine is the cluster map; a command changes the
+map and gives it the next epoch. The implementation is our own and small:
+leader election with pre-vote, log replication, snapshots (the whole map),
+membership changes one server at a time, and non-voting followers.
+
+A store node keeps its Raft state in its instance, in the cluster
+personality's state btree. A witness keeps it in a file.
+
+### 2.2 Commands
+
+| Command | Proposed by | Notes |
+|---|---|---|
+| Join a node | the new node, through any member | Assigns a node id. The node starts down and out. |
+| Register an incarnation | a node, at every start | Fences the node's earlier incarnation (2.4). |
+| Mark a node down or up | the leader, from leases | 2.3. |
+| Set a store in, draining or out | the operator; the leader when a node stays down long | Placement reacts. |
+| Change labels, addresses, weight | the operator or the node | |
+| Create, change, delete a pool | the operator | |
+| Shrink a group's in-sync set | the group's primary; the leader when it marks a node down | 3.5. |
+| Promote a learner | the group's primary | 3.5. |
+| Release and name a primary | the leader | 3.5. |
+| Add a learner, remove a replica, set local copies, set the target | the leader's balancer | Section 5. |
+| Change the voters | the leader | 2.5. |
+| Settings, feature level | the operator | |
+
+Every command about a group names the group epoch it was computed against
+and is refused if the group has changed since. The leader may put many
+group changes into one epoch, for example all the groups of a node that
+went down.
+
+### 2.3 Leases
+
+The authority decides which nodes are up. A node may act as a primary only
+while it holds a lease, so that the authority can know when a node it
+cannot reach has stopped serving.
+
+- **L1.** A node sends the leader a heartbeat every *h*. It carries the
+  node's incarnation, the map epoch the node has applied, and store
+  statistics. The node notes its own clock at each send.
+- **L2.** The leader acknowledges a heartbeat only after it has confirmed
+  that it is still leader, by a round with a quorum of voters that it
+  started after the heartbeat arrived. One round serves every heartbeat
+  waiting for it. The acknowledgement carries the current epoch and the map
+  deltas the node lacks.
+- **L3.** A node that receives the acknowledgement of a heartbeat it sent
+  at its time *t* first applies the deltas, and then holds a lease until
+  *t + D*.
+- **L4.** The leader marks a node down no earlier than
+  *W = D (1 + rho) / (1 - rho)* plus a margin after the arrival of the last
+  heartbeat it acknowledged. A new leader marks no node down during its
+  first *W*.
+
+*Claim A.* When the map says a node is down, that node holds no lease. The
+node's lease runs from its send time, which is before the leader's receive
+time, and *W* covers the worst case of both clocks. A lease granted by a
+deposed leader is covered too: by L2 its confirming round ended before the
+new leader was elected, and the new leader waits *W* from its election.
+
+*Claim B.* A node whose heartbeat reports applied epoch *E* holds no role it
+lost in an epoch up to *E*. This is L3: the lease is only extended after
+the deltas are applied.
+
+### 2.4 Node life cycle
+
+- **Join.** A node with a formatted instance and the cluster secret asks any
+  member to join. The authority assigns its id. It follows the map as a
+  non-voter from then on.
+- **Incarnation.** At every start a node registers a new incarnation. In
+  the same command every group it was primary of gets a new epoch (it may
+  be named primary again). An open of an instance is exclusive, so the old
+  incarnation is certainly gone. A node never resumes an epoch it led
+  before a restart: it has lost its unflushed log tail and could otherwise
+  give one entry id to two entries.
+- **Down and up.** By lease, 2.3. Going down changes the node's groups, 3.5.
+- **Out.** A store that stays down for long, or that the operator drains,
+  is taken out: placement moves its replicas elsewhere, if there is an
+  elsewhere.
+- **Remove.** When a drained store holds no replica and the node is not a
+  voter, it is deleted from the map. Node ids are not reused.
+
+### 2.5 Voters, two nodes and the witness
+
+The leader manages the voters by itself.
+
+| Store nodes | Voters |
+|---|---|
+| 1 | That node. |
+| 2, with a witness | Both nodes and the witness. Any one of the three may fail. |
+| 2, no witness | The first node only. The second follows without a vote. |
+| 3 or 4 | Three nodes. |
+| 5 and up | Five nodes, spread over racks. |
+
+**Two nodes without a witness.** If the second node fails, the first
+carries on by itself. If the first fails, nothing changes the map until an
+operator promotes the second with `bcachefs cluster promote`, asserting
+that the first is dead. That can lose data: the second node's copy of the
+map may be behind, and it cannot know which writes the first node accepted
+alone. The command says so and needs to be forced. The promoted node starts
+a new lineage of the map; if the old first node returns it must rejoin and
+drop what diverged. This is why the witness exists.
+
+**The witness** is `bcachefs cluster witness` on any third machine. It
+holds the map and votes. It has no store and takes no part in groups.
+
+## 3. Groups
+
+### 3.1 Configuration
+
+A group's configuration is its epoch, its primary, its in-sync set *S* and
+its learners. It changes only through the authority. A node learns it from
+the map.
+
+- **P1.** A node acts as primary of a group only in the epoch in which the
+  map names it, only in the incarnation that learned that epoch, and only
+  while it holds a lease.
+- **P2.** The authority names a new primary for a group only when the
+  previous one is fenced: marked down (Claim A), re-incarnated (2.4), or
+  seen at an epoch in which the group has no primary (Claim B). A planned
+  change of primary therefore takes two epochs: one that releases the
+  group, and, once the old primary has been seen at it, one that names the
+  new primary. The leader pushes the first to the old primary, which answers
+  with a heartbeat at once, so the gap is two round trips.
+
+From P1 and P2: at any instant at most one node serves a group. A new
+primary may therefore start as soon as it has learned its epoch.
+
+### 3.2 The log
+
+Each replica keeps the group's log. An entry has an id *(epoch, seq)*, an
+operation, the request id of the client that asked for it, and its payload
+or a reference to payload stored beside it.
+
+- **G1.** Only the primary creates entries, in its own epoch, with
+  consecutive *seq* after the last entry of its log.
+- **G2.** A replica accepts appended entries only from the primary of the
+  epoch the replica is in, and only if its log holds the entry before the
+  first one appended. If an entry it holds has the same *seq* as an
+  appended one and another epoch, it removes that entry and everything
+  after it, then appends. It never removes an entry at or below the commit
+  point it knows.
+- **G3.** A replica acknowledges entries only when they and their payload
+  are durable.
+- **G4.** The commit point is the highest *seq* that is durable on the
+  primary, on every member of *S*, and on every learner whose promotion the
+  primary has proposed. It never moves back.
+- **G5.** A replica applies entries in order, and only up to the commit
+  point.
+- **G6.** The primary replies to a client only after the entry is
+  committed.
+- **G7.** A replica that has learned a newer epoch of a group acknowledges
+  nothing appended in an older one.
+
+Applying after commit means that an entry which never commits is never
+applied anywhere. When a replica's log diverges from the primary's, G2
+drops the tail and nothing has to be undone.
+
+### 3.3 A write
+
+1. The client sends the operation to the primary, with a request id.
+2. The primary checks the request id against recent entries (3.7), the
+   operation's precondition against the object, and that *S* is not smaller
+   than the pool's minimum. It appends an entry (G1) and sends it to *S* and
+   to the learners.
+3. Each replica makes the entry durable and acknowledges (G3). The primary
+   does the same on its own store, in parallel.
+4. When G4 covers the entry it is committed, and the primary replies. It
+   applies the entry then or soon after; a reply that carries data from the
+   object waits for that.
+5. The others learn the new commit point with the next message and apply.
+
+On each replica the synchronous disk waits are the write of the payload to
+data buckets, which small writes skip by carrying their payload in the
+entry, and one journal flush ([store.md](store.md#writes)). One instance
+per host means one journal, so all the groups of a host share their
+flushes.
+
+### 3.4 A read
+
+The primary answers reads from applied state, under P1. A read of an
+object waits until every committed entry for that object is applied. Reads
+at other replicas are not in the first version.
+
+### 3.5 Changing the configuration
+
+- **Shrink.** A primary that gets no acknowledgement from a member of *S*
+  for too long asks the authority to remove it, and commits nothing until
+  the answer is in the map. The authority also removes a node from the
+  in-sync sets when it marks the node down. The last member of *S* is never
+  removed, whatever its state. A removed member stays a replica, as a
+  learner.
+- **Promote.** When a learner's log matches the primary's up to the commit
+  point and the learner knows exactly what it is missing (4.1), the primary
+  proposes to promote it. From the proposal on, the primary counts the
+  learner in G4. If the proposal is refused, it stops counting it.
+- **Change of primary.** Planned: P2. On failure: when the authority marks
+  the primary down it names another member of *S* in the same epoch,
+  preferring one that is complete (4.1).
+- **No member left.** If the only member of *S* is down, the group is
+  offline until that node returns. No other replica can be known to have
+  every acknowledged write. An operator who knows the node is gone for good
+  can force a learner in, accepting the loss.
+- **Below the minimum.** A group whose *S* is smaller than the pool's
+  minimum refuses writes. It still serves reads.
+
+### 3.6 Starting as primary
+
+- **G8.** A new primary keeps its whole log. Before it serves, it makes the
+  log of every member of *S* match its own (G2), commits every entry in it
+  (G4), and applies them.
+
+In order:
+
+1. Learn the epoch and hold a lease (P1).
+2. Ask every other member of *S* for the end of its log and for its missing
+   set. Bring each log to match. A member that does not answer is handled
+   as in 3.5.
+3. Commit and apply the whole log. An entry whose fate was unknown is
+   thereby committed; the client that sent it gets its answer when it
+   retries (3.7).
+4. Rebuild the table of recent request ids from the log.
+5. Serve.
+
+### 3.7 Request ids
+
+A client names every operation *(client id, client incarnation, number)*.
+The entry records it. The primary keeps the request ids of the entries in
+the retained part of the log, with their results, and answers a repeated
+request from the table. A client that gets no reply, or is told the node is
+not the primary, refreshes its map and sends the same request again. It
+gives up before the log's retention ends.
+
+### 3.8 Why acknowledged writes survive
+
+Let an entry be committed under epoch *e*: every member of *S(e)*
+acknowledged it while still in *e* (G3, G4, G7).
+
+- The primary of the next configuration is a member of *S(e)* (3.5), so it
+  holds the entry, and by G8 it keeps it.
+- Every other member of the next in-sync set either was in *S(e)*, holds
+  the entry, and cannot lose it, because G2 only drops entries that conflict
+  with the primary's log; or it was promoted, and then it held the log up
+  to the commit point and was counted for every commit after (3.5).
+- By induction the entry is in the log of every in-sync member of every
+  later configuration, and a primary is always one of them.
+
+An old primary cannot commit behind the back of a new one: it would need an
+acknowledgement from the new primary, which G7 refuses. This holds with any
+clocks.
+
+## 4. Completeness and recovery
+
+### 4.1 Missing sets
+
+"In sync" is about the log. Whether a replica holds every *object* is
+tracked beside it.
+
+Each replica keeps, for each group, a persistent **missing set**: the
+objects, byte ranges or map keys it does not hold at the version its log
+says they have. A replica is *complete* for an object that is not in the
+set. Entries enter the set in three ways: the log shows a change the
+replica did not receive (4.3), local data is lost (4.5), or a backfill has
+not reached the object yet (4.4).
+
+A replica never serves, and never offers to a peer, anything in its missing
+set. The primary knows every member's missing set: it collects them when it
+starts (3.6) and members report additions.
+
+A learner may be promoted when its log is caught up and its missing set is
+explicit. A replica still being backfilled does not qualify: it does not
+know what it lacks beyond its cursor.
+
+### 4.2 The stream
+
+The primary sends each replica its entries in order, and resends from the
+last acknowledged entry after a reconnect. This covers every short
+interruption.
+
+### 4.3 Recovery from the log
+
+The log is kept, without payloads, well past the point where entries are
+applied. A replica that returns with its last entry still inside that
+retained part receives the entries after it. For each it notes the object
+and the range or keys touched in its missing set. Its log is then caught
+up, it can be promoted, and it fetches the missing pieces at their current
+version from the primary or from any complete member. A short outage costs
+exactly what changed during it: for a blob the ranges written, for a map
+the keys written.
+
+### 4.4 Backfill
+
+A replica that is new, or whose last entry is older than the retained log,
+is filled by scanning. The primary walks the group in hash order and sends
+names and versions; the learner compares them with what it has, fetches
+what differs and deletes what the primary no longer has. A replica that
+returns after a long outage with most of its data intact moves only the
+difference.
+
+The scan is one ordered stream with the log entries. The learner keeps a
+persistent cursor; it applies entries for objects behind the cursor and
+skips those ahead of it, which the scan will bring at a version at least as
+new. Because the primary puts an object's scan record and that object's
+later entries in order on the stream, no update falls between the two. At
+the end of the scan the learner is complete and current, and is promoted.
+
+### 4.5 Local damage
+
+When a replica loses data it held (a disk died, or a read failed its
+checksum with no good local copy) the store records exactly which objects
+and ranges are affected, in the same transaction that records the loss; see
+[store.md](store.md#dead-disks-and-media-errors). They enter the missing
+set, the replica reports them, and it fetches them from a complete member.
+The replica stays in sync throughout: its log is whole.
+
+A dead disk is therefore many media errors at once, and takes the same
+path.
+
+- **G9.** Before the primary appends an entry that changes part of a blob,
+  every member of *S*, itself included, is complete for that blob. An entry
+  that replaces a whole object, or sets or deletes map keys, needs no such
+  step: applying it makes the replica complete for what it touches.
+
+So an acknowledged write always leaves every in-sync replica holding the
+whole object it touched.
+
+### 4.6 Unfound objects
+
+An object that is in the missing set of every in-sync member is *unfound*.
+Operations on it fail with an error of their own. It comes back when a
+replica that holds it returns; or the operator declares it lost and chooses
+between deleting it and reverting to the newest version any replica has.
+
+### 4.7 Scrub
+
+Later. bcachefs scrubs each store's data against its checksums. A cluster
+scrub compares replicas: the primary and the members exchange digests of
+names and versions over hash ranges, and of data on request.
+
+## 5. Placement changes
+
+The balancer turns a new target into single steps, each a map command:
+
+1. Add the new store as a learner.
+2. The primary fills it (4.3 or 4.4) and proposes its promotion.
+3. Once it is in sync, remove the replica it replaces, or lower a local
+   copy count.
+
+No step lowers the number of in-sync copies; only a failure does. Steps are
+throttled per store, and recovery traffic yields to client traffic.
+
+## 6. Splitting a group
+
+Designed for, not in the first version. A group is a hash range, so its two
+halves already lie apart in every store. A split is one map command: the
+group is replaced by two with the same replicas, in-sync set and primary.
+The primary puts a marker entry in the log; entries after it belong to one
+child or the other by hash, and each child continues with its own log. The
+retained part of the parent's log is read through a hash filter when a
+child recovers. Placement can then move the children apart.
+
+## 7. Invariants
+
+For the specification and the simulator's checkers.
+
+- **I1.** At any instant at most one node serves a group.
+- **I2.** Two entries with the same id are the same entry, and the logs
+  before them are equal.
+- **I3.** An entry at or below a commit point that was ever announced is in
+  the log of every in-sync member of every later configuration.
+- **I4.** Applied state is the committed prefix of the log, applied in
+  order. Nothing uncommitted is applied.
+- **I5.** The history of operations on each object is linearizable.
+- **I6.** A request id takes effect at most once within the window.
+- **I7.** An in-sync set is never empty, and a new primary was in sync in
+  the configuration before.
+- **I8.** A replica holds every object at the version its log gives it,
+  except those in its missing set.
+- **I9.** A replica never returns data from its missing set.
+- **I10.** Map epochs only increase, and every group change was made
+  against the epoch it replaced.
+- **I11.** A placement step does not lower the number of in-sync copies.
+
+## 8. Messages
+
+| Message | From, to | Content |
+|---|---|---|
+| Raft messages | voters | The authority's own replication. |
+| Heartbeat, acknowledgement | node, leader | L1 to L3. |
+| Map request, deltas | anyone | Catch up on the map. |
+| Request, reply | client, primary | An operation; its result, or "not the primary" with a newer epoch. |
+| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; the durable end of the log. |
+| Log position, missing set | primary, replica | Starting as primary (3.6); reports of new damage (4.5). |
+| Log tail | primary, learner | Entries without payload (4.3). |
+| Scan records | primary, learner | Names and versions in hash order (4.4). |
+| Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version. |
+| Admin | CLI, any node | Forwarded to the leader. |
+
+Every message carries the cluster id, the sender's node id and incarnation,
+and its map epoch. Encodings are versioned and nodes announce the range they
+speak, so that a cluster can be upgraded one node at a time.
+
+## 9. Parameters
+
+Defaults to start the simulation with; none is settled.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| *h* | 1 s | Heartbeat interval. |
+| *D* | 4 s | Lease length. |
+| *rho* | 5 % | Bound on clock rate error. |
+| *W* | about 5.5 s | Wait before a node is marked down. |
+| Slow replica | 5 s | Before a primary asks to shrink. |
+| Down to out | 10 min | Before a down store's replicas are rebuilt elsewhere. |
+| Log retention | 10 000 entries or 1 h per group | For recovery from the log and for request ids. |
+| Groups per pool | 256 | Fixed at creation in the first version. |
+| Minimum in-sync copies | 1 of 2, 2 of 3 | Below it a group refuses writes. |
+
+## 10. Open points
+
+- **Partial partitions.** A primary the authority can reach but its
+  replicas or its clients cannot. The first version lets the primary shrink
+  its set and waits for the operator otherwise. Later the authority can
+  weigh reports from the other members.
+- **Simultaneous loss of a whole in-sync set.** After a power failure the
+  map may name as last member a node that does not return, while another
+  that has all the data does. The first version needs the operator. Recording
+  more in the map as nodes go down can narrow this.
+- **Reads at other replicas.** Blobs that are never rewritten, as S3 data
+  is, could be read from any complete replica.
+- **Transactions across objects.** Not needed by S3 or the block device. A
+  POSIX front end will want them, at least within a group.
+- **Pauses.** A node that is stopped and resumed (a stalled virtual machine)
+  must see the time that passed. The lease clock has to be one that keeps
+  counting, and a reply is checked against the lease after the data is read.

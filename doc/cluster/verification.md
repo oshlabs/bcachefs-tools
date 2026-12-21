@@ -1,0 +1,98 @@
+# Verification
+
+Status: *proposed*.
+
+Evidence comes before features, and each layer has its own. One model of
+the store is shared by the store's tests and the simulator.
+
+## 1. Specification
+
+Written before the group code, checked by a model checker.
+
+- **What it covers.** The group protocol with its configuration changes,
+  recovery and missing sets (sections 3 to 5 of
+  [protocol.md](protocol.md)), over an abstract authority: an atomic
+  sequence of map changes, plus leases with their timing. Raft itself is
+  not specified again; our implementation of it is tested in the simulator.
+- **Properties.** The invariants I1 to I11.
+- **Bounds.** Three or four nodes, one or two groups, a few objects, short
+  logs, a few configuration changes, with crashes, restarts, partitions and
+  local damage as actions.
+- **Language.** Recommended: Quint. It is typed and reads much like the
+  Rust it describes; it has a simulator and a bounded model checker, and
+  translates to TLA+ for TLC's exhaustive search. Its traces can be replayed
+  against the Rust cores, which keeps the specification and the code from
+  drifting apart. The alternative is TLA+ written directly.
+- **Where.** `cluster/spec/`.
+
+## 2. Deterministic simulator
+
+The simulator runs the real cores, single-threaded, from a seed.
+
+- **Virtual time**, with a rate error per node inside the bound, and pauses.
+- **Virtual network**: delay, loss, duplication, reordering, partitions,
+  also one-way.
+- **Virtual stores**: the model `LocalStore`. Unflushed operations are lost
+  at a crash. A store has several disks, so a dead disk, a media error and a
+  slow disk are faults like any other.
+- **Workload**: random operations on blobs and maps, while nodes join,
+  drain, leave and are promoted, and pools change.
+
+Checkers:
+
+- linearizability of the history of each object;
+- the invariants, asserted over the state of all nodes, which only a
+  simulator can see at once;
+- no acknowledged write lost;
+- convergence: when faults stop, every group is served, every missing set
+  empties, and replicas are identical.
+
+A failing seed replays exactly, and its fault schedule can be shrunk. CI
+runs thousands of seeds; longer runs go nightly.
+
+## 3. The store
+
+- **Differential tests.** Random operation sequences run against the model
+  and against the native store on image files; results and final states
+  must agree.
+- **Crashes.** The same, killed at random points and reopened. The state
+  must be one the model allows: every flushed operation present, and
+  nothing out of order.
+- **fsck.** Every test ends with a clean fsck. Each fsck error has a test
+  that injects the corruption with kvdb and checks the repair.
+- **Dead disks and media errors.** A device is removed from a multi-device
+  instance under load; bits are flipped in data buckets. The report of what
+  is missing must match the model exactly.
+- **Background work.** copygc and reconcile run over object data under
+  load, with tiering and compression.
+- **ktest.** The module builds, and the existing tests pass with the feature
+  off and on.
+
+## 4. System tests
+
+- Real daemons on loopback, with faults from a proxy or netem, `kill -9`
+  and `SIGSTOP`.
+- Several virtual machines under ktest, later.
+- The same linearizability checker over histories recorded from real
+  clients.
+- S3: the pinned s3-tests subset, warp.
+- Block: fio with verification, and filesystem tests in a guest on the
+  device.
+
+## 5. Proofs
+
+`verus-proofs/` already holds proofs for parts of bcachefs. Candidates
+here are the pure pieces: that the compiled placement keeps copies apart as
+the policy says, that map deltas apply to the same map everywhere, the
+ordered map's structure, log matching on the log type, and that wire
+encoding round-trips. Proofs grow with the code and gate no phase.
+
+## 6. What gates what
+
+| Before | There must be |
+|---|---|
+| Group code | The specification, checked. |
+| The node daemon on real disks | Simulator runs clean with growing, shrinking and faults. |
+| The store reaching the integration branch | Differential and crash tests clean; fsck clean; a test for each fsck error. |
+| The S3 gateway being called an MVP | The pinned s3-tests subset passing on three nodes with faults injected. |
+| Any data anyone cares about | All of the above, and ids reserved upstream. |

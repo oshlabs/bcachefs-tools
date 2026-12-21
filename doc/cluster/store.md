@@ -1,0 +1,385 @@
+# The native store
+
+Status: *proposed*. This is kernel-grade code in `fs/` and nothing here is
+to be implemented before the design is discussed. Statements about existing
+code were read at upstream commit 3be67b523 (December 2026) and name
+functions, not lines, because the tree moves fast. Read, not run: the first
+spike in [plan.md](plan.md) is there to test them.
+
+## Principles
+
+- The store is a **second personality**: a user of an instance's btrees,
+  beside POSIX, in `fs/cluster/` as POSIX is in `fs/posix/`. Nothing of
+  POSIX is under it: no inodes, no directories, no subvolumes, no VFS.
+- It shares everything below: allocator, write points, checksums,
+  compression, encryption, replicas and erasure coding across disks,
+  tiering, copygc, reconcile, backpointers, scrub, device add and remove.
+- **A log entry never exists without its data**, and an entry is applied
+  all or not at all. Both are transactions of the one btree engine, which
+  is what the native form buys.
+- Ids are scarce and numbered upstream, so the design spends few of them.
+- Everything on disk has validation, a text form, and fsck.
+
+## Identities
+
+- **Pool id**: 15 bits.
+- **Object**: named by a byte string of up to 255 bytes, unique in its pool.
+- **Placement hash**: 48 bits of a keyed hash of the name; the key is the
+  pool's. Its top bits are the group.
+- **Slot**: the hash plus a 16-bit number that tells apart names with the
+  same hash. An object's header is at its slot. An object is found by
+  scanning the few keys of its hash and comparing names; there are no probe
+  chains and no whiteouts.
+- **Data id**: a 32-bit number that names one set of extents under a hash:
+  an object's live data, data staged for a log entry that is not applied
+  yet, or data being deleted.
+
+Slots and data ids are local to a replica. Between replicas an object is
+named by its pool and name. Nothing is allocated from a global counter: a
+data id is drawn at random and reserved by the record that stages it.
+
+## Btrees
+
+Six, all new. Every one is ordered by pool and then by hash or group, so a
+group is one key range in each. Dropping a group's replica, scanning a
+group and, later, splitting one are range operations.
+
+| Btree | Key (inode : offset) | Holds | Notes |
+|---|---|---|---|
+| `objects` | pool : hash, slot number | object headers | Transactional triggers. |
+| `object_data` | 1, pool, hash : data id, sector | extents, error keys | An extents btree with data pointers, flagged like reflink's: no snapshots. |
+| `objects_missing` | as `objects` | set bits | Index of incomplete objects, kept by the header's trigger, as `deleted_inodes` is kept for inodes. |
+| `cluster_log` | pool, group : sequence, chunk | log entries | Appended in order per group; trimmed by range. Also holds staging and deletion records, at pool, hash : data id. |
+| `cluster_state` | kind, pool, group : subkey | group state, opaque records | A candidate for the key cache: the same few keys are updated by every write. |
+| `cluster_maps` | pool, hash : node, key segment | map containers | The ordered maps. |
+
+**The data key names its owner.** The inode field of a data extent is the
+pool and hash with bit 63 set. From an extent's position alone the store
+knows its pool and its group, and finds its object among the few headers of
+that hash. That gives, without any extra index:
+
+- pool options and local copy counts for background work;
+- accounting per pool in the extent trigger;
+- the exact object and range when an extent is lost;
+- an fsck that checks data against headers by walking both in step.
+
+**Bit 63** keeps object data apart from POSIX inode numbers wherever a
+number alone names data: reconcile's work positions and scan cookies. The
+inode allocator hands out numbers below 2^63 (`cursor_range()`), but
+nothing validates that today; a validation rule makes it a guarantee.
+
+A blob is limited to just under 2^32 sectors (2 TiB): the offset field
+holds the data id and a 32-bit sector.
+
+## Key types
+
+Five new ones, of 22 free (key type ids end at 63).
+
+| Type | In | Content |
+|---|---|---|
+| `object` | `objects` | Name, kind (blob or map), version, size, live data id or map root, flags, and what is missing (all, or a short list of ranges). |
+| `cluster_log` | `cluster_log` | An entry: epoch, operation, object, new version, request id, the data id its payload was staged under; or a chunk of its inline payload. |
+| `cluster_group` | `cluster_state` | A group replica's state: epoch, role, end of log, commit point, applied point, backfill cursor. |
+| `cluster_record` | `cluster_state` | Bytes the store does not interpret: the node's identity, the map, Raft state, pool settings. |
+| `cluster_map` | `cluster_maps` | A container of an ordered map, or a pointer to a child node. |
+
+Existing types serve the rest: extents and error keys in `object_data`, and
+`set` for the missing index and for staging and deletion records.
+
+No logged operations: work too large for one transaction is driven by the
+store's own records, as described below, and needs no entry in the engine's
+table of them.
+
+## Writes
+
+A group replica does three things with an entry. It **stages** the entry's
+data, in parallel with other entries and in any order. It **persists** the
+entry in the log, in order, and acknowledges once the journal has flushed.
+After the entry is committed it **applies** it. See
+[protocol.md](protocol.md), rules G3 and G5.
+
+At every moment a set of extents has exactly one owner: a staging record, a
+log entry that is not applied yet, a header, or a deletion record. Each
+step below moves ownership in one transaction.
+
+### Replacing a whole object
+
+1. *Stage.* The data path writes the payload to buckets and inserts its
+   extents under a fresh data id. It indexes a large write in batches, a
+   transaction each, and lets go of a batch's buckets once the batch is
+   indexed (`write_batch()`, `index_keys()`); so staged data appears over
+   several transactions. The first of them inserts the staging record.
+2. *Persist.* One transaction for as many entries as are ready, in log
+   order: the entries, each naming its data id; the removal of their staging
+   records; the group's new end of log. One journal flush then covers all of
+   them, and the waiting entries of every other group on the host. A flush
+   reaches every disk with unflushed writes, so the staged data is durable
+   with it.
+3. *Apply.* One transaction: the header takes the new version, size and
+   data id; a deletion record takes the old data; the group's applied point
+   advances. The old extents are deleted in the background, and the record
+   with the last of them.
+
+Nothing is overwritten and nothing has to be undone. If the entry never
+commits, its data goes to a deletion record with it. After a crash,
+whatever a staging record owns was never persisted, and is deleted.
+
+When the replica is the group's only in-sync member, as on a one-node
+cluster, an entry is committed as soon as it is durable, and steps 2 and 3
+are one transaction.
+
+An operation's payload is limited (proposed: 8 MiB), so that an entry is a
+bounded unit on the wire, in memory and to apply. Larger objects are built
+from several operations.
+
+### Changing part of a blob
+
+Staged and persisted in the same way. To apply it, the staged extents are
+moved to their place in the live data, replacing what is there. Moving an
+extent is a change of its key only: the engine already does this for insert
+and collapse range, running insert triggers before overwrite triggers so
+that no reference is dropped on the way.
+
+A move too large for one transaction takes several. The log entry is its
+own redo record: the applied point advances with the last of them, a crash
+in between leaves the entry unapplied, and applying it again moves what is
+left. Reads of the object wait for the entry to be applied in any case.
+
+### Small changes ride the journal
+
+A small payload can be carried in the log entry itself, in chunk keys. Then
+there is nothing to stage, and persisting is one journal write. Applying
+the entry writes the data through the data path; that write's index update
+is the apply transaction, and drops the chunks.
+
+On hosts with the journal on fast devices and data on slow ones this turns
+a small synchronous write into one sequential journal write. The threshold
+is a pool option; its default is to be measured, and may be zero on
+all-flash hosts. A journal reservation is limited to 2^16 u64s and a
+transaction's memory to 256 KiB, which bounds it well above any useful
+value.
+
+### Maps
+
+A batch of sets and deletes on a map is one log entry, with nothing to
+stage. Applying it changes the containers it touches and the header, in one
+transaction. See [Ordered maps](#ordered-maps).
+
+### Dropping a divergent tail
+
+Removing entries (rule G2) deletes their keys and hands their data to
+deletion records. None of it was applied.
+
+### After a crash
+
+The journal is replayed, as for any bcachefs instance. Each group then
+finds its state as of some flushed transaction: entries up to the applied
+point are in the headers, later ones are in the log with their data under
+their data ids, and staging and deletion records name what is to be
+deleted. No entry is seen half applied.
+
+## Reads
+
+A read finds the header by name, takes its live data id, and reads the
+range through the data path. Sectors with no extent read as zeros.
+
+A read that meets an error key, a poisoned extent, a checksum error with
+no good copy, or no device to read from, marks the range missing in the
+header and returns "missing". The group layer fetches it from a peer
+([protocol.md](protocol.md), 4.5).
+
+## Dead disks and media errors
+
+Read in the code; not yet run. A pulled-disk test is part of the first
+spike.
+
+- **The instance survives.** When the kernel reports a disk dead
+  (`mark_dead()`), the device goes offline if `dev_may_offline()` allows it.
+  On the current format that check consults journal and btree replicas
+  only; user data replicas are no longer kept in the superblock
+  (`no_sb_user_data_replicas`, 1.36). In userspace the path is IO errors:
+  after `write_error_timeout` of failing writes the device is set read-only
+  (`io_error_work()`). So with metadata on two devices, a dead data disk
+  leaves the instance running.
+- **Reads fail one by one.** `pick_read_device()` returns
+  `no_device_to_read_from` for an extent whose only copy is on the missing
+  device.
+- **Writes in flight fail.** A write whose only replica failed is an error
+  (`write_io_error_keys()`). The store retries it; the allocator no longer
+  offers that device.
+- **Dropping the device turns its extents into error keys** with reason
+  `device_removed` (`drop_ptrs()`). They are found by walking the btrees
+  (`dev_data_drop()`) or through backpointers; both are metadata and
+  survive the disk.
+- **Reopening** with the device missing needs `degraded=very`, which the
+  daemon passes.
+
+What the store adds:
+
+- A hook where data loss is recorded. Today `damage::record_key()` records
+  loss for the extents btree only, by inode. For `object_data` the same
+  transaction marks the object's header missing for that range. If the
+  data is staged rather than live, the error key travels with it, and the
+  transaction that applies the entry marks the header.
+- The header's trigger keeps `objects_missing` in step, so the group layer
+  can list what to fetch without scanning headers.
+- `drop_ptrs()` judges durability by the instance's `data_replicas`, and
+  refuses to drop a device's last copy of anything unless forced. Object
+  data has to be judged by the pool's local copy count, and may be dropped
+  as lost without the force that POSIX data keeps needing: the cluster
+  holds its other copies.
+
+Repair writes the fetched bytes like any other write, staged and then
+applied, and the transaction that applies them clears the mark.
+
+## What the generic code has to learn
+
+A third data btree mostly works: device removal, gc of bucket generations,
+backpointer checks and data moves go by the btree's flags or by
+backpointers. These places name the data btrees and need a change. The
+first group are small and stand on their own.
+
+| Where | Today | Change |
+|---|---|---|
+| `promote_alloc()` | Takes the btree from the key type: reflink or extents | Take it from the read. As it is, a promote or self-heal of an object extent would run against the wrong btree. |
+| `commit_has_extents()`, `verify_disk_res()` | List extents, reflink, stripes | Go by the data flag. |
+| Reconcile scan, backpointer check | Leaves of extents and reflink only | Go by the data flag. |
+| `lost_data_passes()` | Per btree | An entry for `object_data`. |
+| `data_to_rb_work_pos()` and back | Stripes at inode 0, reflink below 4096, extents above, unbounded | Bound extents below 2^63; an arm for bit 63. |
+| Reconcile scan cookies | fs, metadata, devices, inodes | A cookie for a pool or a group: a range of `object_data`. |
+| `get_io_opts()` | Mode from the key type; a user data key with snapshot 0 logs an error and gets filesystem options | Take the btree; a pool mode that reads the options from the pool and group the key's position names. About thirty callers. |
+| `extent_update()` | Always reads and updates the inode | The inode step optional; options from the caller. |
+| `write()`, `WriteFor` | Index update is POSIX's, or a data move's | A variant carrying the btree and the caller's index update. |
+| `read()`, `Locate`, `extent_of()` | By subvolume and inode; the retry path looks up by inode | A walk and a lookup by btree and position, with no subvolume. |
+| Extent trigger | Counts every leaf extent under `Inum` by its inode field | Count object data under a pool type instead: one accounting key per pool, not per object. |
+| `damage::record_key()` | Extents btree only | The hook described above. |
+| `drop_ptrs()` | Durability against `data_replicas`; losing the last copy needs force | Against the key's options; object data may be lost without force. |
+| Range delete | `fpunch_snapshot()` on extents | The same shape on `object_data`. |
+
+Not needed: nocow, inline data keys, and snapshots stay off for object
+data. Reflink is deeply tied to inodes and subvolumes
+(`remap_range()`); object clones through it are a later project.
+
+## Options, local copies and reconcile
+
+A write is given its options by the store: compression, checksum and
+target from the pool, and the number of replicas from the group's local
+copy count on this store. Background work (reconcile, copygc, data moves)
+has to find the same options from a key alone, which is what the pool mode
+of `get_io_opts()` does: the key's position gives pool and group, and their
+settings are small records in `cluster_state`.
+
+When a group's local copy count changes, the store sets a scan cookie for
+the group's range and reconcile rewrites the data, as it does for an inode
+whose options changed.
+
+## Ordered maps
+
+A map's keys are byte strings; btree keys are fixed width. The proposed
+structure is a burst trie whose nodes are ranges of the btree.
+
+- A **node** is a key range: the map's pool and hash, and a node number.
+  What is left of the key holds a few bytes of the map key at the node's
+  depth: five or six in the offset field, or twelve if the snapshot field
+  can be used (see [Open](#open)).
+- A node holds **containers**: values of up to 2000 bytes, each a sorted,
+  prefix-compressed run of entries covering the map keys from its position
+  up to the next container's.
+- A lookup finds the last container at or before the search key's segment
+  and searches inside it. A scan walks containers in btree order.
+- A container that overflows **splits** at a segment boundary. If all its
+  entries share one segment it **bursts**: the entries move to a child node
+  one level deeper, and a pointer takes its place. A pointer carries the
+  prefix its child's keys share, so chains of single children collapse.
+
+A map with well-spread keys is one node, and a lookup is one btree lookup.
+It deepens only where many keys share a segment. An entry, key and value
+together, has to fit a container: about 1.9 KiB.
+
+Each entry carries the version that last set it, and can be marked stale,
+which is how a map records what it is missing key by key.
+
+This is a data structure of our own in a filesystem. It is the third spike:
+depth, fill and scan speed with key sets shaped like S3's, before anything
+depends on it.
+
+## fsck
+
+Two or three passes (run-order slots are scarce: 12 of 64 are free), all
+able to run online, and a small budget of error ids (64 of 512 are free).
+
+Checked:
+
+- every header: valid, at a slot of the hash of its name, group in range;
+- every set of extents in `object_data` has exactly one owner, and nothing
+  reaches past the size its owner gives it;
+- `objects_missing` agrees with the headers;
+- every log is contiguous, and each group's state satisfies
+  applied <= commit <= end of log;
+- every map is well formed: containers sorted, ranges disjoint, pointers
+  reach nodes, entries counted.
+
+Repair never invents data. Where a local repair cannot be exact, the object
+is marked missing and fetched from a peer. On a one-node cluster it is
+reported damaged.
+
+## Accounting and capacity
+
+One new accounting type, per pool: objects, bytes, sectors on disk. Headers
+feed the first two through their trigger, extents the third.
+
+Both personalities draw on one allocator. A cap on the cluster side is an
+option of the instance; the store reports the smaller of the cap's
+remainder and the free space as its capacity.
+
+## Ids and the feature gate
+
+| Table | Free | Used here | Numbering until reserved |
+|---|---|---|---|
+| Btree ids | 34 (29 to 62) | 6 | Next free, renumbered at each rebase. Gaps cost a root slot each and break `Btree::from_raw()`. |
+| Key types | 22 (42 to 63) | 5 | From 63 down. Gaps are free. |
+| Recovery passes | 12 run-order slots; stable ids to 127 | 2 or 3 | Stable ids from 127 down. |
+| fsck error ids | 64 (448 to 511) | about 16 | From 511 down. |
+| Accounting types | 19 (13 to 31) | 1 | Next free. The reader stops at the first unknown type, so a gap would hide ours. |
+| Feature | bit 63, or `features_hi` | 1 | A bit, not a metadata version: versions are one line and upstream owns the next. |
+
+The feature bit makes stock bcachefs refuse the instance, which is right:
+it would not know the new btrees' triggers or how to drop a device holding
+object data. Until upstream reserves the ids, an instance with the feature
+does not survive a renumbering and holds test data only.
+
+## The seam: LocalStore
+
+The node shell and the simulator reach storage through one trait. Its
+shape, to be fixed with the model store in phases 1 and 2:
+
+- **records**: get, put, delete and scan opaque state;
+- **log**: stage an entry's payload; persist entries in order, returning a
+  token that completes when they are durable; read; drop a tail; trim;
+- **apply**: apply entries up to a commit point;
+- **objects**: read a range or learn that it is missing; stat; scan a
+  group's names and versions from a cursor; install an object, ranges or
+  map keys at a version; list what is missing;
+- **settings**: pools, and the groups held here with their local copies;
+- **events**: damage found, a device changing state, capacity.
+
+Three implementations: the in-memory model, which is also the specification
+the native store is tested against; the native store called directly; and
+later the native store reached through the kernel.
+
+The shell must be able to wait for a journal sequence number without
+blocking a thread. The pieces are public (`FlushWait`, `Flush::attach()`);
+the first spike confirms that they compose from outside the journal code.
+
+## Open
+
+- Whether small objects live in their header.
+- Whether the group state belongs in the key cache.
+- The default threshold for writes that ride the journal.
+- Whether one apply transaction may carry several entries.
+- How a group is named in keys, so that a split needs no rewriting.
+- Encryption: the data path derives an extent's nonce from its key version.
+  To be checked that object data gets unique ones.
+- Whether `snapshot_field` is usable on a transactional btree, to give map
+  nodes twelve key bytes a level. Every btree that sets it today goes
+  through the write buffer.

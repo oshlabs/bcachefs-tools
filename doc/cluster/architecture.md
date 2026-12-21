@@ -1,0 +1,246 @@
+# Architecture
+
+Status: *proposed*, except where a decision from [README.md](README.md) is
+cited.
+
+## The parts
+
+```
+   S3 clients            VMs (QEMU, Firecracker)
+       |                        |
+  +----------+          +--------------+
+  | S3       |          | block client |     front ends: stateless,
+  | gateway  |          | (ublk, vhost)|     userspace, link the client core
+  +----+-----+          +------+-------+
+       |                       |
+       +-----------+-----------+
+                   |   cluster protocol (TCP)
+     +-------------+-------------+---------------------+
+     |                           |                     |
++----+---------+        +--------+-----+       +-------+------+
+| node daemon  |        | node daemon  |       | node daemon  |    (+ witness:
+|  authority   |<------>|  authority   |<----->|  authority   |     votes only)
+|  groups      |        |  groups      |       |  groups      |
++------+-------+        +------+-------+       +------+-------+
+       | LocalStore            |                      |
++------+-------+        +------+-------+       +------+-------+
+|  instance    |        |  instance    |       |  instance    |
+| POSIX|cluster|        | POSIX|cluster|       | POSIX|cluster|
++--------------+        +--------------+       +--------------+
+ all the host's disks
+```
+
+- **Instance.** One per host, over all its disks (decision 2). It carries
+  two personalities: the POSIX filesystem, which can be mounted locally, and
+  the cluster store. They share the allocator and free space.
+- **Node daemon.** One per host. It opens the instance, serves the cluster
+  protocol, and runs the replication of every group that has a replica on
+  this host. It also takes part in the authority.
+- **Authority.** A Raft group among the node daemons (and a witness, if
+  there is one). Its state machine is the cluster map.
+- **Witness.** A tiny daemon with no store. It only votes in the authority,
+  so that a two-node cluster can fail over by itself.
+- **Clients.** The S3 gateway, the block client and the CLI. They link the
+  client core, cache the map, and talk to group primaries directly.
+
+## Data model
+
+A **pool** holds objects under one redundancy policy. An **object** is
+named by a short byte string, unique in its pool, and is one of two kinds:
+
+- a **blob**: a byte array, read and written by range;
+- a **map**: an ordered map from byte-string keys to small values, with
+  point reads, range scans and atomic batches of updates.
+
+The S3 index, block image metadata and, later, POSIX metadata are maps.
+Object data and block image contents are blobs.
+
+Every object belongs to one **group** of its pool, chosen by a hash of its
+name: the group is the top bits of the hash. A pool has a power-of-two
+number of groups, fixed when the pool is created in the first version.
+Because objects are stored in hash order, a group is a key range in the
+store, and splitting a group later moves no data.
+
+Every object carries a **version**: the id of the log entry that last
+changed it.
+
+Operations are atomic per object. There are no transactions across objects
+in the first version; S3 and the block device do not need them. A batch of
+updates inside one map is atomic, because a map lives in one group.
+
+## The cluster map
+
+The map is small and every node and client holds a copy. It contains:
+
+- the cluster id and settings;
+- **nodes**: id, addresses, labels (host, rack), kind (store or witness),
+  incarnation, whether the node is up or down, and whether its store is in,
+  draining or out; for stores, capacity and use;
+- **pools**: id, name, number of groups, policy (copies, the least number of
+  in-sync copies that still accepts writes, what copies are kept apart by),
+  and the IO options of its data (compression, checksum, target);
+- **groups**: for each, its configuration epoch, its replicas with their
+  role (in-sync or learner) and local copy count, its primary, and the
+  replica list placement is steering towards.
+
+Every committed change gives the map a new **epoch**. A group's
+configuration epoch is the map epoch of its last change, so all epochs are
+comparable.
+
+Every message carries the sender's map epoch. A node or client that sees a
+newer epoch fetches the missing deltas from the peer that showed it. The
+authority leader also pushes new epochs to the nodes they concern.
+
+## Placement
+
+Placement is by table, not by function. The authority computes which stores
+hold each group and records the answer in the map.
+
+**Policy.** A pool says: *N copies, kept apart by disk, host or rack*. The
+authority compiles that, for each group, into a list of stores and the
+number of local copies each store keeps. Inside a store, bcachefs chooses
+the disks.
+
+| Hosts | copies = 2 | copies = 3 |
+|---|---|---|
+| 1 | 2 local copies, on two disks | 3 local copies, on three disks |
+| 2 | 1 + 1 | 2 + 1 |
+| 3 and up | 1 + 1, on two hosts | 1 + 1 + 1 |
+
+A layout that cannot be satisfied (two local copies on a host with one disk)
+is reported as degraded by policy, not silently accepted.
+
+**Tables.** For each group the map lists its replicas. When nodes or weights
+change, the authority leader computes a new target that keeps the policy,
+balances stores by capacity, balances primaries, and moves as little as
+possible. It then proposes the moves one at a time, as ordinary map
+commands, throttled. Only the moves are replicated; the algorithm that
+chose them is not part of the map and can change freely between releases.
+
+Explicit tables give exact balance on small clusters, where a hash function
+gives poor balance, and leave nothing to keep compatible.
+
+**Growing and shrinking.** A move never reduces the number of real copies:
+the new replica is added as a learner, filled, and brought into the in-sync
+set before the old one is dropped. Growing from one host works the same
+way: the second host's replicas fill, join, and only then does the first
+host's local copy count drop.
+
+## Hosts, disks and failure domains
+
+Decided: one instance per host. The map's hierarchy is rack, then host, and
+it never looks inside a host.
+
+- With several hosts a store keeps one local copy of pool data, so nothing
+  is stored twice over.
+- Metadata (btrees and journal) has two copies whenever the host has more
+  than one disk, preferably on its fast devices.
+- A dead data disk does not take the node down. The instance takes the disk
+  out of service; the extents it held are reported lost, exactly; the node
+  fetches one disk's worth of data from its peers onto its other disks.
+  See [store.md](store.md#dead-disks-and-media-errors).
+- Adding or removing a disk is local to the host. The map sees only a new
+  capacity.
+- The price: a fault of the instance itself is a host wide. An offline
+  repair is a host outage, which the cluster handles like any other; an
+  instance beyond repair is a host refilled from its peers.
+
+## Guarantees
+
+- **Linearizable per object.** Every operation on an object appears to
+  happen at one instant between its start and its reply.
+- **Durable before acknowledged.** A write is acknowledged only when every
+  replica in the group's in-sync set has it on stable storage.
+- **No lost acknowledged writes** as long as, between two changes of a
+  group's in-sync set, at least one member of the set survives with its
+  storage.
+- **Writes need enough copies.** A group whose in-sync set is smaller than
+  the pool's minimum refuses writes and still serves reads.
+- **Exactly once.** A retried request with the same request id takes effect
+  once, within a bounded window.
+
+The failure model: nodes crash and restart, keeping what they flushed;
+the network loses, delays, duplicates and reorders messages and partitions,
+also in one direction; clocks are not synchronised and only their rates are
+bounded; disks return what was written or an error. No Byzantine faults.
+The safety of writes does not depend on clocks. Reads at a primary and the
+speed of failover depend on leases, and so on bounded clock rates. See
+[protocol.md](protocol.md).
+
+## Sans-IO split and code layout
+
+The distributed logic is written as **cores**: pure state machines with no
+clocks, threads or sockets, built `no_std` with `alloc`. A core takes an
+event (a message arrived, a timer fired, a store operation completed, the
+time is now *t*) and returns actions (send this, set that timer, ask the
+store for this). The cores are the wire encoding, the map and placement,
+Raft, the group state machine, leases, the client's targeting and resend,
+and the ordered map's structure.
+
+Around them:
+
+- the **node shell**: sockets, timers and store calls, written against the
+  `os/` ports plus a new socket port, so that it can later be built into the
+  kernel module as well;
+- the **simulator**: virtual time, network and disks driving the same cores;
+- one seam to storage, the `LocalStore` trait, with an in-memory model
+  (which is also the specification of the store) and the native store
+  behind it.
+
+Proposed layout:
+
+| Path | Content |
+|---|---|
+| `fs/cluster/` | The native store: formats, transactions, triggers, fsck. Part of the `fs` crate, as `fs/posix/` is. |
+| `cluster/core/` | The cores. `no_std`, no dependency on `fs`. |
+| `cluster/sim/` | The simulator, the model store, the checkers. |
+| `cluster/spec/` | The specification of the group protocol. |
+| `cluster/node/` | The node shell and the adapter from `LocalStore` to `fs/cluster/`. |
+| `cluster/s3/` | The S3 gateway: a separate binary, the only place for tokio, hyper and rustls. |
+| `src/commands/cluster.rs` | `bcachefs cluster ...`: the daemon, the witness and the admin commands. |
+
+One crate for the cores to begin with; it splits when something needs only
+part of it.
+
+## Security
+
+Proposed for the MVP: one cluster secret, 32 random bytes in a root-only
+file on every node and gateway host. Every connection is mutually
+authenticated with it and its frames are sealed. Authentication sits behind
+one interface, so that mutual TLS with per-node certificates replaces the
+secret later without a change to the protocol above it. In the kernel that
+can be kernel TLS with a userspace handshake, as NFS and NVMe over TCP do.
+
+Open: client credentials with per-pool rights. The S3 gateway is a trusted
+component and can hold the cluster secret; a hypervisor attaching block
+images should not. This has to be settled before the block device ships.
+
+S3 users and their keys are separate from this: they live in a map in the
+cluster and are managed through the CLI.
+
+## Kernel path
+
+1. **Userspace.** The node daemon opens the instance as a library. An open
+   is exclusive, so if the POSIX side is to be mounted, the daemon serves
+   that mount itself through FUSE, with the code `bcachefs fusemount` uses.
+2. **The store is in the module from its first commit.** It is part of the
+   `fs` crate and needs no port.
+3. **First kernel milestone.** The kernel has the instance open and may
+   mount its POSIX side natively. The daemon stays in userspace and reaches
+   the store through a narrow interface, ioctls or io_uring commands. That
+   is a third implementation of `LocalStore`; the cores do not change.
+4. **Only if measurements ask for it:** the node shell and the cores in the
+   kernel too. The authority's administration and the S3 gateway never move
+   in. A block client can, as krbd does.
+
+## What is deliberately different from Ceph
+
+| Ceph | Here | Why |
+|---|---|---|
+| An OSD per disk | A store per host | bcachefs spans disks: one journal, one set of metadata, one pool of free space, and a local mount on the same disks. |
+| CRUSH | Tables computed by the authority | Exact balance on small clusters; no algorithm to keep compatible. Ceph's own upmap balancer is a table of exceptions to CRUSH. |
+| Peering over past intervals | The in-sync set is recorded in the map | Any member of the recorded set has every acknowledged write, so there is nothing to reconstruct. |
+| Apply, then roll back a divergent write | Apply after commit | A divergent tail of the log is dropped; nothing was applied from it. |
+| Monitors as separate daemons | Raft inside the node daemons, plus a witness | One daemon per host. One node is a cluster. |
+| BlueStore on RocksDB | bcachefs btrees | Transactions, checksums, compression, tiering, copygc, scrub and fsck are already there. |
+| omap in RocksDB | Ordered maps in btrees | Same engine as everything else; recovery per key. |
