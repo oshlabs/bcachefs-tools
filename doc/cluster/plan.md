@@ -75,8 +75,10 @@ whose maintainer does not know it exists.
      already. Add connect, shutdown, timeouts and cancellation; exchange
      framed messages between two processes; measure. Settle the shape of
      the socket port in `os/`.
-  3. *The ordered map.* The burst trie against an in-memory model, with ten
-     million keys shaped like S3's: depth, fill, lookup and scan cost.
+  3. *The ordered map.* Done: the burst trie on a model of the btree, with
+     ten million keys shaped like S3's. It holds, with three changes that
+     are now in [store.md](store.md#ordered-maps). One of them, the key of
+     `cluster_maps`, is still to be agreed.
 - **Measurements**: a disk pulled under load; repair time on a filled
   instance; where one journal limits an all-flash host.
 - **Test infrastructure.** No cargo test opens an instance today, and the
@@ -232,5 +234,7 @@ end, multi-site.
 - Quint for the specification, as recommended, or TLA+?
 - Is the [proof of concept](#the-proof-of-concept) drawn at the right
   line?
+- The node number of a map in the inode field, for eight key bytes a
+  level, as [store.md](store.md#the-key-of-cluster_maps) proposes?
 - Scale and horizon are still assumptions: small clusters first, no fixed
   date.

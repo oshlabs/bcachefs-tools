@@ -275,22 +275,28 @@ whose options changed.
 
 ## Ordered maps
 
-A map's keys are byte strings; btree keys are fixed width. The proposed
-structure is a burst trie whose nodes are ranges of the btree.
+A map's keys are byte strings; btree keys are fixed width. The structure is
+a burst trie whose nodes are ranges of the btree.
 
 - A **node** is a key range: the map's pool and hash, and a node number.
-  What is left of the key holds a few bytes of the map key at the node's
-  depth: five or six in the offset field, or twelve if the snapshot field
-  can be used (see [Open](#open)).
+  What is left of the key holds the next few bytes of the map key at the
+  node's depth, its **segment**. With the key as tabled above and a 24-bit
+  node number that is five bytes, which the spike found too few: see
+  [the key](#the-key-of-cluster_maps) below.
 - A node holds **containers**: values of up to 2000 bytes, each a sorted,
   prefix-compressed run of entries covering the map keys from its position
-  up to the next container's.
-- A lookup finds the last container at or before the search key's segment
-  and searches inside it. A scan walks containers in btree order.
-- A container that overflows **splits** at a segment boundary. If all its
-  entries share one segment it **bursts**: the entries move to a child node
-  one level deeper, and a pointer takes its place. A pointer carries the
-  prefix its child's keys share, so chains of single children collapse.
+  up to the next item's.
+- A lookup finds the last item at or before the search key's segment: a
+  container is searched, a pointer is followed. A scan walks items in
+  btree order.
+- A container is **cut** at a segment boundary once it passes about 500
+  bytes: an update rewrites its container, and small containers keep that
+  cheap in the journal. Entries that share a segment stay together up to
+  the 2000-byte limit. Past it they **burst**: they move to a child node,
+  and a pointer takes their place.
+- A **pointer** carries the bytes its child's keys share, so chains of
+  single children collapse and a long common prefix costs one level. A key
+  that later leaves those bytes puts a node in between.
 
 A map with well-spread keys is one node, and a lookup is one btree lookup.
 It deepens only where many keys share a segment. An entry, key and value
@@ -299,9 +305,55 @@ together, has to fit a container: about 1.9 KiB.
 Each entry carries the version that last set it, and can be marked stale,
 which is how a map records what it is missing key by key.
 
-This is a data structure of our own in a filesystem. It is the third spike:
-depth, fill and scan speed with key sets shaped like S3's, before anything
-depends on it.
+### What the spike found
+
+The third spike built this on a model of the btree and ran it with ten
+million keys shaped like S3's (branch `spike/ordered-map`, in
+`cluster/spike/ordmap`). Sizes are estimates; nothing ran on the engine.
+Btree lookups for one get:
+
+| Keys | 5 key bytes a level | 8 | 12 |
+|---|---|---|---|
+| Random names of 36 hex characters | 1.6, in 540 000 nodes | 1, in one node | 1, in one node |
+| A counter under a fixed prefix | 3 | 2 | 2 |
+| An eight-level hierarchy, arriving in no order | 4.3 | 3.2 | 3.2 |
+| The same, arriving sorted | 5.8 | 5.1 | 3.5 |
+
+- A listing page of 1000 keys costs 11 to 37 lookups and reads 460 to 620
+  items in btree order. Skipping a directory in a delimiter listing is one
+  descent, whatever the directory holds.
+- With eight key bytes or more, an insert puts 300 to 640 bytes in the
+  journal when containers are cut at 500 bytes, and 1.0 to 1.7 KiB when
+  they are filled to 2000. The smaller cut costs four to eight points of
+  space.
+- Deleting every entry leaves the btree empty. A node goes only when it is
+  empty, so a map that thins out keeps its depth.
+- Keys that arrive sorted, as a bulk upload's and a backfill's do, give the
+  deepest shape. The shape is local to a replica.
+
+### The key of `cluster_maps`
+
+Proposed, and open until agreed: the node number moves out of the offset
+field.
+
+| | Inode | Offset | Key bytes a level |
+|---|---|---|---|
+| As tabled above | pool, hash | node number (24 bits), segment | 5 |
+| Proposed | pool, top 24 bits of the hash, node number (24 bits) | segment | 8 |
+
+Either gains four bytes if the snapshot field can serve as key bytes (see
+[Open](#open)): nine and twelve.
+
+What the proposal costs:
+
+- A pool has at most 2^24 groups, so that a group stays one key range.
+- Maps under one hash prefix share node numbers. A node number is drawn at
+  random and checked free in the transaction that writes the node's first
+  item, as a data id is.
+- A node's key no longer names its map. fsck finds a map's nodes by
+  walking from the root in its header, and what nothing reaches is an
+  orphan. Deleting a map walks its pointers. Both are needed with today's
+  key as well, for two maps with the same hash.
 
 ## fsck
 
@@ -380,6 +432,8 @@ the first spike confirms that they compose from outside the journal code.
 - How a group is named in keys, so that a split needs no rewriting.
 - Encryption: the data path derives an extent's nonce from its key version.
   To be checked that object data gets unique ones.
+- [The key of `cluster_maps`](#the-key-of-cluster_maps): the node number
+  in the inode field, for eight key bytes a level.
 - Whether `snapshot_field` is usable on a transactional btree, to give map
-  nodes twelve key bytes a level. Every btree that sets it today goes
+  nodes four more key bytes a level. Every btree that sets it today goes
   through the write buffer.
