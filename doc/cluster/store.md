@@ -33,10 +33,13 @@ name functions, not lines, because the tree moves fast. Read, not run.
 - **Data id**: a 32-bit number that names one set of extents under a hash:
   an object's live data, data staged for a log entry that is not applied
   yet, or data being deleted.
+- **Node number**: a 24-bit number that names one node of an ordered map,
+  among the nodes of the maps whose hashes share their top 24 bits.
 
-Slots and data ids are local to a replica. Between replicas an object is
-named by its pool and name. Nothing is allocated from a global counter: a
-data id is drawn at random and reserved by the record that stages it.
+Slots, data ids and node numbers are local to a replica. Between replicas
+an object is named by its pool and name. Nothing is allocated from a global
+counter: a data id is drawn at random and reserved by the record that
+stages it, a node number by the first item written to its node.
 
 ## Btrees
 
@@ -51,7 +54,7 @@ group and, later, splitting one are range operations.
 | `objects_missing` | as `objects` | set bits | Index of incomplete objects, kept by the header's trigger, as `deleted_inodes` is kept for inodes. |
 | `cluster_log` | pool, group : sequence, chunk | log entries | Appended in order per group; trimmed by range. Also holds staging and deletion records, at pool, hash : data id. |
 | `cluster_state` | kind, pool, group : subkey | group state, opaque records | A candidate for the key cache: the same few keys are updated by every write. |
-| `cluster_maps` | pool, hash : node, key segment | map containers | The ordered maps. |
+| `cluster_maps` | pool, top 24 bits of the hash, node number : key segment | map containers and pointers | The ordered maps. |
 
 **The data key names its owner.** The inode field of a data extent is the
 pool and hash with bit 63 set. From an extent's position alone the store
@@ -278,11 +281,10 @@ whose options changed.
 A map's keys are byte strings; btree keys are fixed width. The structure is
 a burst trie whose nodes are ranges of the btree.
 
-- A **node** is a key range: the map's pool and hash, and a node number.
-  What is left of the key holds the next few bytes of the map key at the
-  node's depth, its **segment**. With the key as tabled above and a 24-bit
-  node number that is five bytes, which the spike found too few: see
-  [the key](#the-key-of-cluster_maps) below.
+- A **node** is a key range: the pool, the top 24 bits of the map's hash,
+  and a node number. The offset field holds the next eight bytes of the
+  map key at the node's depth, its **segment**
+  ([why eight](#the-key-of-cluster_maps)).
 - A node holds **containers**: values of up to 2000 bytes, each a sorted,
   prefix-compressed run of entries covering the map keys from its position
   up to the next item's.
@@ -333,18 +335,20 @@ Btree lookups for one get:
 
 ### The key of `cluster_maps`
 
-Proposed, and open until agreed: the node number moves out of the offset
-field.
+The node number is in the inode field, beside the pool and the top 24 bits
+of the hash, and the whole offset field is the segment. The first design
+had the node number in the offset field, which left five key bytes a
+level; the spike found that too few.
 
 | | Inode | Offset | Key bytes a level |
 |---|---|---|---|
-| As tabled above | pool, hash | node number (24 bits), segment | 5 |
-| Proposed | pool, top 24 bits of the hash, node number (24 bits) | segment | 8 |
+| First design | pool, hash | node number (24 bits), segment | 5 |
+| Chosen | pool, top 24 bits of the hash, node number (24 bits) | segment | 8 |
 
-Either gains four bytes if the snapshot field can serve as key bytes (see
-[Open](#open)): nine and twelve.
+The snapshot field would add four key bytes, if it can serve as such (see
+[Open](#open)).
 
-What the proposal costs:
+What it costs:
 
 - A pool has at most 2^24 groups, so that a group stays one key range.
 - Maps under one hash prefix share node numbers. A node number is drawn at
@@ -352,8 +356,8 @@ What the proposal costs:
   item, as a data id is.
 - A node's key no longer names its map. fsck finds a map's nodes by
   walking from the root in its header, and what nothing reaches is an
-  orphan. Deleting a map walks its pointers. Both are needed with today's
-  key as well, for two maps with the same hash.
+  orphan. Deleting a map walks its pointers. The first design needed both
+  as well, for two maps with the same hash.
 
 ## fsck
 
@@ -369,7 +373,7 @@ Checked:
 - every log is contiguous, and each group's state satisfies
   applied <= commit <= end of log;
 - every map is well formed: containers sorted, ranges disjoint, pointers
-  reach nodes, entries counted.
+  reach nodes, entries counted, and every node reached from one header.
 
 Repair never invents data. Where a local repair cannot be exact, the object
 is marked missing and fetched from a peer. On a one-node cluster it is
@@ -432,8 +436,6 @@ the first spike confirms that they compose from outside the journal code.
 - How a group is named in keys, so that a split needs no rewriting.
 - Encryption: the data path derives an extent's nonce from its key version.
   To be checked that object data gets unique ones.
-- [The key of `cluster_maps`](#the-key-of-cluster_maps): the node number
-  in the inode field, for eight key bytes a level.
 - Whether `snapshot_field` is usable on a transactional btree, to give map
   nodes four more key bytes a level. Every btree that sets it today goes
   through the write buffer.

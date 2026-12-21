@@ -18,11 +18,11 @@ Written before the group code, checked by a model checker.
 - **Bounds.** Three or four nodes, one or two groups, a few objects, short
   logs, a few configuration changes, with crashes, restarts, partitions and
   local damage as actions.
-- **Language.** Recommended: Quint. It is typed and reads much like the
+- **Language.** Quint. It is typed and reads much like the
   Rust it describes; it has a simulator and a bounded model checker, and
   translates to TLA+ for TLC's exhaustive search. Its traces can be replayed
   against the Rust cores, which keeps the specification and the code from
-  drifting apart. The alternative is TLA+ written directly.
+  drifting apart.
 - **Where.** `cluster/spec/`.
 
 ## 2. Deterministic simulator

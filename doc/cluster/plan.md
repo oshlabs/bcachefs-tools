@@ -60,7 +60,7 @@ whose maintainer does not know it exists.
 - **Upstream waits.** Decided: nothing is raised with the maintainer until
   the [proof of concept](#the-proof-of-concept) works. The series is kept
   in a shape that can be shown then.
-- **The specification** of the group protocol, model checked
+- **The specification** of the group protocol, in Quint, model checked
   ([verification.md](verification.md)).
 - **Three spikes**, on throwaway branches, each written up in the notes
   with a verdict on the assumptions it tested:
@@ -77,8 +77,7 @@ whose maintainer does not know it exists.
      the socket port in `os/`.
   3. *The ordered map.* Done: the burst trie on a model of the btree, with
      ten million keys shaped like S3's. It holds, with three changes that
-     are now in [store.md](store.md#ordered-maps). One of them, the key of
-     `cluster_maps`, is still to be agreed.
+     are now in [store.md](store.md#ordered-maps).
 - **Measurements**: a disk pulled under load; repair time on a filled
   instance; where one journal limits an all-flash host.
 - **Test infrastructure.** No cargo test opens an instance today, and the
@@ -231,10 +230,5 @@ end, multi-site.
 
 ## Questions for now
 
-- Quint for the specification, as recommended, or TLA+?
-- Is the [proof of concept](#the-proof-of-concept) drawn at the right
-  line?
-- The node number of a map in the inode field, for eight key bytes a
-  level, as [store.md](store.md#the-key-of-cluster_maps) proposes?
 - Scale and horizon are still assumptions: small clusters first, no fixed
   date.
