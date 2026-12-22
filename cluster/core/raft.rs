@@ -448,8 +448,9 @@ impl Raft {
                 if term > self.hard.term {
                     return self.follow(now, term, io);
                 }
-                let (voter, quorum) = (self.voters.contains(&from), self.quorum());
-                if let Role::Candidate { votes, persist } = &mut self.role && granted && term == self.hard.term && voter {
+                let counts = granted && term == self.hard.term && self.voters.contains(&from);
+                let quorum = self.quorum();
+                if let Role::Candidate { votes, persist } = &mut self.role && counts {
                     votes.insert(from);
                     if votes.len() >= quorum && persist.is_none() {
                         self.lead(now, io, out);
@@ -540,7 +541,8 @@ impl Raft {
             if elected {
                 return self.stand(now, io);
             }
-            let m = Message::PreVote { term: Term(self.hard.term.0 + 1), last: self.last(), last_term: self.last_term() };
+            let (term, last, last_term) = (Term(self.hard.term.0 + 1), self.last(), self.last_term());
+            let m = Message::PreVote { term, last, last_term };
             for v in self.voters.iter().filter(|v| **v != self.cfg.id) {
                 self.send(io, *v, m.clone());
             }
@@ -608,7 +610,13 @@ impl Raft {
     /// A change of the voters by one node. None when this is not the moment:
     /// this node does not lead, the change before is not committed, or
     /// nothing of this term is yet.
-    pub fn propose_voters(&mut self, now: Instant, voters: BTreeSet<NodeId>, io: &mut Io, out: &mut Out) -> Option<Index> {
+    pub fn propose_voters(
+        &mut self,
+        now: Instant,
+        voters: BTreeSet<NodeId>,
+        io: &mut Io,
+        out: &mut Out,
+    ) -> Option<Index> {
         let Role::Leader { first, .. } = &self.role else { return None };
         if self.commit < *first || !self.voters_settled() {
             return None;
@@ -654,14 +662,17 @@ impl Raft {
         let (term, commit, round) = (self.hard.term, self.commit, *round);
         let m = if serves {
             let prev = Index(p.next.0 - 1);
-            let entries = self.log.iter().skip((p.next.0 - self.first.0) as usize).take(self.cfg.batch).cloned().collect();
-            Message::Append { term, prev, prev_term: self.term_of(prev).expect("serves() saw it"), entries, commit, round }
+            let prev_term = self.term_of(prev).expect("serves() saw it");
+            let from = (p.next.0 - self.first.0) as usize;
+            let entries = self.log.iter().skip(from).take(self.cfg.batch).cloned().collect();
+            Message::Append { term, prev, prev_term, entries, commit, round }
         } else {
             if p.snapshot_at.is_none_or(|at| now - at >= self.cfg.election) && !out.want_snapshot.contains(&to) {
                 out.want_snapshot.push(to);
             }
             // Still a sign of life, and a round to answer
-            Message::Append { term, prev: self.snap.index, prev_term: self.snap.term, entries: Vec::new(), commit, round }
+            let (prev, prev_term) = (self.snap.index, self.snap.term);
+            Message::Append { term, prev, prev_term, entries: Vec::new(), commit, round }
         };
         self.send(io, to, m);
     }
@@ -789,7 +800,8 @@ impl Raft {
     /// in @ops. They are persisted with the mark that the log is applied that
     /// far.
     pub fn applied(&mut self, index: Index, mut ops: Vec<RecordOp>, io: &mut Io) {
-        assert!(index.0 == self.snap.index.0 + 1 && index <= self.handed, "entries are applied in order, once committed");
+        let next = index.0 == self.snap.index.0 + 1 && index <= self.handed;
+        assert!(next, "entries are applied in order, once committed");
         let e = self.entry(index).expect("an entry being applied is in the log");
         let (term, voters) = (e.term, match &e.body {
             Body::Voters(v) => Some(v.clone()),
@@ -906,7 +918,9 @@ impl Wire for Message {
                 term: Wire::dec(r)?, prev: Wire::dec(r)?, prev_term: Wire::dec(r)?,
                 entries: Wire::dec(r)?, commit: Wire::dec(r)?, round: Wire::dec(r)?,
             },
-            6 => Message::AppendReply { term: Wire::dec(r)?, ok: Wire::dec(r)?, index: Wire::dec(r)?, round: Wire::dec(r)? },
+            6 => Message::AppendReply {
+                term: Wire::dec(r)?, ok: Wire::dec(r)?, index: Wire::dec(r)?, round: Wire::dec(r)?,
+            },
             7 => Message::Snapshot {
                 term: Wire::dec(r)?, index: Wire::dec(r)?, snap_term: Wire::dec(r)?,
                 voters: Wire::dec(r)?, data: Wire::dec(r)?, round: Wire::dec(r)?,
@@ -945,7 +959,8 @@ mod tests {
     impl Node {
         fn new(id: NodeId, now: Instant, records: BTreeMap<RecordKey, Vec<u8>>) -> Node {
             let applied = records.get(&SM).map_or(Vec::new(), |v| record::get(v).unwrap());
-            Node { raft: Raft::new(config(id), id.0 as u64, now, &records).unwrap(), io: Io::default(), records, applied }
+            let raft = Raft::new(config(id), id.0 as u64, now, &records).unwrap();
+            Node { raft, io: Io::default(), records, applied }
         }
 
         fn after(&mut self, now: Instant, out: Out) {
@@ -1047,7 +1062,8 @@ mod tests {
             let (l, now) = (self.leader(), self.now);
             let n = self.nodes.get_mut(&l).unwrap();
             let mut out = Out::default();
-            n.raft.propose_voters(now, v.iter().copied().map(NodeId).collect(), &mut n.io, &mut out).expect("the moment for a change");
+            let voters = v.iter().copied().map(NodeId).collect();
+            n.raft.propose_voters(now, voters, &mut n.io, &mut out).expect("the moment for a change");
             n.after(now, out);
             self.settle();
         }
@@ -1105,7 +1121,10 @@ mod tests {
         let rounds = c.nodes[&NodeId(1)].raft.rounds();
 
         // An append of the leader's earlier term, long on its way
-        let old = Message::Append { term: Term(term.0 - 1), prev: Index(0), prev_term: Term(0), entries: Vec::new(), commit: Index(0), round: 99 };
+        let old = Message::Append {
+            term: Term(term.0 - 1), prev: Index(0), prev_term: Term(0),
+            entries: Vec::new(), commit: Index(0), round: 99,
+        };
         let n = c.nodes.get_mut(&NodeId(2)).unwrap();
         n.raft.step(now, NodeId(1), old, &mut n.io, &mut Out::default());
         assert_eq!(n.io.send, [(NodeId(1), msg::Message::Raft(Message::Stale { term }))]);
@@ -1153,7 +1172,10 @@ mod tests {
         let now = Instant::default();
         let e = |t| Entry { term: Term(t), body: Body::Noop };
         let mut n = node_with(3, &[1, 2, 3], &[e(1), e(2)]);
-        let asks = [(Index(5), Term(1), false), (Index(1), Term(2), false), (Index(2), Term(2), true), (Index(1), Term(3), true)];
+        let asks = [
+            (Index(5), Term(1), false), (Index(1), Term(2), false),
+            (Index(2), Term(2), true), (Index(1), Term(3), true),
+        ];
         for (term, (last, last_term, granted)) in (5..).map(Term).zip(asks) {
             n.raft.step(now, NodeId(1), Message::PreVote { term, last, last_term }, &mut n.io, &mut Out::default());
             let reply = sent(&mut n);
@@ -1170,7 +1192,9 @@ mod tests {
         let e = |t| Entry { term: Term(t), body: Body::Noop };
         let mut n = node_with(2, &[1, 2], &[e(1), e(1), e(1), e(1), e(1), e(1)]);
         // What the node holds after the third entry may be another leader's
-        let m = Message::Append { term: Term(2), prev: Index(2), prev_term: Term(1), entries: vec![e(1)], commit: Index(6), round: 1 };
+        let m = Message::Append {
+            term: Term(2), prev: Index(2), prev_term: Term(1), entries: vec![e(1)], commit: Index(6), round: 1,
+        };
         n.raft.step(Instant::default(), NodeId(1), m, &mut n.io, &mut Out::default());
         assert_eq!(n.raft.commit(), Index(3));
     }
@@ -1186,8 +1210,9 @@ mod tests {
         let (now, term) = (c.now, c.nodes[&NodeId(2)].raft.term());
         let n = c.nodes.get_mut(&NodeId(2)).unwrap();
         let (next, last) = (Term(term.0 + 1), n.raft.last());
-        n.raft.step(now, NodeId(3), Message::PreVote { term: next, last, last_term: term }, &mut n.io, &mut Out::default());
-        n.raft.step(now, NodeId(3), Message::Vote { term: next, last, last_term: term }, &mut n.io, &mut Out::default());
+        let out = &mut Out::default();
+        n.raft.step(now, NodeId(3), Message::PreVote { term: next, last, last_term: term }, &mut n.io, out);
+        n.raft.step(now, NodeId(3), Message::Vote { term: next, last, last_term: term }, &mut n.io, out);
         n.flush(now);
         assert_eq!(sent(n), [(NodeId(3), Message::PreVoteReply { term, granted: false })]);
         assert_eq!(n.raft.term(), term);
@@ -1201,7 +1226,9 @@ mod tests {
         let out = &mut Out::default();
 
         // A leader of term 2 replaces the tail, which was durable
-        let m = Message::Append { term: Term(2), prev: Index(3), prev_term: Term(1), entries: vec![e(2)], commit: Index(0), round: 1 };
+        let m = Message::Append {
+            term: Term(2), prev: Index(3), prev_term: Term(1), entries: vec![e(2)], commit: Index(0), round: 1,
+        };
         n.raft.step(now, NodeId(2), m, &mut n.io, out);
         n.flush(now);
         assert_eq!(n.raft.last(), Index(4));
@@ -1215,7 +1242,8 @@ mod tests {
         let (round, _) = n.raft.rounds().expect("it leads");
 
         // Its first entry is on a peer, and not yet on its own disk
-        n.raft.step(now, NodeId(2), Message::AppendReply { term: Term(3), ok: true, index: Index(5), round }, &mut n.io, out);
+        let ack = Message::AppendReply { term: Term(3), ok: true, index: Index(5), round };
+        n.raft.step(now, NodeId(2), ack, &mut n.io, out);
         assert_eq!(n.raft.commit(), Index(0));
         n.flush(now);
         assert_eq!(n.raft.commit(), Index(5));
@@ -1237,7 +1265,8 @@ mod tests {
         assert!(out.install.is_none());
         assert_eq!((out.committed.len(), n.raft.last()), (3, Index(6)));
         n.flush(now);
-        assert_eq!(sent(&mut n), [(NodeId(1), Message::AppendReply { term: Term(2), ok: true, index: Index(3), round: 7 })]);
+        let ack = Message::AppendReply { term: Term(2), ok: true, index: Index(3), round: 7 };
+        assert_eq!(sent(&mut n), [(NodeId(1), ack)]);
     }
 
     /// The figure 8 of the Raft paper, up to where it would go wrong: a
@@ -1275,7 +1304,8 @@ mod tests {
         let n = c.nodes.get_mut(&NodeId(1)).unwrap();
         assert_eq!(n.raft.peer(NodeId(3)).map(|p| p.0), Some(inherited));
         assert_eq!(n.raft.commit(), before);
-        assert_eq!(n.raft.propose_voters(now, BTreeSet::from([NodeId(1), NodeId(2)]), &mut n.io, &mut Out::default()), None);
+        let fewer = BTreeSet::from([NodeId(1), NodeId(2)]);
+        assert_eq!(n.raft.propose_voters(now, fewer, &mut n.io, &mut Out::default()), None);
 
         c.settle();
         let n = c.nodes.get_mut(&NodeId(1)).unwrap();
@@ -1293,7 +1323,8 @@ mod tests {
             let voters = refused.iter().copied().map(NodeId).collect();
             assert_eq!(n.raft.propose_voters(now, voters, &mut n.io, &mut Out::default()), None, "{refused:?}");
         }
-        assert!(n.raft.propose_voters(now, BTreeSet::from([NodeId(1), NodeId(2)]), &mut n.io, &mut Out::default()).is_some());
+        let one_more = BTreeSet::from([NodeId(1), NodeId(2)]);
+        assert!(n.raft.propose_voters(now, one_more, &mut n.io, &mut Out::default()).is_some());
     }
 
     #[test]
@@ -1346,7 +1377,8 @@ mod tests {
         let two = BTreeSet::from([NodeId(1), NodeId(2)]);
         assert!(n.raft.propose_voters(now, two.clone(), &mut n.io, &mut out).is_some());
         // more than one node at a time
-        assert!(n.raft.propose_voters(now, BTreeSet::from([NodeId(1), NodeId(2), NodeId(3)]), &mut n.io, &mut out).is_none());
+        let three = BTreeSet::from([NodeId(1), NodeId(2), NodeId(3)]);
+        assert!(n.raft.propose_voters(now, three, &mut n.io, &mut out).is_none());
         c.settle();
         // 2 does not answer, so the change cannot commit, nor can anything
         // else: the price of two voters
@@ -1454,7 +1486,11 @@ mod tests {
             Message::VoteReply { term: Term(1), granted: false },
             Message::Append {
                 term: Term(1), prev: Index(2), prev_term: Term(3), commit: Index(4), round: 5,
-                entries: vec![e, Entry { term: Term(4), body: Body::Noop }, Entry { term: Term(4), body: Body::Command(Bytes(vec![1])) }],
+                entries: vec![
+                    e,
+                    Entry { term: Term(4), body: Body::Noop },
+                    Entry { term: Term(4), body: Body::Command(Bytes(vec![1])) },
+                ],
             },
             Message::AppendReply { term: Term(1), ok: true, index: Index(2), round: 3 },
             Message::Snapshot {

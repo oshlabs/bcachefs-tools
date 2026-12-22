@@ -348,6 +348,7 @@ mod tests {
 
     fn sample(r: &mut Rng) -> Sample {
         let n = |r: &mut Rng| r.below(4) as usize;
+        let kind = |r: &mut Rng| if r.chance(1, 2) { Kind::Store } else { Kind::Witness };
         Sample {
             a:    r.u64() as u8,
             b:    r.u64() as u16,
@@ -355,7 +356,7 @@ mod tests {
             d:    r.u64(),
             flag: r.chance(1, 2),
             opt:  r.chance(1, 2).then(|| r.u64() as u32),
-            list: (0..n(r)).map(|_| (r.u64() as u16, if r.chance(1, 2) { Kind::Store } else { Kind::Witness })).collect(),
+            list: (0..n(r)).map(|_| (r.u64() as u16, kind(r))).collect(),
             blob: Bytes((0..n(r) * 7).map(|_| r.u64() as u8).collect()),
             name: (0..n(r)).map(|_| char::from(b'a' + r.below(26) as u8)).collect(),
             uuid: core::array::from_fn(|_| r.u64() as u8),
