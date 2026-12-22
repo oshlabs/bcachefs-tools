@@ -787,10 +787,10 @@ impl Authority {
             let learners = self.map.nodes().keys().filter(|n| !self.raft.voters().contains(n)).copied().collect();
             self.raft.set_learners(now, learners);
         }
+        self.events.push(Event::Applied { epoch, changes, results: applied.results });
         for (id, results) in own {
             self.answered(id, epoch, results);
         }
-        self.events.push(Event::Applied { epoch, changes, results: applied.results });
     }
 
     /// After the map has changed: the lease that waited for it, and whether
@@ -1708,6 +1708,10 @@ mod tests {
         assert_eq!(b.answer(1, third), Some(vec![Err(Refused::NoNode), Err(Refused::Done)]));
         let together = |e: &Event| matches!(e, Event::Applied { changes, .. } if changes.len() == 3);
         assert!(b.nodes[&n(2)].events.iter().any(together));
+        // The shell hears of the entry before it hears of the answers that are of it
+        let events = &b.nodes[&n(1)].events;
+        let answer = events.iter().position(|e| matches!(e, Event::Answer { id, .. } if *id == third));
+        assert!(events.iter().position(together) < answer);
 
         // A request outlasts the leader it was first sent to
         b.crash(1);
