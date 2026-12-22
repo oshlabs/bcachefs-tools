@@ -102,7 +102,9 @@ runs thousands of seeds; longer runs go nightly.
   that breaks it, and a unit test has to fail for each: over a hundred for
   the authority, some sixty for the map, some thirty for placement,
   twenty-five for the voters. Of Raft's, about as many, a unit test
-  catches all but three and its simulator those three. The simulators are
+  catches all but three and its simulator those three. The changes are
+  tables on the branch `cluster-rules`, which follows this one, with the
+  script that runs them; they are no part of the tree. The simulators are
   run against the same changes, which shows what they can see: within
   five thousand seeds they notice about half of them, and the map's most.
   The authority's does not see stores that are copied or records that are
