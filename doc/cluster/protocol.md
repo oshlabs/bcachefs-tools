@@ -378,7 +378,7 @@ objects, byte ranges or map keys it does not hold at the version its log
 says they have. A replica is *complete* for an object that is not in the
 set. Entries enter the set in three ways: the log shows a change the
 replica did not receive (4.3), local data is lost (4.5), or a backfill has
-not reached the object yet (4.4).
+not reached the object yet, or has found it to differ (4.4).
 
 A replica never serves, and never offers to a peer, anything in its missing
 set. No other replica has to know the set: each keeps for itself the rule
@@ -442,15 +442,25 @@ unscanned. From there on it receives the log as any learner does (4.3).
 
 The learner then walks the group in hash order. It asks the primary, or
 another replica that G12 allows, for the names and versions in the next
-range of hashes, compares them with what it has, fetches what differs and
-deletes what the other no longer has. The learner sets the pace, and one
-that starts again goes on from its cursor, which is persistent; the
-primary keeps nothing for it. A replica that returns after a long outage
-with most of its data intact moves only the difference. What lies ahead of
-the cursor is in its missing set (4.1) without being listed there: an
-entry that replaces such an object whole is applied, any other is skipped
-once it is committed (G9), and the scan brings the object at a version at
-least as new.
+range of hashes, and compares them with what it has. What differs it lists
+in its missing set by name: an object that the other has at another
+version, or that only one of the two has. The cursor then moves on, and
+what was listed is fetched as any missing object is (4.3); of an object
+that the other no longer has, the fetch brings that there is none. The
+learner sets the pace, and one that starts again goes on from its cursor,
+which is persistent; the primary keeps nothing for it. A replica that
+returns after a long outage with most of its data intact moves only the
+difference. What lies ahead of the cursor is in its missing set (4.1)
+without being listed there: an entry that replaces such an object whole,
+or deletes it, is applied; any other is skipped once it is committed (G9)
+and lists the object, which is then fetched at a version at least as new.
+
+An object ahead of the cursor is listed before it is fetched, and not
+fetched as it is, so that the fetch can be held against one entry: the
+last that the learner applied when it listed the object, or a later one
+that the object did not get (4.3). Unlisted, it could only be held against
+the last entry that changed anything ahead of the cursor, and a delete
+leaves nothing behind to tell that by.
 
 - **G12.** A scan record or a fetched piece is taken only from a replica
   that has applied at least up to the point where the learner's log

@@ -449,10 +449,11 @@ What a group replica asks:
   entries after the end of the log, each with its payload inline, staged
   or absent; drop the tail (G2); start the log again at a point, which
   leaves all the group's data unscanned (4.4); apply up to a commit point;
-  install an object, ranges of a blob or keys of a map as of an entry,
-  which the store takes or refuses as stale; move the backfill cursor;
-  trim applied entries from the head; make the replica, set its local
-  copies, drop it.
+  note that an object is not as a complete replica has it, which lists it
+  as missing; install an object, ranges of a blob or keys of a map as of
+  an entry, which the store takes or refuses as stale; move the backfill
+  cursor; trim applied entries from the head; make the replica, set its
+  local copies, drop it.
 - **Staging** a payload, outside that order: it is slow, and must not hold
   up the log of its group.
 - **Reads**: the log, to send it again and for its request ids; for
@@ -475,25 +476,35 @@ The contract:
 2. **Reads are atomic.** A read shows an object as some applied point left
    it, never between two entries or inside one.
 3. **Durability.** The store reports in order how many of the appends, tail
-   drops and restarts are durable. An install and a move of the cursor are
-   answered when they are durable: a replica says that it is whole, or done
-   with its backfill, only of what a crash cannot take back. Nothing waits
-   for an apply or a trim to be durable.
+   drops and restarts that a replica asked for since the node started are
+   durable. An install and a move of the cursor are answered when they are
+   durable: a replica says that it is whole, or done with its backfill,
+   only of what a crash cannot take back. A drop is answered when it is
+   durable, and the store reports nothing of the replica after that: one
+   that is made again in its place counts from nothing. Nothing waits for
+   an apply or a trim to be durable.
 4. **A crash** keeps the changes up to some point of their order, and at
    least those reported durable. Staged data that no durable entry names
    is gone.
 5. **The rules about data are the store's**, kept in one step with the
    data. An entry is not applied to an object, or to a map key, that
    already is at its version or a later one (G5). An entry without payload
-   leaves what it touches missing, and a change to part of an object that
-   is missing, or that a backfill has not reached, changes nothing (4.3 to
-   4.5); with the missing piece the store notes that entry, as the last one
-   the piece did not get. An install is taken only for what is still
-   missing, and only if it is as of that entry or a later one (4.3, G12).
+   leaves what it touches missing, and a change to part of a blob that is
+   missing, or that a backfill has not reached, changes nothing (4.3 to
+   4.5); a map takes the keys of a batch in any case (G9), and what was
+   missing of it stays missing. With a missing piece the store notes the
+   last entry of it that the log has passed: one that left it missing, one
+   that changed nothing, or one that the piece was ahead of (G5). An
+   install is taken only for what the missing set lists, and only if it is
+   as of that entry or a later one (4.3, G12). What a backfill has not
+   reached is not listed: an object there that a scan finds to differ is
+   noted first, and is then missing as of what the replica has applied.
+   Where a log starts again, what was listed before is missing as of the
+   point where it starts.
 6. **Completeness.** The store says when an object stops or starts being
-   whole, whatever the cause: damage, an entry applied, an install. A core
-   keeps its replica's missing set in memory from that, and reads it once
-   when the node starts.
+   whole, whatever the cause: damage, an entry applied, a note, an install.
+   A core keeps its replica's missing set in memory from that, and reads it
+   once when the node starts.
 7. **Failure.** A change that the store cannot make is the end of the node.
    Staging can fail: no space, no device to write to.
 
