@@ -6,3 +6,7 @@ rust-version = "1.89.0"
 
 [lib]
 path = "lib.rs"
+
+[features]
+# The store in memory, for the simulator and for tests of a real store.
+model = []

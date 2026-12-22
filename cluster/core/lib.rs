@@ -13,6 +13,8 @@ pub mod authority;
 pub mod ids;
 pub mod io;
 pub mod map;
+#[cfg(any(test, feature = "model"))]
+pub mod model;
 pub mod msg;
 pub mod object;
 pub mod placement;
