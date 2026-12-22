@@ -84,12 +84,13 @@ whose maintainer does not know it exists.
      ten million keys shaped like S3's. It holds, with three changes that
      are now in [store.md](store.md#ordered-maps).
 - **Measurements**: a disk pulled under load; repair time on a filled
-  instance; where one journal limits an all-flash host.
+  instance; where one journal limits an all-flash host. Still to do: the
+  spikes ran on image files, and these need raw devices.
 - **Test infrastructure.** No cargo test opens an instance today, and the
   tree has no block device that simulates a crash or injects errors. Both
-  are needed in phase 3; decide their shape now. A device is a file
-  descriptor behind `os/linux_user/blkdev.rs`, which is where a simulated
-  one would go.
+  are needed in phase 3. Their shape is proposed in
+  [verification.md](verification.md#3-the-store): a plan for a device,
+  set by a test, in `os/linux_user/blkdev.rs`, where every bio passes.
 
 Exit: the documents agreed; the specification checked; each spike's verdict
 in the notes.

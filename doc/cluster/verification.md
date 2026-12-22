@@ -87,6 +87,22 @@ runs thousands of seeds; longer runs go nightly.
 - **ktest.** The module builds, and the existing tests pass with the feature
   off and on.
 
+How, as proposed after the spikes:
+
+- **A plan for a device**, set by a test, in the userspace port's block
+  layer, where every bio passes. It fails reads or writes, before they
+  are issued; it delays them; or it forgets writes until the device's
+  next flush.
+- **Tests in one process** format and open an instance on image files,
+  run against the model, and end with fsck.
+- **Crash tests** run the workload in a child process on devices that
+  forget, kill it, reopen, and check the state against what the model
+  allows for the operations that were acknowledged. A process killed on
+  plain files tests less than it seems: every write that completed is in
+  the file, flushed or not.
+- **A stall report.** When nothing commits for some seconds, a test
+  prints the journal, every transaction and the scheduler's state.
+
 ## 4. System tests
 
 - Real daemons on loopback, with faults from a proxy or netem, `kill -9`
