@@ -100,7 +100,7 @@ impl Machine for Node {
 
 /// Leases short enough that many run out in a run. Two elections fit
 /// between a heartbeat and the wait of L4, as the authority's Config asks.
-fn settings() -> Settings {
+pub(crate) fn settings() -> Settings {
     let ms = Duration::from_millis;
     Settings { heartbeat: ms(400), lease: ms(1600), rho: 50_000, down_out: ms(6000) }
 }
@@ -170,7 +170,7 @@ enum Entry {
 pub struct Checker {
     /// The map as the log makes it. From the epoch it began at: the entry
     /// of each epoch after it, and a hash of the map at each.
-    model:     Map,
+    pub(crate) model: Map,
     base:      u64,
     entries:   Vec<Entry>,
     hashes:    Vec<u64>,
@@ -190,7 +190,7 @@ pub struct Checker {
 }
 
 impl Checker {
-    fn new(map: &Map) -> Checker {
+    pub(crate) fn new(map: &Map) -> Checker {
         Checker {
             model:   map.clone(),
             base:    map.epoch().0,
@@ -360,11 +360,23 @@ impl Checker {
         );
     }
 
+    /// The run as numbers; @lost nodes went for good.
+    pub(crate) fn outcome(self, w: &World<Node>, lost: usize) -> Outcome {
+        Outcome {
+            lost,
+            nodes: w.ids().count(),
+            epochs: self.model.epoch().0 - self.base,
+            terms: self.leaders.len(),
+            voters: self.voters.len(),
+            ..self.out
+        }
+    }
+
     /// What holds once the faults are over: every node of the map but the
     /// @dead is up and holds its lease, under one leader and the voters that
     /// the map asks for, and every group that has a node in sync which is
     /// not dead is led, and is as near to its target as the map lets it be.
-    fn settled(&self, w: &World<Node>, gone: &BTreeSet<NodeId>, dead: &BTreeSet<NodeId>) {
+    pub(crate) fn settled(&self, w: &World<Node>, gone: &BTreeSet<NodeId>, dead: &BTreeSet<NodeId>) {
         let nodes: Vec<(NodeId, &Node)> = w.machines().filter(|(id, _)| !gone.contains(id)).collect();
         let leaders: Vec<NodeId> = nodes.iter().filter(|(_, n)| n.a.raft().is_leader()).map(|(id, _)| *id).collect();
         let [leader] = leaders[..] else { panic!("not one leader, once it is quiet: {leaders:?}") };
@@ -443,31 +455,31 @@ fn undone(model: &Map, id: GroupId, dead: &BTreeSet<NodeId>) -> Option<Change> {
 }
 
 /// The driver as the shells of the nodes, and as their stores.
-struct Shells {
+pub(crate) struct Shells {
     /// Clocks within five percent of true, as rho allows, or all at the ends
     /// of that.
     clocks: Rng,
     ends:   bool,
     /// The nodes that the map has no more.
-    gone:   BTreeSet<NodeId>,
+    pub(crate) gone: BTreeSet<NodeId>,
     /// What a store has asked for its groups and has no answer to yet: the
     /// start that asked, and the request.
     busy:   BTreeMap<NodeId, (u64, u64)>,
 }
 
 impl Shells {
-    fn new(rng: &mut Rng) -> Shells {
+    pub(crate) fn new(rng: &mut Rng) -> Shells {
         Shells { clocks: Rng::new(rng.u64()), ends: rng.chance(1, 2), gone: BTreeSet::new(), busy: BTreeMap::new() }
     }
 
-    fn drift(&mut self) -> i64 {
+    pub(crate) fn drift(&mut self) -> i64 {
         match self.ends {
             true => [-50_000, 50_000][self.clocks.below(2) as usize],
             false => self.clocks.range(0, 100_000) as i64 - 50_000,
         }
     }
 
-    fn alive(&self, w: &World<Node>) -> Vec<NodeId> {
+    pub(crate) fn alive(&self, w: &World<Node>) -> Vec<NodeId> {
         w.ids().filter(|id| !self.gone.contains(id)).collect()
     }
 
@@ -475,7 +487,7 @@ impl Shells {
     /// snapshot of a member that has applied its Join. One that the map has
     /// no more is left as it is, running or not: nobody tells it, and
     /// nothing more is asked of it.
-    fn grow(&mut self, w: &mut World<Node>, model: &Map) {
+    pub(crate) fn grow(&mut self, w: &mut World<Node>, model: &Map) {
         self.gone.extend(w.ids().filter(|id| !model.nodes().contains_key(id)));
         for (id, n) in model.nodes() {
             if w.ids().any(|have| have == *id) {
@@ -497,7 +509,7 @@ impl Shells {
     /// that is up and that the group is to keep, and lets go of a group
     /// that another member is to lead; and a store says that it keeps the
     /// copies that it is to.
-    fn serve(&mut self, w: &mut World<Node>, check: &mut Checker) {
+    pub(crate) fn serve(&mut self, w: &mut World<Node>, check: &mut Checker) {
         for id in self.alive(w) {
             let Some(n) = w.machine(id).filter(|n| n.a.fault().is_none()) else { continue };
             let asked = |(born, request): &(u64, u64)| *born == n.born && check.asked.contains_key(&(id, *request));
@@ -532,7 +544,7 @@ impl Shells {
 
     /// The cluster is left to itself for @nanos: every node runs but the
     /// @dead.
-    fn rest(&mut self, w: &mut World<Node>, check: &mut Checker, dead: &BTreeSet<NodeId>, nanos: u64) {
+    pub(crate) fn rest(&mut self, w: &mut World<Node>, check: &mut Checker, dead: &BTreeSet<NodeId>, nanos: u64) {
         let end = w.now() + nanos;
         while w.now() < end {
             self.grow(w, &check.model);
@@ -548,6 +560,97 @@ enum End {
     Mend(NodeId, NodeId),
     Crash(NodeId),
     Pause(NodeId, u64),
+}
+
+/// What goes wrong: links that lose what they carry or are cut, and nodes
+/// that crash, pause and stall.
+pub(crate) struct Faults {
+    ends: BTreeMap<u64, Vec<End>>,
+}
+
+impl Faults {
+    /// A world with the network and the disks that a seed gives it.
+    pub(crate) fn world(rng: &mut Rng) -> (World<Node>, Faults) {
+        let mut w = World::<Node>::new(rng.u64());
+        w.net.delay = Delay { from: MS / 5, to: [2, 10, 40][rng.below(3) as usize] * MS, slow: 40 };
+        w.net.loss = [0, 50, 10][rng.below(3) as usize];
+        w.net.twice = [0, 30][rng.below(2) as usize];
+        w.disk = Delay { from: MS / 10, to: [1, 5, 30][rng.below(3) as usize] * MS, slow: 30 };
+        w.bounce = [0, 0, 4000, 800][rng.below(4) as usize];
+        (w, Faults { ends: BTreeMap::new() })
+    }
+
+    /// The world runs until @until, through the faults that end on the way.
+    pub(crate) fn run_until(&mut self, w: &mut World<Node>, check: &mut Checker, until: u64) {
+        while let Some(due) = self.ends.first_entry().filter(|due| *due.key() <= until) {
+            let (at, due) = due.remove_entry();
+            w.run_until(at, |w| check.check(w));
+            for end in due {
+                match end {
+                    End::Mend(a, b) => w.net.cut.retain(|link| *link != (a, b) && *link != (b, a)),
+                    End::Crash(id) => w.crash(id),
+                    End::Pause(id, nanos) => w.pause(id, nanos),
+                }
+            }
+        }
+        w.run_until(until, |w| check.check(w));
+    }
+
+    /// Something goes wrong for one of @ids, or for all of them; or
+    /// something that went wrong is mended.
+    pub(crate) fn strike(&mut self, w: &mut World<Node>, rng: &mut Rng, ids: &[NodeId]) {
+        let any = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
+        let leader = w.machines().find(|(id, n)| ids.contains(id) && n.a.raft().is_leader()).map(|(id, _)| id);
+        match rng.below(44) {
+            0..6 => w.crash(any(rng)),
+            6..18 => w.start(any(rng)),
+            18..22 => {
+                let (a, b) = (any(rng), any(rng));
+                w.cut(a, b, rng.chance(2, 3));
+            }
+            22..27 => w.heal(),
+            27..31 => w.pause(any(rng), span(rng)),
+            31..34 => w.stall(any(rng), span(rng)),
+            // A node hears nothing of the leader for a while, or of anyone,
+            // and when that while is over the leader may be gone
+            34..40 => {
+                let node = any(rng);
+                let at = w.now() + span(rng);
+                let of: Vec<NodeId> = match leader.filter(|l| *l != node && rng.chance(1, 2)) {
+                    Some(leader) => vec![leader],
+                    None => ids.iter().copied().filter(|other| *other != node).collect(),
+                };
+                for other in of {
+                    w.cut(node, other, true);
+                    self.ends.entry(at).or_default().push(End::Mend(node, other));
+                }
+                if let Some(leader) = leader.filter(|_| rng.chance(1, 3)) {
+                    let end = if rng.chance(1, 2) { End::Crash(leader) } else { End::Pause(leader, span(rng)) };
+                    self.ends.entry(at.saturating_sub(rng.range(0, 300 * MS))).or_default().push(end);
+                }
+            }
+            // The nodes are in two parts for a while
+            40..43 => {
+                let at = w.now() + span(rng);
+                let (one, other): (Vec<NodeId>, Vec<NodeId>) = ids.iter().partition(|_| rng.chance(1, 2));
+                for (a, b) in one.iter().flat_map(|a| other.iter().map(move |b| (*a, *b))) {
+                    w.cut(a, b, true);
+                    self.ends.entry(at).or_default().push(End::Mend(a, b));
+                }
+            }
+            // The power goes
+            _ => ids.iter().for_each(|id| w.crash(*id)),
+        }
+    }
+
+    /// The faults are over: every node can be reached, and nothing is lost
+    /// on the way. A node that is down stays so until somebody starts it.
+    pub(crate) fn end(&mut self, w: &mut World<Node>) {
+        w.heal();
+        w.net.loss = 0;
+        w.bounce = 0;
+        self.ends.clear();
+    }
 }
 
 /// How long a fault lasts: any time, or about one of the times that the
@@ -629,13 +732,7 @@ fn ask(w: &mut World<Node>, check: &mut Checker, generator: &mut Gen, via: NodeI
 /// until it settles, and quiet once more after nodes have gone for good.
 pub fn run(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
-    let mut w = World::<Node>::new(rng.u64());
-    w.net.delay = Delay { from: MS / 5, to: [2, 10, 40][rng.below(3) as usize] * MS, slow: 40 };
-    w.net.loss = [0, 50, 10][rng.below(3) as usize];
-    w.net.twice = [0, 30][rng.below(2) as usize];
-    w.disk = Delay { from: MS / 10, to: [1, 5, 30][rng.below(3) as usize] * MS, slow: 30 };
-    w.bounce = [0, 0, 4000, 800][rng.below(4) as usize];
-
+    let (mut w, mut faults) = Faults::world(&mut rng);
     let mut shells = Shells::new(&mut rng);
     let mut generator = Gen { rng: Rng::new(rng.u64()), joined: 1, room: rng.range(1, 6) as usize };
     let about = generator.about(1);
@@ -647,75 +744,22 @@ pub fn run(seed: u64) -> Outcome {
 
     let mut check = Checker::new(w.machine(NodeId(1)).expect("it has started").a.map());
 
-    let mut ends: BTreeMap<u64, Vec<End>> = BTreeMap::new();
     while w.now() < 45 * SEC {
         let until = w.now() + rng.range(10 * MS, 250 * MS);
-        while let Some(due) = ends.first_entry().filter(|due| *due.key() <= until) {
-            let (at, due) = due.remove_entry();
-            w.run_until(at, |w| check.check(w));
-            for end in due {
-                match end {
-                    End::Mend(a, b) => w.net.cut.retain(|link| *link != (a, b) && *link != (b, a)),
-                    End::Crash(id) => w.crash(id),
-                    End::Pause(id, nanos) => w.pause(id, nanos),
-                }
-            }
-        }
-        w.run_until(until, |w| check.check(w));
+        faults.run_until(&mut w, &mut check, until);
         shells.grow(&mut w, &check.model);
         shells.serve(&mut w, &mut check);
 
         let ids = shells.alive(&w);
-        let any = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
-        let leader = w.machines().find(|(id, n)| ids.contains(id) && n.a.raft().is_leader()).map(|(id, _)| id);
         match rng.below(100) {
-            0..56 => ask(&mut w, &mut check, &mut generator, any(&mut rng)),
-            56..62 => w.crash(any(&mut rng)),
-            62..74 => w.start(any(&mut rng)),
-            74..78 => {
-                let (a, b) = (any(&mut rng), any(&mut rng));
-                w.cut(a, b, rng.chance(2, 3));
-            }
-            78..83 => w.heal(),
-            83..87 => w.pause(any(&mut rng), span(&mut rng)),
-            87..90 => w.stall(any(&mut rng), span(&mut rng)),
-            // A node hears nothing of the leader for a while, or of anyone,
-            // and when that while is over the leader may be gone
-            90..96 => {
-                let node = any(&mut rng);
-                let at = w.now() + span(&mut rng);
-                let of: Vec<NodeId> = match leader.filter(|l| *l != node && rng.chance(1, 2)) {
-                    Some(leader) => vec![leader],
-                    None => ids.iter().copied().filter(|other| *other != node).collect(),
-                };
-                for other in of {
-                    w.cut(node, other, true);
-                    ends.entry(at).or_default().push(End::Mend(node, other));
-                }
-                if let Some(leader) = leader.filter(|_| rng.chance(1, 3)) {
-                    let end = if rng.chance(1, 2) { End::Crash(leader) } else { End::Pause(leader, span(&mut rng)) };
-                    ends.entry(at.saturating_sub(rng.range(0, 300 * MS))).or_default().push(end);
-                }
-            }
-            // The nodes are in two parts for a while
-            96..99 => {
-                let at = w.now() + span(&mut rng);
-                let (one, other): (Vec<NodeId>, Vec<NodeId>) = ids.iter().partition(|_| rng.chance(1, 2));
-                for (a, b) in one.iter().flat_map(|a| other.iter().map(move |b| (*a, *b))) {
-                    w.cut(a, b, true);
-                    ends.entry(at).or_default().push(End::Mend(a, b));
-                }
-            }
-            // The power goes
-            _ => ids.iter().for_each(|id| w.crash(*id)),
+            0..56 => ask(&mut w, &mut check, &mut generator, ids[rng.below(ids.len() as u64) as usize]),
+            _ => faults.strike(&mut w, &mut rng, &ids),
         }
     }
 
     // The quiet end: every node of the map is up and reachable, and nothing
     // is lost. What was asked and not answered is still asked.
-    w.heal();
-    w.net.loss = 0;
-    w.bounce = 0;
+    faults.end(&mut w);
     let mut dead = BTreeSet::new();
     loop {
         shells.rest(&mut w, &mut check, &dead, 25 * SEC);
@@ -751,13 +795,7 @@ pub fn run(seed: u64) -> Outcome {
         }
     }
 
-    let mut out = check.out;
-    out.lost = dead.len();
-    out.nodes = w.ids().count();
-    out.epochs = check.model.epoch().0 - check.base;
-    out.terms = check.leaders.len();
-    out.voters = check.voters.len();
-    out
+    check.outcome(&w, dead.len())
 }
 
 /// Fewer than half of the voters crash, and of the other nodes whoever, and
@@ -773,7 +811,7 @@ fn lose(w: &mut World<Node>, model: &Map, rng: &mut Rng) -> BTreeSet<NodeId> {
     dead
 }
 
-fn ask_for(w: &mut World<Node>, check: &mut Checker, via: NodeId, changes: Vec<Change>) -> u64 {
+pub(crate) fn ask_for(w: &mut World<Node>, check: &mut Checker, via: NodeId, changes: Vec<Change>) -> u64 {
     let id = w.with(via, |n, now| n.request(now, changes.clone())).expect("the node is up");
     check.asked.insert((via, id), changes);
     id
