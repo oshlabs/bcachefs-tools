@@ -56,7 +56,7 @@ pub fn wanted(map: &Map, voters: &BTreeSet<NodeId>, leader: NodeId) -> BTreeSet<
 }
 
 /// A node that names no rack is in one of its own.
-fn rack<'a>(id: &NodeId, n: &'a Node) -> (Option<&'a str>, Option<NodeId>) {
+pub(crate) fn rack<'a>(id: &NodeId, n: &'a Node) -> (Option<&'a str>, Option<NodeId>) {
     match n.about.rack.as_str() {
         ""   => (None, Some(*id)),
         rack => (Some(rack), None),
