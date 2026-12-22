@@ -66,8 +66,10 @@ Checkers:
 - convergence: when faults stop, every group is served, every missing set
   empties, and replicas are identical.
 
-A failing seed replays exactly, and its fault schedule can be shrunk. CI
-runs thousands of seeds; longer runs go nightly.
+A failing seed replays exactly. `cargo test` runs a few hundred seeds, and
+the long runs are made by hand when a phase ends. Still to come: a job that
+runs seeds on a schedule, and a tool that shrinks the fault schedule of a
+seed that fails.
 
 - **State.** The cores of the authority run under it, in `cluster/sim/`:
   Raft; the map, fed changes that a seed makes up; and the authority, which
