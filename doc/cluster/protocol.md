@@ -93,7 +93,9 @@ cannot reach has stopped serving.
 - **L4.** The leader marks a node down no earlier than
   *W = D (1 + rho) / (1 - rho)* plus a margin after the arrival of the last
   heartbeat it acknowledged. A new leader marks no node down during its
-  first *W*. From the moment a leader proposes to mark a node down until
+  first *W*, and neither does a leader that did not run for *h* or longer,
+  from when it runs again: the heartbeats that arrived meanwhile it has yet
+  to read. From the moment a leader proposes to mark a node down until
   that command is applied, it acknowledges no heartbeat of the node, and a
   new leader acknowledges none before it has applied every command it
   inherited.
