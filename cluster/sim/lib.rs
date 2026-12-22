@@ -23,6 +23,7 @@ use bcachefs_cluster_core::record::{self, Persist, RecordKey};
 use bcachefs_cluster_core::time::Instant;
 use bcachefs_cluster_core::wire;
 
+pub mod map;
 pub mod raft;
 
 /// A test over seeds. SIM_SEED=n runs that seed alone, and says what came of
