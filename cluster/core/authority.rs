@@ -608,7 +608,7 @@ impl Authority {
         let groups = |of: fn(&Group) -> bool| self.map.groups().iter().filter(move |(_, g)| of(g)).map(|(id, _)| *id);
         let (orphans, moving) = (groups(|g| g.primary().is_none()).collect(), groups(|g| !g.placed()).collect());
         self.lead = Some(Lead {
-            term, since: now, from, orphans, moving, stale: true, dirty: true, looked: now, held: from,
+            term, since: now, from, orphans, moving, stale: true, looked: now, held: from,
             ..Lead::default()
         });
     }
