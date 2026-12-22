@@ -88,9 +88,10 @@ Every committed change gives the map a new **epoch**. A group's
 configuration epoch is the map epoch of its last change, so all epochs are
 comparable.
 
-Every message carries the sender's map epoch. A node or client that sees a
-newer epoch fetches the missing deltas from the peer that showed it. The
-authority leader also pushes new epochs to the nodes they concern.
+Every message carries the sender's map epoch. The nodes follow the
+authority's log, with a vote or without, so the leader brings every epoch
+to each of them. A client that sees a newer epoch fetches the missing
+deltas from the node that showed it.
 
 ## Placement
 

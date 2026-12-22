@@ -78,18 +78,21 @@ while it holds a lease, so that the authority can know when a node it
 cannot reach has stopped serving.
 
 - **L1.** A node sends the leader a heartbeat every *h*. It carries the
-  node's incarnation, the map epoch the node has applied, and store
-  statistics. The node notes its own clock at each send.
+  node's incarnation and the number drawn for it (2.4), the map epoch the
+  node has applied, and the node's clock at the send, which the
+  acknowledgement brings back. Store statistics are to travel with it as
+  well; there are none yet.
 - **L2.** The leader acknowledges a heartbeat only after it has confirmed
   that it is still leader, by a round with a quorum of voters that it
   started after the heartbeat arrived. One round serves every heartbeat
-  waiting for it. The acknowledgement carries the current epoch and the map
-  deltas the node lacks. Only a node that the map says is up is
-  acknowledged: one that is down is marked up first, and the deltas show it
-  what it lost.
+  waiting for it. The acknowledgement carries the current epoch. What
+  changed in the map reaches the node by the authority's log, which the
+  leader sends to every node of the map, with a vote or without. Only a
+  node that the map says is up is acknowledged: one that is down is marked
+  up first, and the log shows it what it lost.
 - **L3.** A node that receives the acknowledgement of a heartbeat it sent
-  at its time *t* first applies the deltas, and then holds a lease until
-  *t + D*.
+  at its time *t* holds a lease until *t + D*, once it has applied the map
+  up to the epoch of the acknowledgement.
 - **L4.** The leader marks a node down no earlier than
   *W = D (1 + rho) / (1 - rho)* plus a margin after the arrival of the last
   heartbeat it acknowledged. A new leader marks no node down during its
@@ -109,8 +112,8 @@ command that marks a node down may be committed by a later leader than the
 one that proposed it; by L4 neither grants the node a lease in between.
 
 *Claim B.* A node whose heartbeat reports applied epoch *E* holds no role it
-lost in an epoch up to *E*. This is L3: the lease is only extended after
-the deltas are applied.
+lost in an epoch up to *E*. This is L3: the lease is only extended once the
+map is applied that far.
 
 ### 2.4 Node life cycle
 
@@ -546,9 +549,9 @@ For the specification and the simulator's checkers.
 
 | Message | From, to | Content |
 |---|---|---|
-| Raft messages | voters | The authority's own replication. |
+| Raft messages | nodes | The authority's log: replicated among the voters, and sent by the leader to every other node of the map. |
 | Heartbeat, acknowledgement | node, leader | L1 to L3. |
-| Map request, deltas | anyone | Catch up on the map. |
+| Map request, deltas | client, any node | Catch up on the map. A node has the log for that. |
 | Request, reply | client, primary | An operation; its result, or "not the primary" with a newer epoch. |
 | Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3). |
 | Log position, missing set | primary, replica | Starting as primary (3.6); reports of new damage (4.5). |
