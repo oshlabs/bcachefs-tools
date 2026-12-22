@@ -39,7 +39,8 @@ cited.
 - **Authority.** A Raft group among the node daemons (and a witness, if
   there is one). Its state machine is the cluster map.
 - **Witness.** A tiny daemon with no store. It only votes in the authority,
-  so that a two-node cluster can fail over by itself.
+  so that a two-node cluster can fail over by itself. Two stores are not
+  run without one (protocol.md, 2.5).
 - **Clients.** The S3 gateway, the block client and the CLI. They link the
   client core, cache the map, and talk to group primaries directly.
 

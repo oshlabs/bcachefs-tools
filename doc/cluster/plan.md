@@ -109,7 +109,8 @@ in the notes.
 Exit: in the simulator a cluster goes from one node to two, to three, back
 to two and to one, with crashes and partitions throughout, and the map's
 invariants hold over thousands of seeds. Two nodes with a witness fail over
-by themselves; two nodes without one need the promotion.
+by themselves. Of two nodes without one, the node that has no vote stops
+when the other is lost, and goes on when it is back.
 
 ## Phase 2: groups and the client
 
@@ -160,7 +161,9 @@ on.
   a connection of its own to each peer, so that a group's messages stay
   on one executor.
 - The adapter from `LocalStore` to `fs/cluster/`.
-- `bcachefs cluster`: init, join, node, witness, status, pool, promote.
+- `bcachefs cluster`: init, join, node, witness, status, pool. A second
+  store joins only where there is a witness, unless it is forced; status
+  says so of a cluster that has two stores and none.
 - The POSIX side mounted through FUSE from inside the daemon.
 - Tests with real daemons on loopback.
 
@@ -179,7 +182,8 @@ Exit: the subset passes on three nodes with faults injected.
 
 Adding and removing nodes and disks on a live cluster, throttled
 rebalancing, scrub and repair across replicas, the witness, rolling
-upgrades, health reporting and metrics.
+upgrades, health reporting and metrics. Recovery of a cluster whose voters
+are lost for good (protocol.md, 2.5).
 
 ## Phase 7: block device
 

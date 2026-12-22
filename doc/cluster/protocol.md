@@ -149,7 +149,7 @@ The leader manages the voters by itself.
 |---|---|
 | 1 | That node. |
 | 2, with a witness | Both nodes and the witness. Any one of the three may fail. |
-| 2, no witness | One of the two, here called the first: the leader, when the two become two. The second follows without a vote. |
+| 2, no witness | One of the two, here called the first: the leader, when the two become two. The second follows without a vote. Not a supported cluster. |
 | 3 or 4 | Three nodes. |
 | 5 and up | Five nodes, spread over racks. |
 
@@ -169,14 +169,20 @@ last; a leader that has given its own vote away steps down, and the others
 elect one. A step is taken only when most of the voters after it follow,
 because nothing is committed after it until they have it.
 
-**Two nodes without a witness.** If the second node fails, the first
-carries on by itself. If the first fails, nothing changes the map until an
-operator promotes the second with `bcachefs cluster promote`, asserting
-that the first is dead. That can lose data: the second node's copy of the
-map may be behind, and it cannot know which writes the first node accepted
-alone. The command says so and needs to be forced. The promoted node starts
-a new lineage of the map; if the old first node returns it must rejoin and
-drop what diverged. This is why the witness exists.
+**Two nodes without a witness** are not a supported cluster, and the
+command line sets none up unless it is forced to. The state has to be safe
+all the same: a cluster comes to it when its witness is lost for good. If
+the second node fails, the first carries on by itself. If the first fails,
+nothing changes the map, and the second stops serving when its leases run
+out; it goes on when the first is back. No command promotes the second. It
+cannot know which writes the first accepted alone, nor whether the first
+is dead at all, and an operator who is wrong about that has made two
+clusters of one. This is why the witness exists.
+
+**A lost quorum.** Voters that are lost for good, two of three or the one
+of two, leave a cluster that does not come back by itself. To bring up
+what is left of it is recovery: offline, by hand, and at the loss of what
+only the lost nodes held. That is a tool of phase 6 (plan.md).
 
 **The witness** is `bcachefs cluster witness` on any third machine. It
 holds the map and votes. It has no store and takes no part in groups.

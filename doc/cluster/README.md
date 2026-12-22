@@ -18,8 +18,8 @@ The features are Ceph's. The design is not: see
 
 ## Goals
 
-- Works on one node, on two, on three and up. A one-node cluster grows by
-  adding nodes; a node can be removed.
+- Works on one node, on two with a witness, on three and up. A one-node
+  cluster grows by adding nodes; a node can be removed.
 - A local POSIX mount and the cluster store share one instance, its disks and
   its free space.
 - Userspace first, with bcachefs as a library. In-kernel coexistence later.
@@ -75,8 +75,10 @@ These are settled. Changing one means changing these documents first.
 5. The distributed logic is Sans-IO: cores take events and return actions.
 6. The cluster map lives in a Raft group of our own, embedded in the node
    daemons.
-7. Two nodes: a small witness gives automatic failover; without one,
-   promotion is manual.
+7. Redundancy takes three parties: three stores, or two stores and a small
+   witness that only votes. Two stores without a witness are not a
+   supported cluster. Nothing promotes a store by hand: the one that has
+   no vote stops when the other is lost, and goes on when it is back.
 8. Replication first. Erasure coding across hosts later.
 9. S3 first and generic, with room kept for versioning, lifecycle, object
    lock and policies. Block second, for QEMU and Firecracker.
