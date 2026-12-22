@@ -10,6 +10,10 @@
 extern crate alloc;
 
 pub mod ids;
+pub mod io;
+pub mod msg;
+pub mod raft;
 pub mod rand;
+pub mod record;
 pub mod time;
 pub mod wire;

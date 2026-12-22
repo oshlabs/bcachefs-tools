@@ -2,25 +2,25 @@
 
 //! The numbers that name things in a cluster.
 
-use crate::wire::{Reader, Result, Wire, Writer};
-
 macro_rules! id {
     ($(#[$doc:meta])* $name:ident($int:ty)) => {
         $(#[$doc])*
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
         pub struct $name(pub $int);
 
-        impl Wire for $name {
-            fn enc(&self, w: &mut Writer) {
-                self.0.enc(w);
+        impl $crate::wire::Wire for $name {
+            fn enc(&self, w: &mut $crate::wire::Writer) {
+                $crate::wire::Wire::enc(&self.0, w);
             }
 
-            fn dec(r: &mut Reader<'_>) -> Result<Self> {
-                Ok($name(Wire::dec(r)?))
+            fn dec(r: &mut $crate::wire::Reader<'_>) -> $crate::wire::Result<Self> {
+                Ok($name($crate::wire::Wire::dec(r)?))
             }
         }
     };
 }
+
+pub(crate) use id;
 
 id! {
     /// A node, a store or a witness. The authority gives the number when the

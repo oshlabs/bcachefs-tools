@@ -271,6 +271,14 @@ impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
     }
 }
 
+/// Writes each value in turn.
+#[macro_export]
+macro_rules! enc {
+    ($w:expr; $($v:expr),* $(,)?) => {
+        $( $crate::wire::Wire::enc($v, $w); )*
+    };
+}
+
 /// Wire for a struct: its fields, in the order given.
 #[macro_export]
 macro_rules! wire_struct {
