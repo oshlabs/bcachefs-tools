@@ -110,6 +110,15 @@ the disks.
 A layout that cannot be satisfied (two local copies on a host with one disk)
 is reported as degraded by policy, not silently accepted.
 
+The table is of a pool that keeps hosts apart. What a pool keeps apart is
+a bound: while there are racks or hosts enough, each has one copy of a
+group at most, and when there are not, the copies go over those there are
+as evenly as they can. What the bound leaves open the balance decides. A
+pool that keeps only disks apart may so have two copies of a group on one
+large host, which lets it fill hosts of unequal size; one that keeps hosts
+apart can give a host no more than one copy of each group, however large
+the host.
+
 **Tables.** For each group the map lists its replicas. When nodes or weights
 change, the authority leader computes a new target that keeps the policy,
 balances stores by capacity, balances primaries, and moves as little as
