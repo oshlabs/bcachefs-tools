@@ -702,10 +702,9 @@ impl Authority {
             let held = core::mem::replace(&mut lead.held, self.raft.commit());
             let me = self.own.node;
             let follows = |(matched, heard): (Index, Instant)| matched >= held && heard >= looked;
-            let follows = |n: NodeId| self.raft.peer(n).is_some_and(follows);
-            let ready = |n: NodeId| n == me || self.map.nodes().get(&n).is_some_and(|n| n.up) && follows(n);
+            let follows = |n: NodeId| n == me || self.raft.peer(n).is_some_and(follows);
             let goal = voters::wanted(&self.map, self.raft.voters(), me);
-            let next = voters::step(self.raft.voters(), &goal, me, ready);
+            let next = voters::step(self.raft.voters(), &goal, me, follows);
             voters = next.and_then(|next| self.raft.propose_voters(now, next, io, &mut out));
         }
         lead.stepped = voters.is_some();
@@ -1537,13 +1536,14 @@ mod tests {
     fn a_node_that_is_down_gets_no_vote() {
         let mut b = Bench::new(4);
         assert_eq!(b.voters(), [1, 2, 3]);
-        // Node 4 holds the log and is down; node 3 is to give up its vote
+        // Node 4 holds the log and is down; node 3 gives up its vote, and the
+        // stores that are left to vote are two
         b.park = Some(|from, _, m| from == n(4) && matches!(m, msg::Message::Authority(_)));
         b.run(7000);
         assert!(!b.led().nodes()[&n(4)].up && b.map(4) == b.led());
         assert_eq!(b.ask(1, vec![Change::State { node: n(3), state: StoreState::Draining }]), [Ok(())]);
         b.run(2000);
-        assert_eq!(b.voters(), [1, 2, 3]);
+        assert_eq!(b.voters(), [1]);
 
         b.release();
         b.run(2000);

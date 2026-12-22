@@ -7,7 +7,9 @@
 //! The stores that count are those that are in, and one that is draining
 //! for as long as it holds a replica or placement names it: a store votes
 //! while it serves. One that is out has been given up on, and so has a
-//! witness that is out.
+//! witness that is out. One that is down counts while it votes, and it
+//! keeps its vote until it is out. With no vote it is given none: the table
+//! is read without it, or the voters would wait for it halfway, at two.
 //!
 //! ```text
 //! stores      voters
@@ -33,7 +35,7 @@ use crate::map::{Kind, Map, Node, StoreState};
 pub fn wanted(map: &Map, voters: &BTreeSet<NodeId>, leader: NodeId) -> BTreeSet<NodeId> {
     let of = |kind: Kind| map.nodes().iter().filter(move |(_, n)| n.kind == kind);
     let rank = |id: &NodeId, n: &Node| (!n.up, !voters.contains(id), *id);
-    let counts = |id: &NodeId, n: &Node| match n.state {
+    let counts = |id: &NodeId, n: &Node| (n.up || voters.contains(id)) && match n.state {
         StoreState::In       => true,
         StoreState::Draining => map.serves(*id),
         StoreState::Out      => false,
@@ -77,22 +79,27 @@ fn spread(stores: &[(&NodeId, &Node)], count: usize) -> BTreeSet<NodeId> {
 }
 
 /// The next set of voters on the way from @voters to @goal, if there is a
-/// step to take now. A node is added before one is removed, and when it is
-/// @ready: up, and holding the log. Of those to remove, one that is not
-/// ready goes first and the leader last.
+/// step to take now. A node is added before one is removed, and when it
+/// @follows: holds the log, and answers, as the leader does. Of those to
+/// remove, one that does not follow goes first and the leader last.
+///
+/// The step is an entry that the voters after it commit, and nothing is
+/// committed after it until they have. So most of them follow: with a vote
+/// taken from the wrong one of two nodes that do not, the nodes that are
+/// left would wait for one that may never come back.
 pub fn step(
     voters: &BTreeSet<NodeId>,
     goal: &BTreeSet<NodeId>,
     leader: NodeId,
-    ready: impl Fn(NodeId) -> bool,
+    follows: impl Fn(NodeId) -> bool,
 ) -> Option<BTreeSet<NodeId>> {
     let mut next = voters.clone();
     if goal.difference(voters).next().is_some() {
-        next.insert(*goal.difference(voters).find(|n| ready(**n))?);
+        next.insert(*goal.difference(voters).find(|n| follows(**n))?);
     } else {
-        next.remove(voters.difference(goal).min_by_key(|n| (ready(**n), **n == leader, **n))?);
+        next.remove(voters.difference(goal).min_by_key(|n| (follows(**n), **n == leader, **n))?);
     }
-    Some(next)
+    (2 * next.iter().filter(|n| follows(**n)).count() > next.len()).then_some(next)
 }
 
 #[cfg(test)]
@@ -175,9 +182,11 @@ mod tests {
         assert_eq!(b.wanted(&[1, 2], 2), set(&[2]));
         let witness = b.witness();
         assert_eq!(b.wanted(&[1], 1), set(&[1, 2, witness.0]));
-        // A witness that is down votes on, until it is given up on.
+        // A witness that is down votes on, until it is given up on, and gets
+        // no vote.
         b.down(witness.0);
         assert_eq!(b.wanted(&[1, 2, witness.0], 1), set(&[1, 2, witness.0]));
+        assert_eq!(b.wanted(&[1], 1), set(&[1]));
         b.change(Change::State { node: witness, state: StoreState::Out });
         assert_eq!(b.wanted(&[1, 2, witness.0], 1), set(&[1]));
 
@@ -236,6 +245,23 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_is_down_counts_while_it_votes() {
+        let mut b = Bench::new(3, &[]);
+        b.down(3);
+        assert_eq!(b.wanted(&[1, 2, 3], 1), set(&[1, 2, 3]));
+        // Without its vote these are two stores, which do not wait at two
+        // votes for the third.
+        assert_eq!(b.wanted(&[1], 1), set(&[1]));
+        assert_eq!(b.wanted(&[1, 2], 2), set(&[2]));
+
+        let mut b = Bench::new(5, &[]);
+        b.down(5);
+        assert_eq!(b.wanted(&[1, 2, 3], 1), set(&[1, 2, 3]));
+        assert_eq!(b.wanted(&[1, 2, 3, 4], 1), set(&[1, 2, 3]));
+        assert_eq!(b.wanted(&[1, 2, 3, 5], 1), set(&[1, 2, 3, 4, 5]));
+    }
+
+    #[test]
     fn five_voters_are_spread_over_racks() {
         let b = Bench::new(8, &["a", "a", "a", "a", "a", "b", "b", "c"]);
         assert_eq!(b.wanted(&[1, 2, 3, 4, 5], 1), set(&[1, 2, 6, 7, 8]));
@@ -246,21 +272,45 @@ mod tests {
         assert_eq!(b.wanted(&[1, 2, 3], 1), set(&[1, 3, 4]));
     }
 
+    /// A step where the nodes of @silent do not follow.
+    fn take(voters: &[u32], goal: &[u32], leader: u32, silent: &[u32]) -> Option<BTreeSet<NodeId>> {
+        let silent = set(silent);
+        step(&set(voters), &set(goal), n(leader), |id| !silent.contains(&id))
+    }
+
     #[test]
     fn a_step_adds_before_it_removes() {
-        let all = |_| true;
-        assert_eq!(step(&set(&[1, 2, 3]), &set(&[1, 2, 3]), n(1), all), None);
-        assert_eq!(step(&set(&[1]), &set(&[1, 2, 3]), n(1), all), Some(set(&[1, 2])));
-        assert_eq!(step(&set(&[1, 2, 3]), &set(&[1, 2, 4]), n(1), all), Some(set(&[1, 2, 3, 4])));
-        assert_eq!(step(&set(&[1, 2, 3, 4]), &set(&[1, 2, 4]), n(1), all), Some(set(&[1, 2, 4])));
+        assert_eq!(take(&[1, 2, 3], &[1, 2, 3], 1, &[]), None);
+        assert_eq!(take(&[1], &[1, 2, 3], 1, &[]), Some(set(&[1, 2])));
+        assert_eq!(take(&[1, 2, 3], &[1, 2, 4], 1, &[]), Some(set(&[1, 2, 3, 4])));
+        assert_eq!(take(&[1, 2, 3, 4], &[1, 2, 4], 1, &[]), Some(set(&[1, 2, 4])));
 
-        // A node that is not ready is not added, and nothing is removed while one is to be added.
-        assert_eq!(step(&set(&[1, 2, 3]), &set(&[1, 2, 4]), n(1), |id| id != n(4)), None);
-        assert_eq!(step(&set(&[1]), &set(&[1, 2, 3]), n(1), |id| id != n(2)), Some(set(&[1, 3])));
+        // A node that does not follow is not added, and nothing is removed
+        // while one is to be added.
+        assert_eq!(take(&[1, 2, 3], &[1, 2, 4], 1, &[4]), None);
+        assert_eq!(take(&[1], &[1, 2, 3], 1, &[2]), Some(set(&[1, 3])));
 
-        // Of those to remove: one that is not ready first, the leader last.
-        assert_eq!(step(&set(&[1, 2, 3]), &set(&[3]), n(1), all), Some(set(&[1, 3])));
-        assert_eq!(step(&set(&[1, 2, 3]), &set(&[3]), n(2), all), Some(set(&[2, 3])));
-        assert_eq!(step(&set(&[1, 2, 3]), &set(&[3]), n(2), |id| id != n(2)), Some(set(&[1, 3])));
+        // Of those to remove: one that does not follow first, and the leader
+        // last.
+        assert_eq!(take(&[1, 2, 3], &[3], 1, &[]), Some(set(&[1, 3])));
+        assert_eq!(take(&[1, 2, 3], &[3], 2, &[]), Some(set(&[2, 3])));
+        assert_eq!(take(&[1, 2, 3, 4], &[4], 1, &[3]), Some(set(&[1, 2, 4])));
+    }
+
+    #[test]
+    fn a_step_leaves_voters_that_can_commit_it() {
+        // Of three voters one is gone for good and one is away. To take the
+        // vote of the one that is away would leave the leader waiting for
+        // the one that is gone,
+        assert_eq!(take(&[1, 2, 3], &[2], 2, &[1, 3]), None);
+        // so it takes neither until one of them follows again.
+        assert_eq!(take(&[1, 2, 3], &[2], 2, &[3]), Some(set(&[1, 2])));
+        assert_eq!(take(&[1, 2], &[2], 2, &[]), Some(set(&[2])));
+
+        // The only one that follows keeps its vote while the other does not,
+        assert_eq!(take(&[1, 2, 3], &[1, 3], 1, &[3]), None);
+        // and a vote more does not help voters that do not follow.
+        assert_eq!(take(&[1, 2, 3], &[1, 2, 3, 4, 5], 1, &[2, 3]), None);
+        assert_eq!(take(&[1, 2, 3], &[1, 2, 3, 4, 5], 1, &[3]), Some(set(&[1, 2, 3, 4])));
     }
 }
