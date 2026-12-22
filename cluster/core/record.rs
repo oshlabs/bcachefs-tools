@@ -31,6 +31,13 @@ pub mod kind {
     pub const RAFT_HARD: u8 = 1;
     pub const RAFT_SNAP: u8 = 2;
     pub const RAFT_LOG:  u8 = 3;
+
+    /// The map's: one, one a node, one a pool, one a group. Nothing else is
+    /// numbered between them, so that one range holds a map.
+    pub const MAP:       u8 = 10;
+    pub const MAP_NODE:  u8 = 11;
+    pub const MAP_POOL:  u8 = 12;
+    pub const MAP_GROUP: u8 = 13;
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

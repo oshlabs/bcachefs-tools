@@ -7,6 +7,8 @@
 
 use core::ops::{Add, Mul, Sub};
 
+use crate::wire::{Reader, Result, Wire, Writer};
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Instant(u64);
 
@@ -83,5 +85,15 @@ impl Mul<u64> for Duration {
 
     fn mul(self, n: u64) -> Duration {
         Duration(self.0.saturating_mul(n))
+    }
+}
+
+impl Wire for Duration {
+    fn enc(&self, w: &mut Writer) {
+        self.0.enc(w);
+    }
+
+    fn dec(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Duration(Wire::dec(r)?))
     }
 }
