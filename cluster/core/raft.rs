@@ -305,13 +305,26 @@ impl Raft {
     pub fn deadline(&self) -> Option<Instant> {
         match self.role {
             Role::Leader { .. }      => Some(self.heartbeat_at),
-            _ if self.is_voter()     => Some(self.election_at),
+            _ if self.may_stand()    => Some(self.election_at),
             _                        => None,
         }
     }
 
     fn is_voter(&self) -> bool {
         self.voters.contains(&self.cfg.id)
+    }
+
+    /// A voter stands for election. So does any node that holds a change of
+    /// the voters that has not committed, since it may be the only one that
+    /// does: a leader that removed itself and then crashed leaves voters who
+    /// still count it, and who get no vote from it for their shorter logs.
+    /// Such a node leads to commit the change, without a vote of its own.
+    fn may_stand(&self) -> bool {
+        self.is_voter() || !self.voters_settled()
+    }
+
+    fn own_vote(&self) -> BTreeSet<NodeId> {
+        self.is_voter().then_some(self.cfg.id).into_iter().collect()
     }
 
     fn quorum(&self) -> usize {
@@ -503,11 +516,13 @@ impl Raft {
                 return;
             }
             self.start_round(now, io, out);
-        } else if self.is_voter() && now >= self.election_at {
+        } else if self.may_stand() && now >= self.election_at {
             self.reset_election(now);
             self.leader = None;
-            self.role = Role::PreCandidate(BTreeSet::from([self.cfg.id]));
-            if self.quorum() == 1 {
+            let own = self.own_vote();
+            let elected = own.len() >= self.quorum();
+            self.role = Role::PreCandidate(own);
+            if elected {
                 return self.stand(now, io, out);
             }
             let m = Message::PreVote { term: Term(self.hard.term.0 + 1), last: self.last(), last_term: self.last_term() };
@@ -521,8 +536,10 @@ impl Raft {
         self.hard = Hard { term: Term(self.hard.term.0 + 1), voted_for: Some(self.cfg.id) };
         self.persist_hard(io);
         self.reset_election(now);
-        self.role = Role::Candidate(BTreeSet::from([self.cfg.id]));
-        if self.quorum() == 1 {
+        let own = self.own_vote();
+        let elected = own.len() >= self.quorum();
+        self.role = Role::Candidate(own);
+        if elected {
             return self.lead(now, io, out);
         }
         let m = Message::Vote { term: self.hard.term, last: self.last(), last_term: self.last_term() };
@@ -1118,6 +1135,29 @@ mod tests {
         c.pass(200);
         assert_eq!(c.applied(1), [b"a", b"b"]);
         assert_eq!(c.nodes[&NodeId(1)].raft.deadline(), None);
+    }
+
+    #[test]
+    fn a_leader_that_removed_itself_and_crashed_still_commits_it() {
+        let mut c = Cluster::new(2);
+        c.pass(2000);
+        c.learners(&[2]);
+        c.pass(200);
+        c.voters(&[1, 2]);
+        c.cut.insert(NodeId(2));
+        let now = c.now;
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        let mut out = Out::default();
+        n.raft.propose_voters(now, BTreeSet::from([NodeId(2)]), &mut n.io, &mut out).unwrap();
+        c.settle();
+        c.restart(1);
+        c.cut.clear();
+        // 2 still counts 1, and 1 will not vote for a shorter log: only 1 can
+        // bring the change to 2
+        c.pass(8000);
+        assert_eq!(c.leader(), NodeId(2));
+        assert_eq!(*c.nodes[&NodeId(1)].raft.voters(), BTreeSet::from([NodeId(2)]));
+        assert!(c.nodes[&NodeId(1)].raft.voters_settled());
     }
 
     #[test]
