@@ -14,6 +14,7 @@ pub mod ids;
 pub mod io;
 pub mod map;
 pub mod msg;
+pub mod object;
 pub mod placement;
 pub mod raft;
 pub mod rand;
