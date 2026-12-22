@@ -551,11 +551,6 @@ impl Authority {
         id
     }
 
-    /// A request that nobody waits for any more.
-    pub fn forget(&mut self, id: u64) {
-        self.requests.remove(&id);
-    }
-
     fn message(&mut self, now: Instant, from: NodeId, m: Message, io: &mut Io) {
         match m {
             Message::Heartbeat { incarnation, nonce, epoch, sent } => {

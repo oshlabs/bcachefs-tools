@@ -57,8 +57,4 @@ impl Io {
             self.send.push((to, msg));
         }
     }
-
-    pub fn issued(&self) -> u64 {
-        self.issued
-    }
 }
