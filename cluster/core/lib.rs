@@ -19,6 +19,7 @@ pub mod placement;
 pub mod raft;
 pub mod rand;
 pub mod record;
+pub mod store;
 pub mod time;
 pub mod voters;
 pub mod wire;
