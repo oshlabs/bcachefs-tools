@@ -82,17 +82,34 @@ runs thousands of seeds; longer runs go nightly.
   is shown safe throughout and live at its quiet ends, not among the
   faults. Raft and the authority have each passed a million seeds, as
   release builds with debug assertions on.
+  Where the group cores of phase 2 will be, the simulator stands in for
+  them: a store raises its copies as its target has them, and a primary
+  promotes the learners that it would have filled and lets go of a group
+  that placement takes from it. At the quiet ends every group then has to
+  have the target that placement gives it, and no step may be left to take
+  for a group whose primary lives; 200 000 seeds have passed so. Three
+  scenarios are an operator's steps under the same faults, with a rest
+  after each step (`operator.rs`): a cluster grows from one node to three
+  and shrinks back, its three copies placed at every rest as the table in
+  architecture.md has them; of two stores with a witness one goes for
+  good, and the other leads every group without anyone's doing; and of two
+  stores without one, the store that has no vote changes nothing and
+  serves nothing while the other is away. Each has passed 50 000 seeds. In
+  the second the store is lost while nothing else is wrong: two copies are
+  for one fault at a time (protocol.md, 3.5).
 - **Flaws.** As for the specification, a run that passes proves little if
   it could not fail. For each rule of a core there is a change to the code
-  that breaks it, and a unit test has to fail for each: ninety for the
-  authority, sixty for the map, twenty-five for the voters. Of Raft's
-  twenty-five a unit test catches twenty-two and its simulator the other
-  three. The simulators are run against the same changes, which shows
-  what they can see: within five thousand seeds the authority's notices
-  forty-seven of the ninety, and the map's fifty-two of the sixty. The
+  that breaks it, and a unit test has to fail for each: over a hundred for
+  the authority, some sixty for the map, some thirty for placement,
+  twenty-five for the voters. Of Raft's twenty-five a unit test catches
+  twenty-two and its simulator the other three. The simulators are run
+  against the same changes, which shows what they can see: within five
+  thousand seeds they notice about half of them, and the map's most. The
   authority's does not see stores that are copied or records that are
   damaged, which it does not make; rules that only cost time; or a wrong
-  choice of voters, where it asks the code which choice is right.
+  choice of voters or of targets, where it asks the code which choice is
+  right. The scenarios see some of those choices, since they say where
+  the copies and the votes are to be.
 
 ## 3. The store
 
