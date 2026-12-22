@@ -14,14 +14,14 @@ Written before the group code, checked by a model checker.
   [protocol.md](protocol.md)), over an abstract authority: an atomic
   sequence of map changes, plus leases with their timing. Raft itself is
   not specified again; our implementation of it is tested in the simulator.
-- **Properties.** The invariants I1 to I13, and claim A for the leases.
+- **Properties.** The invariants I1 to I14, and claim A for the leases.
   Linearizability (I5) is checked through its parts: one primary at a time,
   which holds every committed entry before it serves, and a request that
   takes effect once. The histories themselves are the simulator's to check.
 - **Bounds.** Two or three nodes, one or two groups, two objects, three
   requests and up to fourteen changes of the map, with crashes, restarts,
-  lost, repeated and reordered messages, lapsing leases and local damage as
-  actions.
+  lost, repeated and reordered messages, lapsing leases, logs that are
+  trimmed and local damage as actions.
 - **Language.** Quint. It is typed and reads much like the
   Rust it describes; it has a simulator and a bounded model checker, and
   translates to TLA+ for TLC's exhaustive search. Its traces can be replayed
@@ -35,12 +35,13 @@ Written before the group code, checked by a model checker.
 - **State.** Two models are checked: the group protocol, in which a lease
   is a flag, and the leases with their clocks under a leader that changes.
   The simulator finds no run that breaks an invariant, and it breaks one
-  for each of the 25 rules that can be switched off. In the smallest bound
+  for each of the 34 rules that can be switched off. In the smallest bound
   of the lease model Apalache finds no execution of up to twelve steps
   that breaks claim A. The group model is too large to search completely:
-  TLC visited 55 million states of its smallest bound, to a depth of about
-  twenty steps, without finishing. Still to be added: backfill and the
-  trimming of the log (4.4), and the operator's overrides. Nothing about
+  before trimming and backfill were added to it, TLC visited 55 million
+  states of its smallest bound, to a depth of about twenty steps, without
+  finishing. Not modelled: the operator's overrides, the split of a group,
+  the voters of the authority, and the deletion of objects. Nothing about
   progress is checked.
 
 ## 2. Deterministic simulator

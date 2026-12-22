@@ -277,7 +277,9 @@ The entry records it. The primary keeps the request ids of the entries in
 the retained part of the log, with their results, and answers a repeated
 request from the table. A client that gets no reply, or is told the node is
 not the primary, refreshes its map and sends the same request again. It
-gives up before the log's retention ends.
+gives up after the retry limit (9). Every replica keeps an entry at least
+that long by its own clock, whatever else bounds its log, so that the next
+primary knows every request that can still be repeated.
 
 ### 3.8 Why acknowledged writes survive
 
@@ -328,8 +330,10 @@ interruption.
 ### 4.3 Recovery from the log
 
 The log is kept, without payloads, well past the point where entries are
-applied. A replica that returns with its last entry still inside that
-retained part receives the entries after it. For each it notes the object
+applied. A replica trims its log from the oldest entry on, and only
+entries it has applied. A replica that returns holding an entry of the
+primary's retained part (its last one, or an earlier one when it has a
+tail to drop by G2) receives the entries after it. For each it notes the object
 and the range or keys touched in its missing set. Its log is then caught
 up, it can be promoted, and it fetches the missing pieces at their current
 version from the primary or from any complete member. A short outage costs
@@ -348,19 +352,44 @@ it: entries up to there are not applied to the piece again (G5).
 
 ### 4.4 Backfill
 
-A replica that is new, or whose last entry is older than the retained log,
-is filled by scanning. The primary walks the group in hash order and sends
-names and versions; the learner compares them with what it has, fetches
-what differs and deletes what the primary no longer has. A replica that
-returns after a long outage with most of its data intact moves only the
-difference.
+A learner whose log cannot be joined to the primary's retained log is
+filled by scanning: it is new, or its last entry is older than the
+retained part, or the entry it holds where that part begins is another
+one.
 
-The scan is one ordered stream with the log entries. The learner keeps a
-persistent cursor; it applies entries for objects behind the cursor and
-skips those ahead of it, which the scan will bring at a version at least as
-new. Because the primary puts an object's scan record and that object's
-later entries in order on the stream, no update falls between the two. At
-the end of the scan the learner is complete and current, and is promoted.
+The primary offers the learner the point where its own log begins, with
+the epoch of the entry there. The learner starts its log again at that
+point: it drops the entries it holds and treats all the data it holds as
+unscanned. From there on it receives the log as any learner does (4.3).
+
+- **G10.** A backfilled log starts where the primary's does, and not
+  later. The learner then knows every request the primary knows (3.7).
+- **G11.** A learner takes the offer only if its log cannot be joined at
+  that point: the point is beyond its last entry, or it holds another
+  entry there. It never takes a point at or below the start of its own
+  log. An offer that arrives late, or twice, would otherwise make it drop
+  entries it has acknowledged.
+
+The primary then walks the group in hash order and sends names and
+versions. The learner compares them with what it has, fetches what differs
+and deletes what the primary no longer has. A replica that returns after a
+long outage with most of its data intact moves only the difference. It
+keeps a persistent cursor. What lies ahead of the cursor is in its missing
+set (4.1) without being listed there: an entry that replaces such an
+object whole is applied, any other is skipped, and the scan brings the
+object at a version at least as new.
+
+- **G12.** A scan record or a fetched piece is taken only from a replica
+  that has applied at least up to the point where the learner's log
+  starts, and under the rule for versions of 4.3. Equal versions show that
+  the learner's copy is good only for data it has not recorded as lost
+  (4.5): what is in its missing set by name is fetched.
+
+The primary puts an object's scan record and that object's later entries
+in order on one stream, so that the learner seldom has to refuse and ask
+again. What keeps an update from falling between the two is G12. At the
+end of the scan the learner's missing set is explicit, and it can be
+promoted.
 
 ### 4.5 Local damage
 
@@ -442,6 +471,7 @@ For the specification and the simulator's checkers.
   of replicas hold it durably, with its payload.
 - **I13.** An in-sync set of more than one member holds no node that the
   map says is down.
+- **I14.** No member of an in-sync set is being backfilled.
 
 ## 8. Messages
 
@@ -454,8 +484,9 @@ For the specification and the simulator's checkers.
 | Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3). |
 | Log position, missing set | primary, replica | Starting as primary (3.6); reports of new damage (4.5). |
 | Log tail | primary, learner | Entries without payload (4.3). |
+| Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
 | Scan records | primary, learner | Names and versions in hash order (4.4). |
-| Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version. |
+| Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version; how far the sender has applied (G12). |
 | Admin | CLI, any node | Forwarded to the leader. |
 
 Every message carries the cluster id, the sender's node id and incarnation,
@@ -474,7 +505,8 @@ Defaults to start the simulation with; none is settled.
 | *W* | about 5.5 s | Wait before a node is marked down. |
 | Slow replica | 5 s | Before a primary asks to shrink. |
 | Down to out | 10 min | Before a down store's replicas are rebuilt elsewhere. |
-| Log retention | 10 000 entries or 1 h per group | For recovery from the log and for request ids. |
+| Retry limit | 1 min | How long a client repeats a request (3.7). |
+| Log retention | 10 000 entries or 1 h per group, and never less than the retry limit | For recovery from the log; the floor is for request ids. |
 | Groups per pool | 256 | Fixed at creation in the first version. |
 | Minimum in-sync copies | 1 of 2, 2 of 3 | Below it a group commits nothing. |
 
