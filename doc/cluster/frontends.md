@@ -136,7 +136,7 @@ Decided: for QEMU and Firecracker first.
 - **One writer.** An image is open for writing by one client at a time,
   through a lease recorded in the image's metadata. Taking the lease from a
   holder that may still be alive needs that holder fenced: the authority
-  blocks its client incarnation in the map, and primaries refuse blocked
+  blocks its client id in the map, and primaries refuse blocked
   clients. To be designed in detail before phase 7, together with client
   credentials ([architecture.md](architecture.md#security)).
 - **ublk first.** A ublk server on the client core gives the host a block

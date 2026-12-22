@@ -257,7 +257,10 @@ drops the tail and nothing has to be undone.
 2. The primary checks the request id against recent entries (3.7), the
    operation's precondition against the object as the entries already in
    its log leave it, and that *S* is not smaller than the pool's minimum.
-   It appends an entry (G1) and sends it to *S* and to the learners.
+   It appends an entry (G1) and sends it to *S* and to the learners. An
+   operation whose precondition does not hold gets an entry as well, one
+   that changes nothing: the refusal is then the one result of the request,
+   also for a copy of it that arrives late (3.7).
 3. Each replica that can apply the entry (G9) makes it durable and
    acknowledges (G3). The primary does the same on its own store, in
    parallel.
@@ -331,14 +334,19 @@ In order:
 
 ### 3.7 Request ids
 
-A client names every operation *(client id, client incarnation, number)*.
-The entry records it. The primary keeps the request ids of the entries in
-the retained part of the log, with their results, and answers a repeated
-request from the table. A client that gets no reply, or is told the node is
-not the primary, refreshes its map and sends the same request again. It
-gives up after the retry limit (9). Every replica keeps an entry at least
-that long by its own clock, whatever else bounds its log, so that the next
-primary knows every request that can still be repeated.
+A client names every operation *(client id, number)*. It draws the client
+id at random every time it starts, so that a client that starts again
+cannot use a number twice, and nobody has to keep a list of clients. The
+entry records the request id. The primary keeps the request ids of the
+entries in the retained part of the log, with their results, and answers a
+repeated request from the table; a refusal is such a result (3.3). A
+client that gets no reply, or is told the node is not the primary,
+refreshes its map and sends the same request again. It gives up after the
+retry limit (9), and then does not know whether the operation took effect:
+a copy that is still on its way may take effect yet, once. Every replica
+keeps an entry at least that long by its own clock, whatever else bounds
+its log, so that the next primary knows every request that can still be
+repeated.
 
 ### 3.8 Why acknowledged writes survive
 
