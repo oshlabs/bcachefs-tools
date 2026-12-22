@@ -1019,7 +1019,11 @@ mod tests {
         }
 
         fn settle(&mut self) {
-            while self.round() {}
+            let mut rounds = 0;
+            while self.round() {
+                rounds += 1;
+                assert!(rounds < 10_000, "the nodes come to no rest");
+            }
         }
 
         fn pass(&mut self, millis: u64) {
@@ -1140,6 +1144,31 @@ mod tests {
             other => unreachable!("Raft sends its own, and this is {other:?}"),
         };
         n.io.send.drain(..).map(|(to, m)| (to, raft(m))).collect()
+    }
+
+    /// A node that stands in the term after its own, on the pre-votes of
+    /// @pre, its vote for itself on disk.
+    fn candidate(id: u32, voters: &[u32], log: &[Entry], pre: &[u32]) -> (Node, Instant, Term) {
+        let mut n = node_with(id, voters, log);
+        let now = Instant::default() + Duration::from_millis(3000);
+        let term = Term(n.raft.term().0 + 1);
+        let out = &mut Out::default();
+        n.raft.tick(now, &mut n.io, out);
+        for from in pre {
+            n.raft.step(now, NodeId(*from), Message::PreVoteReply { term, granted: true }, &mut n.io, out);
+        }
+        n.flush(now);
+        sent(&mut n);
+        (n, now, term)
+    }
+
+    /// Node 1 of three voters, leading, its first entry on its own disk only.
+    fn leads(log: &[Entry]) -> (Node, Instant, Term) {
+        let (mut n, now, term) = candidate(1, &[1, 2, 3], log, &[2]);
+        n.raft.step(now, NodeId(2), Message::VoteReply { term, granted: true }, &mut n.io, &mut Out::default());
+        n.flush(now);
+        sent(&mut n);
+        (n, now, term)
     }
 
     #[test]
@@ -1470,6 +1499,326 @@ mod tests {
         for id in 1..=3 {
             assert_eq!(c.applied(id), [b"kept"]);
         }
+    }
+
+    #[test]
+    fn an_election_waits_for_one_timeout_and_less_than_two() {
+        let mut records = BTreeMap::new();
+        record::apply(&mut records, &Raft::bootstrap(NodeId(1)));
+        for seed in 0..100 {
+            let raft = Raft::new(config(NodeId(1)), seed, Instant::default(), &records).unwrap();
+            let wait = raft.deadline().expect("an election to wait for") - Instant::default();
+            assert!((1000..2000).contains(&(wait.nanos() / 1_000_000)), "seed {seed} waits {wait:?}");
+        }
+    }
+
+    #[test]
+    fn a_pre_vote_is_for_a_later_term() {
+        let now = Instant::default();
+        let mut n = node_with(3, &[1, 2, 3], &[]);
+        let out = &mut Out::default();
+        let (term, last, last_term) = (Term(5), Index(0), Term(0));
+        n.raft.step(now, NodeId(1), Message::Vote { term, last, last_term }, &mut n.io, out);
+        n.flush(now);
+        sent(&mut n);
+        // Node 2 has not heard of term 5, and asks before it takes it
+        n.raft.step(now, NodeId(2), Message::PreVote { term, last, last_term }, &mut n.io, out);
+        assert_eq!(sent(&mut n), [(NodeId(2), Message::PreVoteReply { term: Term(5), granted: false })]);
+    }
+
+    #[test]
+    fn a_refused_pre_vote_tells_of_a_later_term() {
+        let now = Instant::default();
+        let mut n = node_with(1, &[1, 2, 3], &[]);
+        let refusal = Message::PreVoteReply { term: Term(7), granted: false };
+        n.raft.step(now, NodeId(2), refusal, &mut n.io, &mut Out::default());
+        assert_eq!(n.raft.term(), Term(7));
+        n.flush(now);
+        assert_eq!(Node::new(NodeId(1), now, n.records).raft.term(), Term(7));
+
+        // One that names the leader's own term is no reason to stop leading
+        let (mut n, now, term) = leads(&[]);
+        n.raft.step(now, NodeId(3), Message::PreVoteReply { term, granted: false }, &mut n.io, &mut Out::default());
+        assert!(n.raft.is_leader());
+    }
+
+    #[test]
+    fn a_leader_silent_for_an_election_timeout_is_gone() {
+        let mut n = node_with(3, &[1, 2, 3], &[]);
+        let heard = Instant::default();
+        let out = &mut Out::default();
+        let heartbeat = Message::Append {
+            term: Term(5), prev: Index(0), prev_term: Term(0), entries: Vec::new(), commit: Index(0), round: 1,
+        };
+        n.raft.step(heard, NodeId(2), heartbeat, &mut n.io, out);
+        n.flush(heard);
+        sent(&mut n);
+
+        let ask = Message::PreVote { term: Term(6), last: Index(0), last_term: Term(0) };
+        n.raft.step(heard + Duration::from_millis(999), NodeId(1), ask.clone(), &mut n.io, out);
+        n.raft.step(heard + Duration::from_millis(1000), NodeId(1), ask, &mut n.io, out);
+        assert_eq!(sent(&mut n), [
+            (NodeId(1), Message::PreVoteReply { term: Term(5), granted: false }),
+            (NodeId(1), Message::PreVoteReply { term: Term(6), granted: true }),
+        ]);
+    }
+
+    #[test]
+    fn a_vote_stands_when_the_leader_of_its_term_is_heard() {
+        let mut now = Instant::default();
+        let mut n = node_with(3, &[1, 2, 3, 4, 5], &[]);
+        let out = &mut Out::default();
+        let ask = Message::Vote { term: Term(5), last: Index(0), last_term: Term(0) };
+        n.raft.step(now, NodeId(1), ask.clone(), &mut n.io, out);
+        // Node 2 won the term without this node
+        let heartbeat = Message::Append {
+            term: Term(5), prev: Index(0), prev_term: Term(0), entries: Vec::new(), commit: Index(0), round: 1,
+        };
+        n.raft.step(now, NodeId(2), heartbeat, &mut n.io, out);
+        n.flush(now);
+        sent(&mut n);
+
+        now = now + Duration::from_millis(5000);
+        n.raft.step(now, NodeId(4), ask, &mut n.io, out);
+        n.flush(now);
+        assert_eq!(sent(&mut n), [(NodeId(4), Message::VoteReply { term: Term(5), granted: false })]);
+    }
+
+    #[test]
+    fn a_refusal_uses_no_vote() {
+        let now = Instant::default();
+        let e = |t| Entry { term: Term(t), body: Body::Noop };
+        let mut n = node_with(3, &[1, 2, 3], &[e(1), e(2)]);
+        let out = &mut Out::default();
+        let ask = |last, last_term| Message::Vote { term: Term(5), last: Index(last), last_term: Term(last_term) };
+        n.raft.step(now, NodeId(1), ask(1, 1), &mut n.io, out);
+        n.raft.step(now, NodeId(2), ask(2, 2), &mut n.io, out);
+        n.flush(now);
+        assert_eq!(sent(&mut n), [
+            (NodeId(1), Message::VoteReply { term: Term(5), granted: false }),
+            (NodeId(2), Message::VoteReply { term: Term(5), granted: true }),
+        ]);
+    }
+
+    #[test]
+    fn a_rival_of_its_term_ends_no_candidacy() {
+        let (mut n, now, term) = candidate(1, &[1, 2, 3], &[], &[2]);
+        let out = &mut Out::default();
+        n.raft.step(now, NodeId(3), Message::Vote { term, last: Index(0), last_term: Term(0) }, &mut n.io, out);
+        n.flush(now);
+        assert_eq!(sent(&mut n), [(NodeId(3), Message::VoteReply { term, granted: false })]);
+        n.raft.step(now, NodeId(2), Message::VoteReply { term, granted: true }, &mut n.io, out);
+        assert!(n.raft.is_leader());
+    }
+
+    #[test]
+    fn a_vote_counts_when_a_voter_grants_it_for_this_term() {
+        let (mut n, now, term) = candidate(1, &[1, 2, 3], &[], &[2]);
+        let out = &mut Out::default();
+        let replies = [
+            (2, Message::VoteReply { term, granted: false }),
+            (9, Message::VoteReply { term, granted: true }),
+            (3, Message::VoteReply { term: Term(term.0 - 1), granted: true }),
+        ];
+        for (from, m) in replies {
+            n.raft.step(now, NodeId(from), m, &mut n.io, out);
+            assert!(!n.raft.is_leader(), "it leads by the reply of node {from}");
+        }
+        n.raft.step(now, NodeId(3), Message::VoteReply { term, granted: true }, &mut n.io, out);
+        assert!(n.raft.is_leader());
+    }
+
+    #[test]
+    fn a_candidate_leads_with_the_votes_of_a_quorum() {
+        let (mut n, now, term) = candidate(1, &[1, 2, 3, 4, 5], &[], &[2, 3]);
+        let out = &mut Out::default();
+        n.raft.step(now, NodeId(2), Message::VoteReply { term, granted: true }, &mut n.io, out);
+        assert!(!n.raft.is_leader());
+        n.raft.step(now, NodeId(3), Message::VoteReply { term, granted: true }, &mut n.io, out);
+        assert!(n.raft.is_leader());
+    }
+
+    #[test]
+    fn a_node_that_is_no_voter_has_no_vote_of_its_own() {
+        let leaving = Entry { term: Term(1), body: Body::Voters(BTreeSet::from([NodeId(2), NodeId(3), NodeId(4)])) };
+        let (mut n, now, term) = candidate(1, &[1, 2, 3, 4], &[leaving], &[2, 3]);
+        let out = &mut Out::default();
+        n.raft.step(now, NodeId(2), Message::VoteReply { term, granted: true }, &mut n.io, out);
+        assert!(!n.raft.is_leader());
+        n.raft.step(now, NodeId(3), Message::VoteReply { term, granted: true }, &mut n.io, out);
+        assert!(n.raft.is_leader());
+    }
+
+    #[test]
+    fn a_candidate_follows_a_later_term() {
+        let (mut n, now, term) = candidate(1, &[1, 2, 3], &[], &[2]);
+        let later = Term(term.0 + 3);
+        let out = &mut Out::default();
+        n.raft.step(now, NodeId(2), Message::VoteReply { term: later, granted: false }, &mut n.io, out);
+        assert_eq!(n.raft.term(), later);
+        n.raft.step(now, NodeId(3), Message::VoteReply { term, granted: true }, &mut n.io, out);
+        assert!(!n.raft.is_leader());
+    }
+
+    #[test]
+    fn a_leader_follows_a_later_term_and_no_earlier() {
+        let later = |term: Term| Term(term.0 + 1);
+        let told: [fn(Term) -> Message; 2] = [
+            |term| Message::AppendReply { term, ok: false, index: Index(0), round: 0 },
+            |term| Message::Stale { term },
+        ];
+        for tell in told {
+            let (mut n, now, term) = leads(&[]);
+            let out = &mut Out::default();
+            n.raft.step(now, NodeId(2), Message::Stale { term: Term(term.0 - 1) }, &mut n.io, out);
+            assert!(n.raft.is_leader());
+            n.raft.step(now, NodeId(2), tell(later(term)), &mut n.io, out);
+            assert!(!n.raft.is_leader());
+            assert_eq!(n.raft.term(), later(term));
+        }
+    }
+
+    #[test]
+    fn an_answer_of_another_term_counts_for_nothing() {
+        let (mut n, now, term) = leads(&[]);
+        let (round, confirmed) = n.raft.rounds().expect("it leads");
+        let out = &mut Out::default();
+        let earlier = Message::AppendReply { term: Term(term.0 - 1), ok: true, index: Index(1), round };
+        n.raft.step(now, NodeId(2), earlier, &mut n.io, out);
+        assert_eq!((n.raft.commit(), n.raft.rounds()), (Index(0), Some((round, confirmed))));
+        n.raft.step(now, NodeId(2), Message::AppendReply { term, ok: true, index: Index(1), round }, &mut n.io, out);
+        assert_eq!((n.raft.commit(), n.raft.rounds()), (Index(1), Some((round, round))));
+    }
+
+    #[test]
+    fn a_follower_keeps_a_tail_that_does_not_conflict() {
+        let e = |t| Entry { term: Term(t), body: Body::Noop };
+        let mut n = node_with(2, &[1, 2], &[e(1), e(1), e(1), e(1)]);
+        // An append that was long on its way: the node has had it, and more
+        let m = Message::Append {
+            term: Term(1), prev: Index(1), prev_term: Term(1), entries: vec![e(1)], commit: Index(0), round: 1,
+        };
+        n.raft.step(Instant::default(), NodeId(1), m, &mut n.io, &mut Out::default());
+        assert_eq!(n.raft.last(), Index(4));
+    }
+
+    #[test]
+    fn a_follower_takes_no_entry_after_one_it_does_not_hold() {
+        let e = |t| Entry { term: Term(t), body: Body::Noop };
+        let mut n = node_with(2, &[1, 2], &[e(1), e(1)]);
+        let now = Instant::default();
+        // The leader's second entry is of term 2
+        let m = Message::Append {
+            term: Term(3), prev: Index(2), prev_term: Term(2), entries: vec![e(3)], commit: Index(0), round: 4,
+        };
+        n.raft.step(now, NodeId(1), m, &mut n.io, &mut Out::default());
+        n.flush(now);
+        let refusal = Message::AppendReply { term: Term(3), ok: false, index: Index(1), round: 4 };
+        assert_eq!(sent(&mut n), [(NodeId(1), refusal)]);
+        assert_eq!(n.raft.last(), Index(2));
+    }
+
+    #[test]
+    fn a_refusal_steps_a_peer_back() {
+        let e = |t| Entry { term: Term(t), body: Body::Noop };
+        let (mut n, now, term) = leads(&[e(1), e(1), e(1), e(1), e(1), e(1)]);
+        let out = &mut Out::default();
+        let mut next = |ok, index| {
+            let reply = Message::AppendReply { term, ok, index: Index(index), round: 1 };
+            n.raft.step(now, NodeId(2), reply, &mut n.io, out);
+            let to_peer = |(to, m)| match m {
+                Message::Append { prev, .. } if to == NodeId(2) => Some(prev.0 + 1),
+                _ => None,
+            };
+            sent(&mut n).into_iter().rev().find_map(to_peer).expect("an append to the peer")
+        };
+        // By an entry at least, wherever the peer says to try
+        assert_eq!(next(false, 6), 6);
+        // And not to below what the peer is known to hold
+        assert_eq!(next(true, 4), 6);
+        assert_eq!(next(false, 0), 5);
+    }
+
+    #[test]
+    fn a_snapshot_is_offered_again_after_an_election_timeout() {
+        let mut c = Cluster::new(1);
+        c.pass(2000);
+        for i in 0..10 {
+            c.propose(&[i]);
+        }
+        c.cut.insert(NodeId(3));
+        c.learners(&[3]);
+        let (start, term) = (c.now, c.nodes[&NodeId(1)].raft.term());
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        assert!(n.raft.first() > Index(1));
+
+        // The learner holds nothing, and the log no longer starts there
+        let nothing = Message::AppendReply { term, ok: false, index: Index(0), round: 0 };
+        n.raft.step(start, NodeId(3), nothing, &mut n.io, &mut Out::default());
+        let mut wanted = Vec::new();
+        for millis in (100..=1200).step_by(100) {
+            let now = start + Duration::from_millis(millis);
+            let mut out = Out::default();
+            n.raft.tick(now, &mut n.io, &mut out);
+            wanted.extend(out.want_snapshot.iter().map(|_| millis));
+            n.after(now, out);
+        }
+        assert_eq!(wanted, [100, 1100]);
+    }
+
+    #[test]
+    fn a_snapshot_is_acknowledged_once_it_is_installed() {
+        let mut n = node_with(2, &[1, 2], &[]);
+        let now = Instant::default();
+        let m = Message::Snapshot {
+            term: Term(2), index: Index(9), snap_term: Term(1), voters: BTreeSet::from([NodeId(1), NodeId(2)]),
+            data: Bytes(wire::encode(&Vec::<Bytes>::new(), wire::VERSION)), round: 7,
+        };
+        let mut out = Out::default();
+        n.raft.step(now, NodeId(1), m, &mut n.io, &mut out);
+        n.after(now, out);
+        n.flush(now);
+        let ack = Message::AppendReply { term: Term(2), ok: true, index: Index(9), round: 7 };
+        assert_eq!(sent(&mut n), [(NodeId(1), ack)]);
+        assert_eq!(n.raft.first(), Index(10));
+    }
+
+    #[test]
+    #[should_panic(expected = "entries are applied in order")]
+    fn an_entry_is_applied_once_and_in_its_turn() {
+        let mut c = Cluster::new(1);
+        c.pass(2000);
+        c.propose(&[1]);
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        n.raft.applied(Index(1), Vec::new(), &mut n.io);
+    }
+
+    #[test]
+    fn the_log_is_trimmed_a_quarter_of_what_it_keeps_at_a_time() {
+        let mut records = BTreeMap::new();
+        record::apply(&mut records, &Raft::bootstrap(NodeId(1)));
+        let cfg = Config { retain: 16, ..config(NodeId(1)) };
+        let raft = Raft::new(cfg, 1, Instant::default(), &records).unwrap();
+        let mut n = Node { raft, io: Io::default(), records, applied: Vec::new() };
+        let now = Instant::default() + Duration::from_millis(3000);
+        n.raft.tick(now, &mut n.io, &mut Out::default());
+        n.flush(now);
+
+        let mut first = n.raft.first();
+        for i in 0..60 {
+            let mut out = Out::default();
+            let last = n.raft.propose(now, Bytes(vec![i]), &mut n.io, &mut out).expect("it leads");
+            n.after(now, out);
+            n.flush(now);
+
+            let held = last.0 - n.raft.first().0 + 1;
+            assert!(n.raft.first() == Index(1) || (16..20).contains(&held), "{held} entries held at {last:?}");
+            assert!(n.raft.first() == first || n.raft.first().0 >= first.0 + 4, "a short trim at {last:?}");
+            first = n.raft.first();
+            let stored = n.records.range(log_key(Index(0))..=log_key(Index(u64::MAX))).map(|(k, _)| k.a);
+            assert_eq!(stored.collect::<Vec<_>>(), (first.0..=last.0).collect::<Vec<_>>());
+        }
+        assert!(first > Index(1));
     }
 
     #[test]
