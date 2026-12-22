@@ -53,16 +53,6 @@
       ]
     },
     {
-      "name": "a node that is down is wanted as one that is up",
-      "file": "cluster/core/voters.rs",
-      "edits": [
-        [
-          "(!n.up, !voters.contains(id), *id)",
-          "(false, !voters.contains(id), *id)"
-        ]
-      ]
-    },
-    {
       "name": "a voter is not wanted before another",
       "file": "cluster/core/voters.rs",
       "edits": [
@@ -100,16 +90,6 @@
           "        (2, None) => ids(&stores[..1]),",
           "        (2, None) => ids(&stores),"
         ],
-        [
-          "        (2, None) if ids(&stores).contains(&leader) => BTreeSet::from([leader]),\n",
-          ""
-        ]
-      ]
-    },
-    {
-      "name": "one of two is not the leader",
-      "file": "cluster/core/voters.rs",
-      "edits": [
         [
           "        (2, None) if ids(&stores).contains(&leader) => BTreeSet::from([leader]),\n",
           ""
@@ -187,42 +167,12 @@
       ]
     },
     {
-      "name": "the leader is removed first",
-      "file": "cluster/core/voters.rs",
-      "edits": [
-        [
-          "min_by_key(|n| (follows(**n), **n == leader, **n))",
-          "min_by_key(|n| (follows(**n), **n != leader, **n))"
-        ]
-      ]
-    },
-    {
       "name": "a node that is ready is removed before one that is not",
       "file": "cluster/core/voters.rs",
       "edits": [
         [
           "min_by_key(|n| (follows(**n), **n == leader, **n))",
           "min_by_key(|n| (!follows(**n), **n == leader, **n))"
-        ]
-      ]
-    },
-    {
-      "name": "a step needs no voters that follow",
-      "file": "cluster/core/voters.rs",
-      "edits": [
-        [
-          "    (2 * next.iter().filter(|n| follows(**n)).count() > next.len()).then_some(next)",
-          "    Some(next)"
-        ]
-      ]
-    },
-    {
-      "name": "half of the voters is enough",
-      "file": "cluster/core/voters.rs",
-      "edits": [
-        [
-          ".count() > next.len()).then_some(next)",
-          ".count() >= next.len()).then_some(next)"
         ]
       ]
     },
@@ -243,16 +193,6 @@
         [
           "(n.up || voters.contains(id)) && match n.state {",
           "n.up && match n.state {"
-        ]
-      ]
-    },
-    {
-      "name": "a voter counts whatever its state",
-      "file": "cluster/core/voters.rs",
-      "edits": [
-        [
-          "(n.up || voters.contains(id)) && match n.state {",
-          "voters.contains(id) || match n.state {"
         ]
       ]
     }

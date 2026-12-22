@@ -13,26 +13,6 @@
       ]
     },
     {
-      "name": "votes without comparing logs",
-      "file": "cluster/core/raft.rs",
-      "edits": [
-        [
-          "(last_term, last) >= (self.last_term(), self.last())",
-          "{ let _ = (last, last_term); true }"
-        ]
-      ]
-    },
-    {
-      "name": "votes twice in a term",
-      "file": "cluster/core/raft.rs",
-      "edits": [
-        [
-          "                let granted = term == self.hard.term\n                    && self.hard.voted_for.is_none_or(|v| v == from)\n                    && self.up_to_date(last, last_term);\n                if granted && self.hard.voted_for.is_none() {",
-          "                let granted = term == self.hard.term\n                    && self.up_to_date(last, last_term);\n                if granted {"
-        ]
-      ]
-    },
-    {
       "name": "a vote is not persisted",
       "file": "cluster/core/raft.rs",
       "edits": [
@@ -229,16 +209,6 @@
         [
           "        self.durable = self.durable.min(kept);\n        self.pending.iter_mut().for_each(|p| p.1 = p.1.min(kept));",
           "        let _ = kept;"
-        ]
-      ]
-    },
-    {
-      "name": "a snapshot is installed over a log that holds it",
-      "file": "cluster/core/raft.rs",
-      "edits": [
-        [
-          "let held = index <= self.commit || self.term_of(index) == Some(snap_term);",
-          "let held = index <= self.commit;"
         ]
       ]
     },

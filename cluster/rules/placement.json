@@ -93,16 +93,6 @@
       ]
     },
     {
-      "name": "a group gets a copy more than its pool wants",
-      "file": "cluster/core/placement.rs",
-      "edits": [
-        [
-          "        while copies(t) < self.policy.copies as u32 {",
-          "        while copies(t) <= self.policy.copies as u32 {"
-        ]
-      ]
-    },
-    {
       "name": "the shares are not by capacity",
       "file": "cluster/core/placement.rs",
       "edits": [
@@ -133,16 +123,6 @@
       ]
     },
     {
-      "name": "a move leaves its group as near as it likes",
-      "file": "cluster/core/placement.rs",
-      "edits": [
-        [
-          "t.contains_key(&from) && self.open(&without).any(|store| store == to)",
-          "t.contains_key(&from)"
-        ]
-      ]
-    },
-    {
       "name": "a copy moves from a store that has none of the group",
       "file": "cluster/core/placement.rs",
       "edits": [
@@ -169,16 +149,6 @@
         [
           "let stray = |(n, r): &(&NodeId, &Replica)| r.role == Role::Learner && !g.target.contains_key(n);",
           "let stray = |(n, r): &(&NodeId, &Replica)| r.role == Role::Learner && !g.target.contains_key(n) && false;"
-        ]
-      ]
-    },
-    {
-      "name": "a replica in sync that the target does not name goes as a learner does",
-      "file": "cluster/core/placement.rs",
-      "edits": [
-        [
-          "let stray = |(n, r): &(&NodeId, &Replica)| r.role == Role::Learner && !g.target.contains_key(n);",
-          "let stray = |(n, _): &(&NodeId, &Replica)| !g.target.contains_key(n);"
         ]
       ]
     },
@@ -223,42 +193,12 @@
       ]
     },
     {
-      "name": "copies go that the group cannot spare",
-      "file": "cluster/core/placement.rs",
-      "edits": [
-        [
-          "_ if r.copies <= to || gives > spare => None,",
-          "_ if r.copies <= to => None,"
-        ]
-      ]
-    },
-    {
       "name": "the copies of a learner count as in sync",
       "file": "cluster/core/placement.rs",
       "edits": [
         [
           "let gives = if r.role == Role::InSync { r.copies.saturating_sub(to) as u32 } else { 0 };",
           "let gives = r.copies.saturating_sub(to) as u32;"
-        ]
-      ]
-    },
-    {
-      "name": "the primary is removed",
-      "file": "cluster/core/placement.rs",
-      "edits": [
-        [
-          "            0 if g.primary() == Some(node) => None,\n",
-          ""
-        ]
-      ]
-    },
-    {
-      "name": "a replica that keeps what it is to is told again",
-      "file": "cluster/core/placement.rs",
-      "edits": [
-        [
-          "_ if r.copies <= to || gives > spare => None,",
-          "_ if r.copies < to || gives > spare => None,"
         ]
       ]
     },

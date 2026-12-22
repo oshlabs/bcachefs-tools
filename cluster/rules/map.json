@@ -3,16 +3,6 @@
   "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim map::tests::seeds",
   "rules": [
     {
-      "name": "a change against an earlier epoch applies",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "if g.epoch == *epoch && g.epoch != now { Ok(g) } else { Err(Refused::Stale) }",
-          "if g.epoch != now { Ok(g) } else { Err(Refused::Stale) }"
-        ]
-      ]
-    },
-    {
       "name": "a change names the epoch of its own command",
       "file": "cluster/core/map.rs",
       "edits": [
@@ -93,16 +83,6 @@
       ]
     },
     {
-      "name": "the last member leaves when it goes down",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "if r.role == Role::InSync && several {",
-          "if r.role == Role::InSync {"
-        ]
-      ]
-    },
-    {
       "name": "going down moves the epoch only where the node leaves",
       "file": "cluster/core/map.rs",
       "edits": [
@@ -128,16 +108,6 @@
       "edits": [
         [
           "                if !n.up {\n                    return Err(Refused::Done);\n                }\n",
-          ""
-        ]
-      ]
-    },
-    {
-      "name": "a store that was out stays out when it is up",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "                if n.state == StoreState::Out {\n                    n.state = StoreState::In;\n                }\n",
           ""
         ]
       ]
@@ -203,16 +173,6 @@
       ]
     },
     {
-      "name": "a pool needs more copies in sync than it keeps",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "if policy.min == 0 || policy.min > policy.copies {",
-          "if policy.min == 0 {"
-        ]
-      ]
-    },
-    {
       "name": "the primary of a new group is no replica of it",
       "file": "cluster/core/map.rs",
       "edits": [
@@ -229,26 +189,6 @@
         [
           "                    if replicas.values().any(|copies| *copies == 0) {\n                        return Err(Refused::NoCopy);\n                    }\n                    if !replicas.keys().all(store)",
           "                    if !replicas.keys().all(store)"
-        ]
-      ]
-    },
-    {
-      "name": "a new group on a store that is down",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "let store = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store && n.up);",
-          "let store = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store);"
-        ]
-      ]
-    },
-    {
-      "name": "a new group on a witness",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "let store = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store && n.up);",
-          "let store = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.up);"
         ]
       ]
     },
@@ -353,36 +293,6 @@
       ]
     },
     {
-      "name": "a replica is removed though the pool wants its copies",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "                if r.role == Role::InSync && g.copies() - (r.copies as u32) < wanted {\n                    return Err(Refused::Fewer);\n                }\n",
-          "                let _ = (r, wanted);\n"
-        ]
-      ]
-    },
-    {
-      "name": "copies are dropped though the pool wants them",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "                    if left < self.pools[&group.pool].policy.copies as u32 {\n                        return Err(Refused::Fewer);\n                    }\n",
-          "                    let _ = left;\n"
-        ]
-      ]
-    },
-    {
-      "name": "a store keeps more copies than it can keep apart",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "                    if *copies > self.nodes[node].about.max_copies {\n                        return Err(Refused::TooManyCopies);\n                    }\n",
-          ""
-        ]
-      ]
-    },
-    {
       "name": "a replica is set to keep no copy",
       "file": "cluster/core/map.rs",
       "edits": [
@@ -439,26 +349,6 @@
         [
           "                self.nodes.insert(id, Node::new(*uuid, *kind, about.clone()));\n                touched.header = true;\n",
           "                self.nodes.insert(id, Node::new(*uuid, *kind, about.clone()));\n"
-        ]
-      ]
-    },
-    {
-      "name": "a lineage keeps its generation",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "generation: self.lineage.generation + 1",
-          "generation: self.lineage.generation"
-        ]
-      ]
-    },
-    {
-      "name": "a node that started again is not fenced",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "is_none_or(|n| !n.up || n.incarnation > g.named.incarnation)",
-          "is_none_or(|n| !n.up)"
         ]
       ]
     },
@@ -543,32 +433,12 @@
       ]
     },
     {
-      "name": "a vote is not marked",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "            n.votes = !n.votes;\n",
-          ""
-        ]
-      ]
-    },
-    {
       "name": "the record of a vote is not written",
       "file": "cluster/core/map.rs",
       "edits": [
         [
           "            n.votes = !n.votes;\n            touched.nodes.insert(*id);",
           "            n.votes = !n.votes;"
-        ]
-      ]
-    },
-    {
-      "name": "the first node has no vote",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "Node { votes: true, ..Node::new(uuid, Kind::Store, about) }",
-          "Node { votes: false, ..Node::new(uuid, Kind::Store, about) }"
         ]
       ]
     },

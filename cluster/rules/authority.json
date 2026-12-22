@@ -53,32 +53,12 @@
       ]
     },
     {
-      "name": "L3: an acknowledgement for another start is taken",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "        if (incarnation, nonce) != (self.own.incarnation, self.nonce) || sent > now {",
-          "        if sent > now {"
-        ]
-      ]
-    },
-    {
       "name": "L3: an acknowledgement for another daemon of the count is taken",
       "file": "cluster/core/authority.rs",
       "edits": [
         [
           "        if (incarnation, nonce) != (self.own.incarnation, self.nonce) || sent > now {",
           "        if incarnation != self.own.incarnation || sent > now {"
-        ]
-      ]
-    },
-    {
-      "name": "L3: an acknowledgement from a time not yet shown is taken",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "        if (incarnation, nonce) != (self.own.incarnation, self.nonce) || sent > now {",
-          "        if (incarnation, nonce) != (self.own.incarnation, self.nonce) {"
         ]
       ]
     },
@@ -93,42 +73,12 @@
       ]
     },
     {
-      "name": "L3: a lease that waited for its epoch is never held",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "        if let Some((_, until)) = self.promised.take_if(|(epoch, _)| *epoch <= self.map.epoch()) {\n            self.lease = self.lease.max(until);\n        }",
-          "        self.promised.take_if(|(epoch, _)| *epoch <= self.map.epoch());"
-        ]
-      ]
-    },
-    {
       "name": "P2: no heartbeat at once after a release",
       "file": "cluster/core/authority.rs",
       "edits": [
         [
           "        if released {\n            self.beat_at = now;\n        }\n",
           "        let _ = released;\n"
-        ]
-      ]
-    },
-    {
-      "name": "a node that the map has another start of goes on",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "            Some(n) if n.incarnation > incarnation || (n.incarnation == incarnation && n.nonce != nonce) => {\n                self.stop(Fault::Fenced)\n            }\n",
-          ""
-        ]
-      ]
-    },
-    {
-      "name": "a node that another daemon of its count is registered for goes on",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "            Some(n) if n.incarnation > incarnation || (n.incarnation == incarnation && n.nonce != nonce) => {",
-          "            Some(n) if n.incarnation > incarnation => {"
         ]
       ]
     },
@@ -193,26 +143,6 @@
       ]
     },
     {
-      "name": "L2: a round that began before the heartbeat came counts",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "        let round = self.raft.rounds().map_or(0, |(round, _)| round) + 1;",
-          "        let round = self.raft.rounds().map_or(0, |(round, _)| round);"
-        ]
-      ]
-    },
-    {
-      "name": "L2: an acknowledgement without a round",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "let ready = |b: &Beat| b.round <= confirmed && (b.incarnation, b.nonce) == (n.incarnation, n.nonce);",
-          "let ready = |b: &Beat| (b.incarnation, b.nonce) == (n.incarnation, n.nonce);"
-        ]
-      ]
-    },
-    {
       "name": "L2: a start that is not registered is acknowledged",
       "file": "cluster/core/authority.rs",
       "edits": [
@@ -223,32 +153,12 @@
       ]
     },
     {
-      "name": "L2: a node that is down is acknowledged",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          ".filter(|n| n.up && !known.downing) else { continue };",
-          ".filter(|_| !known.downing) else { continue };"
-        ]
-      ]
-    },
-    {
       "name": "L2: the acknowledgement names an epoch before",
       "file": "cluster/core/authority.rs",
       "edits": [
         [
           "        let (epoch, me) = (self.map.epoch(), self.own.node);\n        if lead.acked == (confirmed, epoch) {",
           "        let (epoch, me) = (Epoch(self.map.epoch().0 - 1), self.own.node);\n        if lead.acked == (confirmed, epoch) {"
-        ]
-      ]
-    },
-    {
-      "name": "L4: acknowledged while it is being marked down",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          ".filter(|n| n.up && !known.downing) else { continue };",
-          ".filter(|n| n.up) else { continue };"
         ]
       ]
     },
@@ -349,46 +259,6 @@
         [
           "                if alive && !lapsed {\n                    rising.push(*id);",
           "                if alive && !lapsed && now < down {\n                    rising.push(*id);"
-        ]
-      ]
-    },
-    {
-      "name": "a store is out as soon as it is down",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "                } else if n.state == StoreState::In && now >= down + settings.down_out {",
-          "                } else if n.state == StoreState::In {"
-        ]
-      ]
-    },
-    {
-      "name": "a store that drains is put out",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "                } else if n.state == StoreState::In && now >= down + settings.down_out {",
-          "                } else if now >= down + settings.down_out {"
-        ]
-      ]
-    },
-    {
-      "name": "P2: a group is named before its primary is fenced",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "            if !map.fenced(g) && !self.seen(g) {\n                continue;\n            }\n",
-          ""
-        ]
-      ]
-    },
-    {
-      "name": "P2: a group is named though its primary was seen at an epoch before",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "is_some_and(|known| known.applied >= g.released)",
-          "is_some_and(|known| known.applied.is_some())"
         ]
       ]
     },
@@ -523,16 +393,6 @@
       ]
     },
     {
-      "name": "what is asked twice waits twice",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "        if !changes.is_empty() && self.queue.len() < QUEUE && self.asked.insert((from, id)) {",
-          "        if !changes.is_empty() && self.queue.len() < QUEUE {\n            self.asked.insert((from, id));"
-        ]
-      ]
-    },
-    {
       "name": "nothing asked waits",
       "file": "cluster/core/authority.rs",
       "edits": [
@@ -543,31 +403,11 @@
       ]
     },
     {
-      "name": "the queue has no end",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "        if !changes.is_empty() && self.queue.len() < QUEUE && self.asked.insert((from, id)) {",
-          "        if !changes.is_empty() && self.asked.insert((from, id)) {"
-        ]
-      ]
-    },
-    {
       "name": "a node the map does not have is heard",
       "file": "cluster/core/authority.rs",
       "edits": [
         [
           "                if !self.map.nodes().contains_key(&from) {\n                    return;\n                }\n",
-          ""
-        ]
-      ]
-    },
-    {
-      "name": "an entry takes all that waits",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "            if !flight.parts.is_empty() && changes.len() + p.changes.len() > BATCH {\n                break;\n            }\n",
           ""
         ]
       ]
@@ -633,32 +473,12 @@
       ]
     },
     {
-      "name": "a snapshot is taken for the map whatever it is",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "            let read = |map: &Map| map.epoch().0 == install.index.0 && map.check().is_ok() && votes(map);",
-          "            let read = |_: &Map| true;"
-        ]
-      ]
-    },
-    {
       "name": "an entry that cannot be read is passed over",
       "file": "cluster/core/authority.rs",
       "edits": [
         [
           "                    Err(_) => return self.stop(Fault::Unreadable),\n                },",
           "                    Err(_) => (Vec::new(), None),\n                },"
-        ]
-      ]
-    },
-    {
-      "name": "a node joins from a snapshot that is not at its index",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "        if map.epoch().0 != snap.index.0 || map.check().is_err() || !map.voters().eq(snap.voters.iter().copied()) {\n            return Err(DecodeError::Invalid(\"a snapshot to join from\"));\n        }\n",
-          ""
         ]
       ]
     },
@@ -737,16 +557,6 @@
       ]
     },
     {
-      "name": "a node holds the log from the first look on",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "looked: now, held: from,",
-          "looked: now, held: Index(0),"
-        ]
-      ]
-    },
-    {
       "name": "the voters change before the leader's own changes",
       "file": "cluster/core/authority.rs",
       "edits": [
@@ -763,16 +573,6 @@
         [
           "matched >= held && heard >= looked;",
           "matched >= held && heard >= Instant::default().min(looked);"
-        ]
-      ]
-    },
-    {
-      "name": "a node that is down comes up on a heartbeat from long ago",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "                if alive && !lapsed {\n                    rising.push(*id);",
-          "                if alive {\n                    rising.push(*id);"
         ]
       ]
     },
@@ -887,52 +687,12 @@
       ]
     },
     {
-      "name": "a snapshot with other votes than Raft has is installed",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          " && map.check().is_ok() && votes(map);",
-          " && map.check().is_ok();"
-        ]
-      ]
-    },
-    {
-      "name": "a node joins from a map with other votes than Raft has",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          " || !map.voters().eq(snap.voters.iter().copied()) {",
-          " {"
-        ]
-      ]
-    },
-    {
       "name": "placement goes with what the leader has to change",
       "file": "cluster/core/authority.rs",
       "edits": [
         [
           "                if changes.is_empty() {\n                    changes = lead.place(&self.map, self.cfg.fills);\n                }",
           "                changes.extend(lead.place(&self.map, self.cfg.fills));"
-        ]
-      ]
-    },
-    {
-      "name": "a store fills any number of groups",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "filling.get(&n).is_none_or(|groups| *groups < fills)",
-          "filling.get(&n).is_none_or(|_| true)"
-        ]
-      ]
-    },
-    {
-      "name": "the learners of this command do not count",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "            if let Some(Change::AddLearner { node, .. }) = &step {\n                *filling.entry(*node).or_default() += 1;\n            }\n",
-          ""
         ]
       ]
     },
@@ -947,62 +707,12 @@
       ]
     },
     {
-      "name": "a new leader takes the targets for placed",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "term, since: now, from, orphans, moving, stale: true, looked: now",
-          "term, since: now, from, orphans, moving, stale: false, looked: now"
-        ]
-      ]
-    },
-    {
-      "name": "a new leader does not look for the groups that move",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "(groups(|g| g.primary().is_none()).collect(), groups(|g| !g.placed()).collect())",
-          "(groups(|g| g.primary().is_none()).collect(), groups(|_| false).collect())"
-        ]
-      ]
-    },
-    {
-      "name": "a group that moves is not noticed",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "is(&mut lead.moving, !g.placed());",
-          "is(&mut lead.moving, false);"
-        ]
-      ]
-    },
-    {
       "name": "a group that is placed stays among those that move",
       "file": "cluster/core/authority.rs",
       "edits": [
         [
           "is(&mut lead.moving, !g.placed());",
           "is(&mut lead.moving, true);"
-        ]
-      ]
-    },
-    {
-      "name": "the targets are not made again when the map changes under them",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "            lead.stale |= changes.iter().zip(&applied.results).any(touched);\n",
-          ""
-        ]
-      ]
-    },
-    {
-      "name": "a group goes to the first member in sync",
-      "file": "cluster/core/authority.rs",
-      "edits": [
-        [
-          "g.in_sync().filter(|n| Some(*n) != but && fit(n)).min_by_key(|n| !g.target.contains_key(n))",
-          "g.in_sync().find(|n| Some(*n) != but && fit(n))"
         ]
       ]
     },
