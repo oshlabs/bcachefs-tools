@@ -130,6 +130,13 @@ name = "bcachefs-cluster-core"
 version = "0.1.0"
 
 [[package]]
+name = "bcachefs-cluster-sim"
+version = "0.1.0"
+dependencies = [
+ "bcachefs-cluster-core",
+]
+
+[[package]]
 name = "bcachefs-cstruct-macros"
 version = "0.1.0"
 dependencies = [

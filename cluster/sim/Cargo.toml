@@ -1,0 +1,11 @@
+[package]
+name = "bcachefs-cluster-sim"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89.0"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+bcachefs-cluster-core = { path = "../core" }

@@ -845,6 +845,22 @@ impl Raft {
     }
 }
 
+impl core::fmt::Debug for Raft {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let role = match &self.role {
+            Role::Follower         => "follower",
+            Role::PreCandidate(_)  => "pre-candidate",
+            Role::Candidate { .. } => "candidate",
+            Role::Leader { .. }    => "leader",
+        };
+        let (voted, leader) = (self.hard.voted_for.map(|n| n.0), self.leader.map(|n| n.0));
+        let voters: Vec<_> = self.voters.iter().map(|n| n.0).collect();
+        write!(f, "{} {role} term {} voted {voted:?} leader {leader:?}", self.cfg.id.0, self.hard.term.0)?;
+        write!(f, " voters {voters:?} at {} log {}..{}", self.voters_at.0, self.first.0, self.last().0)?;
+        write!(f, " commit {} applied {} durable {}", self.commit.0, self.snap.index.0, self.durable.0)
+    }
+}
+
 impl Wire for Body {
     fn enc(&self, w: &mut Writer) {
         match self {
