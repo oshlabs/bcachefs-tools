@@ -326,6 +326,7 @@ refused! {
     Fewer         = 28, "the group would have fewer copies in sync than its pool wants";
     TooManyCopies = 29, "the store cannot keep that many copies apart";
     NoTarget      = 30, "a target names a store";
+    Leaders       = 31, "the request has a change that only the leader makes";
 }
 
 pub struct Applied {

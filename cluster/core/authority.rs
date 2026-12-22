@@ -187,6 +187,12 @@ struct Lead {
     held:    Index,
 }
 
+/// A change that stands on what the leader knows of the leases (L4, P2):
+/// nobody can ask for one.
+fn leaders(change: &Change) -> bool {
+    matches!(change, Change::Register { .. } | Change::Down { .. } | Change::Up { .. } | Change::Name { .. })
+}
+
 /// Heartbeats held for a node, proposals held for all, and about how many
 /// changes go into one command.
 const BEATS: usize = 4;
@@ -442,7 +448,7 @@ impl Authority {
                 self.raft.step(now, from, m, io, &mut out);
                 self.after(now, out, io);
             }
-            msg::Message::Authority(m) => self.message(now, from, m),
+            msg::Message::Authority(m) => self.message(now, from, m, io),
         }
         self.run(now, io);
     }
@@ -483,8 +489,9 @@ impl Authority {
     pub fn request(&mut self, now: Instant, changes: Vec<Change>, io: &mut Io) -> u64 {
         let id = self.next_request;
         self.next_request = id.wrapping_add(1);
-        if changes.is_empty() {
-            self.events.push(Event::Answer { id, epoch: self.map.epoch(), results: Vec::new() });
+        if changes.is_empty() || changes.iter().any(leaders) {
+            let results = vec![Err(Refused::Leaders); changes.len()];
+            self.events.push(Event::Answer { id, epoch: self.map.epoch(), results });
         } else {
             self.requests.insert(id, Request { changes, again: now });
             self.run(now, io);
@@ -497,16 +504,22 @@ impl Authority {
         self.requests.remove(&id);
     }
 
-    fn message(&mut self, now: Instant, from: NodeId, m: Message) {
+    fn message(&mut self, now: Instant, from: NodeId, m: Message, io: &mut Io) {
         match m {
             Message::Heartbeat { incarnation, nonce, epoch, sent } => {
                 self.heard(now, from, incarnation, nonce, epoch, sent)
             }
             Message::Ack { incarnation, nonce, epoch, sent } => self.acked(now, incarnation, nonce, epoch, sent),
             Message::Propose { id, changes } => {
-                if let Some(lead) = &mut self.lead
-                    && self.map.nodes().contains_key(&from)
-                {
+                let Some(lead) = &mut self.lead else { return };
+                if !self.map.nodes().contains_key(&from) {
+                    return;
+                }
+                if changes.iter().any(leaders) {
+                    let results = vec![Err(Refused::Leaders); changes.len()];
+                    let m = Message::Answer { id, epoch: self.map.epoch(), results };
+                    io.send_now(from, msg::Message::Authority(m));
+                } else {
                     lead.take(from, id, changes);
                 }
             }
@@ -1470,7 +1483,7 @@ mod tests {
         assert!(!rises(&mut b, ago));
 
         // ... before which it proposes nothing either
-        b.inject(2, 1, Message::Propose { id: 7, changes: vec![Change::Up { node: n(9) }] });
+        b.inject(2, 1, Message::Propose { id: 7, changes: vec![Change::Remove { node: n(9) }] });
         assert_eq!((b.lead().flight.is_some(), b.lead().queue.len()), (false, 1));
         let m = b.nodes.get_mut(&n(1)).unwrap();
         m.a.as_mut().unwrap().lead.as_mut().unwrap().from = from;
@@ -1653,7 +1666,8 @@ mod tests {
         b.inject(2, 1, Message::Propose { id: 0, changes: vec![drain] });
         for round in 0..40 {
             for id in 0..300 {
-                b.inject(2, 1, Message::Propose { id: 1 + round * 300 + id, changes: vec![Change::Up { node: n(9) }] });
+                let changes = vec![Change::Remove { node: n(9) }];
+                b.inject(2, 1, Message::Propose { id: 1 + round * 300 + id, changes });
             }
             b.pass();
             assert!(b.lead().flight.is_some() && !b.lead().queue.is_empty());
@@ -1698,7 +1712,8 @@ mod tests {
         // While an entry is on its way, what else is asked waits, and then goes in one entry
         b.park = Some(|_, _, m| matches!(m, msg::Message::Raft(raft::Message::Append { .. })));
         let (first, second) = (b.request(2, describe("a")), b.request(3, describe("a")));
-        let third = b.request(1, vec![Change::Up { node: n(9) }, Change::Up { node: n(1) }]);
+        let same = Change::Describe { node: n(1), about: about("node1") };
+        let third = b.request(1, vec![Change::Remove { node: n(9) }, same]);
         b.run(350);
         assert_eq!((b.answer(2, first), b.lead().queue.len()), (None, 2));
         b.release();
@@ -1730,12 +1745,43 @@ mod tests {
     }
 
     #[test]
+    fn nobody_can_ask_for_what_only_the_leader_makes() {
+        let mut b = Bench::new(3);
+        let asked = vec![
+            Change::Describe { node: n(2), about: about("renamed") },
+            Change::Down { node: n(3), primaries: BTreeMap::new() },
+        ];
+        // The node says so itself,
+        b.cut.insert(n(2));
+        let id = b.request(2, asked.clone());
+        assert_eq!(b.answer(2, id), Some(vec![Err(Refused::Leaders); 2]));
+        b.cut.clear();
+
+        // and the leader does to a node that asks all the same
+        for (id, change) in [
+            Change::Down { node: n(3), primaries: BTreeMap::new() },
+            Change::Up { node: n(3) },
+            Change::Register { node: n(3), incarnation: Incarnation(9), nonce: 9, primaries: BTreeMap::new() },
+            Change::Name { group: g(0), epoch: Epoch(1), node: n(3) },
+        ].into_iter().enumerate() {
+            let changes = vec![asked[0].clone(), change];
+            b.inject(2, 1, Message::Propose { id: id as u64, changes });
+            let results = vec![Err(Refused::Leaders); 2];
+            let answer = Message::Answer { id: id as u64, epoch: b.led().epoch(), results };
+            assert_eq!(b.sent.last(), Some(&(n(1), n(2), answer)));
+        }
+        b.run(500);
+        let node = |id: u32| &b.led().nodes()[&n(id)];
+        assert!(node(3).up && node(3).incarnation == Incarnation(1) && node(2).about.name == "joined");
+    }
+
+    #[test]
     fn a_node_stops_when_the_map_has_another_start_of_it() {
         let mut b = Bench::new(3);
-        let (incarnation, nonce) = (b.a(3).own.incarnation, b.a(3).nonce);
-        let later = Incarnation(incarnation.0 + 1);
-        let copy = Change::Register { node: n(3), incarnation: later, nonce, primaries: BTreeMap::new() };
-        assert_eq!(b.ask(1, vec![copy]), [Ok(())]);
+        // A later start is heard of: a copy of the store, or the store put back
+        let (later, nonce) = (Incarnation(b.a(3).own.incarnation.0 + 1), b.a(3).nonce);
+        b.inject(3, 1, Message::Heartbeat { incarnation: later, nonce, epoch: Epoch(0), sent: b.now });
+        b.run(100);
         assert_eq!(b.a(3).fault(), Some(Fault::Fenced));
         assert!(!b.lease(3) && b.a(3).deadline().is_none());
         // It takes no part any more, in Raft either
@@ -1750,8 +1796,10 @@ mod tests {
         b.start(2);
         b.run(100);
         let (incarnation, nonce) = (b.a(2).own.incarnation, b.a(2).nonce ^ 1);
-        let copy = Change::Register { node: n(2), incarnation, nonce, primaries: BTreeMap::new() };
-        assert_eq!(b.ask(1, vec![copy]), [Ok(())]);
+        let copy = Message::Heartbeat { incarnation, nonce, epoch: Epoch(0), sent: b.now };
+        b.deliver(n(2), n(1), msg::Message::Authority(copy));
+        b.run(100);
+        assert_eq!(b.led().nodes()[&n(2)].nonce, nonce);
         assert_eq!(b.a(2).fault(), Some(Fault::Fenced));
 
         // ... and when the map has no such node
@@ -1866,7 +1914,7 @@ mod tests {
         // What the leader has to change itself comes first in its next entry
         let later = Message::Heartbeat { incarnation: Incarnation(2), nonce: 5, epoch: Epoch(0), sent: b.now };
         b.inject(3, 1, later);
-        b.inject(2, 1, Message::Propose { id: 77, changes: vec![Change::Up { node: n(9) }] });
+        b.inject(2, 1, Message::Propose { id: 77, changes: vec![Change::Remove { node: n(9) }] });
         b.release();
         b.run(100);
 
@@ -1883,7 +1931,7 @@ mod tests {
         let mut b = Bench::new(3);
         b.park = Some(|from, _, m| from == n(1) && matches!(m, msg::Message::Raft(raft::Message::Append { .. })));
         b.request(1, vec![Change::Describe { node: n(1), about: about("renamed") }]);
-        let up = |id: u64| Message::Propose { id, changes: vec![Change::Up { node: n(9) }] };
+        let up = |id: u64| Message::Propose { id, changes: vec![Change::Remove { node: n(9) }] };
 
         for id in 0..10 {
             b.inject(2, 1, up(id));
