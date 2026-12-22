@@ -69,6 +69,31 @@ Checkers:
 A failing seed replays exactly, and its fault schedule can be shrunk. CI
 runs thousands of seeds; longer runs go nightly.
 
+- **State.** The cores of the authority run under it, in `cluster/sim/`:
+  Raft; the map, fed changes that a seed makes up; and the authority, which
+  is the two together with the leases, the joins and the voters. For the
+  authority a cluster grows from one node to as many as six while nodes
+  crash, pause, stall on their disks and lose their links, on clocks that
+  drift as far as the bound allows. After every event each node is held
+  against the map that the log makes, and the nodes against each other:
+  claim A, and that no two nodes would act as the primary of a group. When
+  the faults end the cluster has to settle and to answer whoever asks, and
+  once more after fewer than half of the voters have gone for good. So it
+  is shown safe throughout and live at its quiet ends, not among the
+  faults. Raft and the authority have each passed a million seeds, as
+  release builds with debug assertions on.
+- **Flaws.** As for the specification, a run that passes proves little if
+  it could not fail. For each rule of a core there is a change to the code
+  that breaks it, and a unit test has to fail for each: ninety for the
+  authority, sixty for the map, twenty-five for the voters. Of Raft's
+  twenty-five a unit test catches twenty-two and its simulator the other
+  three. The simulators are run against the same changes, which shows
+  what they can see: within five thousand seeds the authority's notices
+  forty-seven of the ninety, and the map's fifty-two of the sixty. The
+  authority's does not see stores that are copied or records that are
+  damaged, which it does not make; rules that only cost time; or a wrong
+  choice of voters, where it asks the code which choice is right.
+
 ## 3. The store
 
 - **Differential tests.** Random operation sequences run against the model

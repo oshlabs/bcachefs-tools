@@ -56,6 +56,21 @@ and is refused if the group has changed since. The leader may put many
 group changes into one epoch, for example all the groups of a node that
 went down.
 
+The epoch of the map is the index, in the authority's log, of the entry
+that made it. So a delta of the map is an entry of that log, and an entry
+that is no command passes an epoch as well: a leader's first, and a change
+of the voters.
+
+The leader has one entry on its way at a time, made from the map as it is
+with every entry before it applied. What the leader has to change itself
+goes first. Then a step of the voters (2.5) and what others ask for take
+turns, so that neither keeps the other waiting. A member that is asked for
+a change passes the request on to the leader, and again until it is
+answered; the answer says what the log made of each change, and at which
+epoch. What stands on the leader's knowledge of the leases - a start that
+is registered, a node down or up, a primary named - is refused when anyone
+asks for it.
+
 ### 2.3 Leases
 
 The authority decides which nodes are up. A node may act as a primary only
@@ -98,20 +113,31 @@ the deltas are applied.
 ### 2.4 Node life cycle
 
 - **Join.** A node with a formatted instance and the cluster secret asks any
-  member to join. The authority assigns its id. It follows the map as a
-  non-voter from then on.
+  member to join. The authority assigns its id, and the member hands it a
+  snapshot to start from. It follows the map as a non-voter from then on,
+  down and out until it first comes up.
 - **Incarnation.** At every start a node registers a new incarnation. In
   the same command every group it was primary of gets a new epoch (it may
   be named primary again). An open of an instance is exclusive, so the old
-  incarnation is certainly gone. A node never resumes an epoch it led
-  before a restart: it has lost its unflushed log tail and could otherwise
-  give one entry id to two entries.
+  incarnation is certainly gone. The node counts its starts itself, in its
+  instance, and draws a number for each: two daemons that count alike, one
+  of them on a copy of the other's disks, are told apart by it, and the
+  one that finds the other registered stops. A node never resumes an epoch
+  it led before a restart: it has lost its unflushed log tail and could
+  otherwise give one entry id to two entries.
 - **Down and up.** By lease, 2.3. Going down changes the node's groups, 3.5.
-- **Out.** A store that stays down for long, or that the operator drains,
-  is taken out: placement moves its replicas elsewhere, if there is an
-  elsewhere.
-- **Remove.** When a drained store holds no replica and the node is not a
-  voter, it is deleted from the map. Node ids are not reused.
+- **Draining and out.** The operator drains a store: placement moves its
+  replicas elsewhere, if there is an elsewhere, and the store serves until
+  they are there. A store that is in and stays down for long is put out by
+  the leader, and its replicas are made again elsewhere; it is in again
+  when it comes up. A store that is draining stays so, up or down, or
+  coming up would undo what the operator asked for.
+- **Remove.** A node that is down, holds no replica, is named by no target
+  and has no vote is deleted from the map, on the operator's word. Node
+  ids are not reused. The map marks which nodes vote (2.5), so that every
+  node refuses the same removal. A node that reads of its own removal
+  stops for good, and it may do so while the map has it down; with a vote,
+  it could be the one that the voters left cannot do without.
 
 ### 2.5 Voters, two nodes and the witness
 
@@ -121,9 +147,25 @@ The leader manages the voters by itself.
 |---|---|
 | 1 | That node. |
 | 2, with a witness | Both nodes and the witness. Any one of the three may fail. |
-| 2, no witness | The first node only. The second follows without a vote. |
+| 2, no witness | One of the two, here called the first: the leader, when the two become two. The second follows without a vote. |
 | 3 or 4 | Three nodes. |
 | 5 and up | Five nodes, spread over racks. |
+
+The table is read over the stores that are in, and those that are draining
+for as long as they hold a replica or a target names them. A node that is
+down counts only while it has a vote. It keeps the vote until it is put
+out; without one it is given none and is not waited for, or the voters
+would rest at two on their way to three. The witness votes while it is in,
+and only with two stores.
+
+The leader takes the voters there one at a time, each step an entry of the
+log, and the map marks the votes as the entry is applied. A node is added
+before one is removed. A vote goes to a node that follows: it has answered
+since the leader last looked, and holds what was committed then. Of the
+nodes to remove, one that does not follow goes first and the leader itself
+last; a leader that has given its own vote away steps down, and the others
+elect one. A step is taken only when most of the voters after it follow,
+because nothing is committed after it until they have it.
 
 **Two nodes without a witness.** If the second node fails, the first
 carries on by itself. If the first fails, nothing changes the map until an
