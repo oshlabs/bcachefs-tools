@@ -1,9 +1,39 @@
 # Broken rules
 
-A test that passes shows little if it could not fail. Each table here
-lists rules of one core in `cluster/core`, and for each rule a change to
-the code that breaks it. `break.py` makes the changes one at a time and
-runs the tests, which have to fail every time.
+A test that passes shows little if it could not fail. So the code of
+`cluster/core` is changed, one place at a time, into code that breaks a
+rule, and the tests are run: they have to fail every time. A tool makes
+the changes that need no knowledge of the code. The tables here hold
+changes that were written by hand, one for a rule.
+
+## The tool
+
+[cargo-mutants](https://mutants.rs) changes what can be changed without
+knowing the code: one operator for another, the body of a function for a
+value, a field or a match arm left out. Of the core that is some 930
+changes, and four minutes:
+
+    cargo mutants --config cluster/rules/mutants.toml \
+        -p bcachefs-cluster-core -j 12 -o /tmp/mutants
+
+It works on copies of the tree and leaves the tree alone. The run is
+good when it counts no change as missed: its last line names none, and
+`missed.txt` in `/tmp/mutants/mutants.out` is empty. The exit status
+does not tell. A dozen changes end in a timeout, because under them a
+loop does not end, and for those the tool exits with 3 whether it missed
+a change or not.
+
+A change that is missed is a rule without a test, and gets one; or it
+breaks no rule, and goes into `mutants.toml` with the reason. Version
+27.1 does not apply that list to a field that it leaves out of a struct
+expression: such a change wants a test, or an expression that does not
+name the field.
+
+## The tables
+
+Each table lists rules of one core, and for each rule a change to the
+code that breaks it. `break.py` makes the changes one at a time and
+runs the tests:
 
     cluster/rules/break.py cluster/rules/authority.json
     cluster/rules/break.py --sim cluster/rules/authority.json

@@ -1,0 +1,26 @@
+# For cargo-mutants, whose command is in README.md: the changes it makes
+# to the core that break no rule, so that a run ends with none missed.
+# Each is named as the tool names it, but for its line: lines move.
+
+exclude_re = [
+    # What a node prints of itself.
+    '<impl (core::)?fmt::Debug for \w+>::fmt',
+
+    # Decoding nothing gives nothing, whatever stands in its place.
+    '<impl Wire for \(\)>::dec',
+
+    # The search may as well begin at the snapshot's own entry: if that
+    # one set the voters, they are the snapshot's.
+    'replace \+ with \* in Raft::read_voters',
+
+    # Only a leader reads how far its log is durable, and a node leads
+    # after every persist of its time as a follower has completed.
+    'raft\.rs:\d+:33: replace - with / in Raft::truncate',
+
+    # The targets would be read off the map after every command: the
+    # same targets, at a cost.
+    'authority\.rs:\d+:32: replace && with \|\| in Authority::apply',
+
+    # At the longest wait there is, both sides of the comparison give it.
+    'replace > with >= in Duration::scale_up',
+]
