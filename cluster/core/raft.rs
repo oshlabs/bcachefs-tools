@@ -399,7 +399,7 @@ impl Raft {
 
     fn reset_election(&mut self, now: Instant) {
         let t = self.cfg.election.nanos();
-        self.election_at = now + Duration::from_nanos(self.rng.range(t, 2 * t - 1));
+        self.election_at = now + Duration::from_nanos(t + self.rng.below(t));
     }
 
     fn read_voters(&mut self) {
@@ -533,7 +533,8 @@ impl Raft {
                     return self.send(io, from, Message::Stale { term: self.hard.term });
                 }
                 self.hear_leader(now, from, term, io);
-                if index > self.commit && self.term_of(index) != Some(snap_term) {
+                let held = index <= self.commit || self.term_of(index) == Some(snap_term);
+                if !held {
                     out.install = Some(Install { index, term: snap_term, voters, data, from, at: term, round });
                     return;
                 }
@@ -758,7 +759,8 @@ impl Raft {
             return (false, self.last());
         }
         // What is applied was committed, and a leader holds it as we do
-        if prev > self.snap.index && self.term_of(prev) != Some(prev_term) {
+        let agrees = prev <= self.snap.index || self.term_of(prev) == Some(prev_term);
+        if !agrees {
             return (false, Index(prev.0 - 1));
         }
 
