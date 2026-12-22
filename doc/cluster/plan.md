@@ -45,6 +45,11 @@ anyone else is asked to care about it. The proof of concept is phases 1 to
   lost and the cluster healing by itself;
 - every instance clean under fsck afterwards.
 
+The disks are image files, as in every phase before it: a pulled disk is a
+device that fails all its IO from then on
+([verification.md](verification.md#3-the-store)). Raw devices and real
+hardware come after.
+
 Upstream is approached then, with these documents, the series and the test
 results, and whether to merge is decided again in that light. Until then
 the cost of the choice is ours: ids stay unreserved, every instance with
@@ -84,8 +89,12 @@ whose maintainer does not know it exists.
      ten million keys shaped like S3's. It holds, with three changes that
      are now in [store.md](store.md#ordered-maps).
 - **Measurements**: a disk pulled under load; repair time on a filled
-  instance; where one journal limits an all-flash host. Still to do: the
-  spikes ran on image files, and these need raw devices.
+  instance; where one journal limits an all-flash host. Still to do, and
+  on image files like the spikes: they wait for the plan for a device of
+  the test infrastructure below, which fails a device and delays it.
+  Repair is then timed for a million objects and for a GiB, and the
+  journal's limit is commits a second against a delay on every flush,
+  where one drive would give one figure.
 - **Test infrastructure.** No cargo test opens an instance today, and the
   tree has no block device that simulates a crash or injects errors. Both
   are needed in phase 3. Their shape is proposed in
