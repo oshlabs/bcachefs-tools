@@ -123,14 +123,20 @@ when the other is lost, and goes on when it is back.
 
 ## Phase 2: groups and the client
 
-- The model store: the `LocalStore` trait and its in-memory implementation
-  with flush, crash, dead-disk and media-error behaviour.
+- Objects and their operations; the seam to the store; the model store:
+  the `LocalStore` trait and its in-memory implementation with flush,
+  crash, dead-disk and media-error behaviour.
 - The group core: append, commit, apply; starting as primary; shrink and
   promote; the stream; recovery from the log; backfill; missing sets;
-  damage reports.
-- The client core: targeting, resend, request ids.
+  damage.
+- The client core: the map, targeting, resend, request ids. The node core:
+  the authority and the group replicas of one node.
 - Checkers: linearizability, the group invariants, convergence.
-- Traces from the specification replayed against the cores.
+- Preconditions and their refusals, maps by key, large objects in pieces.
+- What phase 1 left for the authority: a pool's policy changed, the lead
+  handed over, primaries spread evenly, the cost of placement measured.
+- Traces from the specification replayed against the cores: last, and in
+  a fixed time.
 
 Exit: linearizable through crashes, partitions and dead disks while the
 cluster grows and shrinks. A disk that dies under single local copies heals
