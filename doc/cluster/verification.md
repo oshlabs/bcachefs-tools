@@ -98,20 +98,24 @@ runs thousands of seeds; longer runs go nightly.
   the second the store is lost while nothing else is wrong: two copies are
   for one fault at a time (protocol.md, 3.5).
 - **Flaws.** As for the specification, a run that passes proves little if
-  it could not fail. For each rule of a core there is a change to the code
-  that breaks it, and a unit test has to fail for each: over a hundred for
-  the authority, some sixty for the map, some thirty for placement,
-  twenty-five for the voters. Of Raft's, about as many, a unit test
-  catches all but three and its simulator those three. The changes are
-  tables on the branch `cluster-rules`, which follows this one, with the
-  script that runs them; they are no part of the tree. The simulators are
-  run against the same changes, which shows what they can see: within
-  five thousand seeds they notice about half of them, and the map's most.
-  The authority's does not see stores that are copied or records that are
-  damaged, which it does not make; rules that only cost time; or a wrong
-  choice of voters or of targets, where it asks the code which choice is
-  right. The scenarios see some of those choices, since they say where
-  the copies and the votes are to be.
+  it could not fail. So the code of a core is changed into code that
+  breaks a rule, and a unit test has to fail. A tool, cargo-mutants, makes
+  the changes that need no knowledge of the code, some nine hundred of
+  them: one operator for another, the body of a function for a value. What
+  it does not cover is written out in tables, each rule with the edit that
+  breaks it, mostly a statement taken out, a value in the place of another
+  or half of a condition. Those are about 200, most of them the authority's and
+  the map's. The unit tests catch every rule of the tables and every
+  change of the tool, but for a few of the tool's that break no rule and
+  are listed with the reason. Both are in `cluster/rules`, which says how
+  they are run, and both are run when a phase ends. The simulators are run
+  against the tables too, which shows what they can see: within five
+  thousand seeds they noticed more than half of the rules, and the map's
+  most. The authority's does not see stores that are copied or records
+  that are damaged, which it does not make; rules that only cost time; or
+  a wrong choice of voters or of targets, where it asks the code which
+  choice is right. The scenarios see some of those choices, since they say
+  where the copies and the votes are to be.
 
 ## 3. The store
 
@@ -171,6 +175,7 @@ encoding round-trips. Proofs grow with the code and gate no phase.
 | Before | There must be |
 |---|---|
 | Group code | The specification, checked. |
+| Closing a phase that changed a core | No change of cargo-mutants missed, and every rule of the tables caught (2, Flaws). |
 | The node daemon on real disks | Simulator runs clean with growing, shrinking and faults. |
 | The store reaching the integration branch | Differential and crash tests clean; fsck clean; a test for each fsck error. |
 | The S3 gateway being called an MVP | The pinned s3-tests subset passing on three nodes with faults injected. |

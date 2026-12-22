@@ -237,6 +237,7 @@ Proposed layout:
 | `cluster/core/` | The cores. `no_std`, no dependency on `fs`. |
 | `cluster/sim/` | The simulator, the model store, the checkers. |
 | `cluster/spec/` | The specification of the group protocol. |
+| `cluster/rules/` | The changes to the cores that the tests have to catch: a tool's, and tables of ours. |
 | `cluster/node/` | The node shell and the adapter from `LocalStore` to `fs/cluster/`. |
 | `cluster/s3/` | The S3 gateway: a separate binary, the only place for tokio, hyper and rustls. |
 | `src/commands/cluster.rs` | `bcachefs cluster ...`: the daemon, the witness and the admin commands. |

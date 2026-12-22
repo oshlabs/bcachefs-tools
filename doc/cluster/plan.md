@@ -225,6 +225,11 @@ end, multi-site.
   patches. Error paths, transaction restarts and locking get the care the
   rest of `fs/` gets.
 - **Notes** go in `.claude/`, dated. Decisions go into these documents.
+- **A phase that changed a core ends** with the tests shown able to fail
+  ([verification.md](verification.md#2-deterministic-simulator), Flaws):
+  cargo-mutants with no change missed, and the tables of `cluster/rules`
+  with every rule caught. A rule that the phase brought has a unit test,
+  and a line in a table where the tool has no change for it.
 - **One node is first class** from phase 1: the same code path with an
   in-sync set of one.
 
