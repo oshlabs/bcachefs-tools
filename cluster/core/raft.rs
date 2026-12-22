@@ -203,6 +203,11 @@ impl Raft {
         vec![record::put(SNAP, &Snap { voters: BTreeSet::from([id]), ..Snap::default() })]
     }
 
+    /// The records of a node that joins, from what a member has applied.
+    pub fn joined(snap: &Snap) -> Vec<RecordOp> {
+        vec![record::put(SNAP, snap)]
+    }
+
     /// A node as its records left it. With no records, one that has not
     /// joined: it votes for nobody and waits for a leader to find it.
     pub fn new(cfg: Config, seed: u64, now: Instant, records: &BTreeMap<RecordKey, Vec<u8>>) -> wire::Result<Self> {
@@ -293,6 +298,15 @@ impl Raft {
     /// The first entry still held.
     pub fn first(&self) -> Index {
         self.first
+    }
+
+    /// A leader's first entry of its term. When that is applied, so is all
+    /// that the leader inherited.
+    pub fn led_from(&self) -> Option<Index> {
+        match &self.role {
+            Role::Leader { first, .. } => Some(*first),
+            _ => None,
+        }
     }
 
     /// A leader's last round, and the last one a quorum answered.
