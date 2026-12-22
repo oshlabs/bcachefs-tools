@@ -196,18 +196,19 @@ impl Checker {
     }
 }
 
-fn uuid(of: u32) -> Uuid {
+pub(crate) fn uuid(of: u32) -> Uuid {
     Uuid([of as u8; 16])
 }
 
-struct Gen {
-    rng:    Rng,
+/// Makes changes up, most of them such that the map as it is may take them.
+pub(crate) struct Gen {
+    pub(crate) rng:    Rng,
     /// The nodes that have asked to join, the first of the cluster among
-    /// them.
-    joined: u32,
+    /// them, and how many the map is to have before no more are new.
+    pub(crate) joined: u32,
+    pub(crate) room:   usize,
 }
 
-const NODES: usize = 6;
 const COMMANDS: usize = 600;
 
 impl Gen {
@@ -288,7 +289,7 @@ impl Gen {
         placement
     }
 
-    fn about(&mut self, of: u32) -> About {
+    pub(crate) fn about(&mut self, of: u32) -> About {
         About {
             name:       format!("node{of}"),
             rack:       format!("rack{}", self.rng.below(2)),
@@ -298,13 +299,13 @@ impl Gen {
         }
     }
 
-    fn change(&mut self, map: &Map) -> Change {
+    pub(crate) fn change(&mut self, map: &Map) -> Change {
         let group = self.group(map);
         let epoch = self.epoch(map, group);
         match self.rng.below(100) {
             0..6 => {
                 // A node that is new while there is room, else one that has asked before.
-                let of = if map.nodes().len() < NODES {
+                let of = if map.nodes().len() < self.room {
                     self.joined += 1;
                     self.joined
                 } else {
@@ -386,7 +387,7 @@ impl std::ops::AddAssign for Outcome {
 /// to six nodes and three pools, with the records kept beside it as a node
 /// keeps them.
 pub fn run(seed: u64) -> Outcome {
-    let mut generator = Gen { rng: Rng::new(seed), joined: 1 };
+    let mut generator = Gen { rng: Rng::new(seed), joined: 1, room: 6 };
     let about = generator.about(1);
     let mut map = Map::bootstrap(Uuid([0xc1; 16]), seed, Settings::default(), uuid(1), about);
     let mut records = Records::new();

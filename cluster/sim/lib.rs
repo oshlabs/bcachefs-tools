@@ -23,6 +23,7 @@ use bcachefs_cluster_core::record::{self, Persist, RecordKey};
 use bcachefs_cluster_core::time::Instant;
 use bcachefs_cluster_core::wire;
 
+pub mod authority;
 pub mod map;
 pub mod raft;
 
@@ -291,8 +292,12 @@ impl<M: Machine> World<M> {
             Event::Deliver { to, .. } => *to,
             Event::Persisted { node, .. } | Event::Wake { node, .. } => *node,
         };
+        // A message to a node that nobody has added: there is no such machine
+        if !self.nodes.contains_key(&id) {
+            return true;
+        }
         let now = self.local(id);
-        let Some(s) = self.nodes.get_mut(&id) else { return true };
+        let s = self.nodes.get_mut(&id).expect("the node");
         if s.paused > at {
             let resume = s.paused;
             self.push(resume, ev);

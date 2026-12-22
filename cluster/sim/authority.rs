@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! The authority under the simulator. A cluster starts as one node, and a
+//! driver plays the shells and whoever asks: a node that the map takes in is
+//! started from a member's snapshot, and members ask for changes that are
+//! made up from a seed, sensible or not. Meanwhile nodes crash, pause and
+//! lose their links.
+//!
+//! After every event the checker holds each node against the map that the
+//! log makes, and the nodes against each other: no node holds a lease that
+//! the map does not know of (doc/cluster/protocol.md, Claim A), and no group
+//! has two nodes that would act as its primary (P1).
+//!
+//! Then the faults end and the cluster has to settle: one leader, every node
+//! up, each group led, and whoever asks answered. Fewer than half of the
+//! voters then go for good, and the nodes that are left have to settle
+//! again, without them. So a run shows that the cluster is safe throughout,
+//! and that it is live at its quiet ends: not what stops while the faults
+//! last and goes on after them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hasher};
+
+use bcachefs_cluster_core::authority::{Authority, Config, Event, Fault, Results};
+use bcachefs_cluster_core::ids::{Epoch, GroupId, NodeId, Uuid};
+use bcachefs_cluster_core::io::Io;
+use bcachefs_cluster_core::map::{Apart, Change, Kind, Map, Named, Policy, Refused, Role, Settings, StoreState};
+use bcachefs_cluster_core::msg::Message;
+use bcachefs_cluster_core::raft::Term;
+use bcachefs_cluster_core::rand::Rng;
+use bcachefs_cluster_core::time::{Duration, Instant};
+use bcachefs_cluster_core::{record, voters, wire};
+
+use crate::map::{uuid, Gen};
+use crate::{map, Delay, Machine, Records, World, MS, SEC};
+
+pub struct Node {
+    pub a:      Authority,
+    io:         Io,
+    /// What the authority has told its shell since this start, and the
+    /// seed that tells this start from another.
+    pub events: Vec<Event>,
+    pub born:   u64,
+}
+
+impl Node {
+    fn told(&mut self) {
+        self.events.append(&mut self.a.events);
+    }
+
+    fn request(&mut self, now: Instant, changes: Vec<Change>) -> u64 {
+        let id = self.a.request(now, changes, &mut self.io);
+        self.told();
+        id
+    }
+}
+
+const ELECTION: Duration = Duration::from_millis(400);
+
+impl Machine for Node {
+    fn start(id: NodeId, seed: u64, now: Instant, records: &Records) -> Self {
+        let ms = Duration::from_millis;
+        let cfg = Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250) };
+        let a = Authority::new(cfg, seed, now, records).expect("records that the authority wrote");
+        assert_eq!(a.id(), id, "the records are another node's");
+        Node { a, io: Io::default(), events: Vec::new(), born: seed }
+    }
+
+    fn message(&mut self, now: Instant, from: NodeId, m: Message) {
+        self.a.step(now, from, m, &mut self.io);
+        self.told();
+    }
+
+    fn persisted(&mut self, now: Instant, seq: u64) {
+        self.io.persisted(seq);
+        self.a.persisted(now, seq, &mut self.io);
+        self.told();
+    }
+
+    fn tick(&mut self, now: Instant) {
+        self.a.tick(now, &mut self.io);
+        self.told();
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.a.deadline()
+    }
+
+    fn io(&mut self) -> &mut Io {
+        &mut self.io
+    }
+}
+
+/// Leases short enough that many run out in a run. Two elections fit
+/// between a heartbeat and the wait of L4, as the authority's Config asks.
+fn settings() -> Settings {
+    let ms = Duration::from_millis;
+    Settings { heartbeat: ms(400), lease: ms(1600), rho: 50_000, down_out: ms(6000) }
+}
+
+/// A change that only the leader makes: a request with one is refused.
+fn leaders(change: &Change) -> bool {
+    matches!(change, Change::Register { .. } | Change::Down { .. } | Change::Up { .. } | Change::Name { .. })
+}
+
+fn hash(map: &Map) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(&wire::pack(map));
+    h.finish()
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub events:   u64,
+    pub nodes:    usize,
+    pub epochs:   u64,
+    pub terms:    usize,
+    pub voters:   usize,
+    pub installs: usize,
+    /// Nodes that went for good at the end.
+    pub lost:     usize,
+    pub answers:  usize,
+    /// Requests that were refused for a change that only the leader makes.
+    pub refused:  usize,
+    /// At how many events a node held a lease, and a group had a node that
+    /// led it.
+    pub leased:   u64,
+    pub led:      u64,
+    /// Of each kind of change, how many were applied and how many refused.
+    pub changes:  BTreeMap<String, (u64, u64)>,
+}
+
+impl std::ops::AddAssign for Outcome {
+    fn add_assign(&mut self, o: Outcome) {
+        self.events += o.events;
+        self.nodes += o.nodes;
+        self.epochs += o.epochs;
+        self.terms += o.terms;
+        self.voters += o.voters;
+        self.installs += o.installs;
+        self.lost += o.lost;
+        self.answers += o.answers;
+        self.refused += o.refused;
+        self.leased += o.leased;
+        self.led += o.led;
+        for (kind, (applied, refused)) in o.changes {
+            let sum = self.changes.entry(kind).or_default();
+            sum.0 += applied;
+            sum.1 += refused;
+        }
+    }
+}
+
+/// An entry as a node tells of it: a command's changes and what became of
+/// them, or the voters.
+#[derive(PartialEq, Eq, Debug)]
+enum Entry {
+    Changes(Vec<Change>, Results),
+    Voters(BTreeSet<NodeId>),
+}
+
+/// What must hold at every moment.
+pub struct Checker {
+    /// The map as the log makes it. From the epoch it began at: the entry
+    /// of each epoch after it, and a hash of the map at each.
+    model:     Map,
+    base:      u64,
+    entries:   Vec<Entry>,
+    hashes:    Vec<u64>,
+    rules:     map::Checker,
+    leaders:   BTreeMap<Term, NodeId>,
+    voters:    BTreeSet<BTreeSet<NodeId>>,
+    /// Of each node that led, the term and the voters it was last seen with.
+    votes:     BTreeMap<NodeId, (Term, BTreeSet<NodeId>)>,
+    /// Of each node, the start whose events are read and how far, and the
+    /// epoch its map was last seen at.
+    read:      BTreeMap<NodeId, (u64, usize)>,
+    seen:      BTreeMap<NodeId, Epoch>,
+    /// What was asked through a node and is not answered, by the request.
+    pub asked: BTreeMap<(NodeId, u64), Vec<Change>>,
+    out:       Outcome,
+    trace:     bool,
+}
+
+impl Checker {
+    fn new(map: &Map) -> Checker {
+        Checker {
+            model:   map.clone(),
+            base:    map.epoch().0,
+            entries: Vec::new(),
+            hashes:  vec![hash(map)],
+            rules:   map::Checker::default(),
+            leaders: BTreeMap::new(),
+            voters:  BTreeSet::new(),
+            votes:   BTreeMap::new(),
+            read:    BTreeMap::new(),
+            seen:    BTreeMap::new(),
+            asked:   BTreeMap::new(),
+            out:     Outcome::default(),
+            trace:   std::env::var_os("SIM_TRACE").is_some(),
+        }
+    }
+
+    pub fn check(&mut self, w: &World<Node>) {
+        self.out.events += 1;
+        let mut led: BTreeMap<GroupId, NodeId> = BTreeMap::new();
+        for (id, n) in w.machines() {
+            let (born, at) = self.read.get(&id).copied().unwrap_or_default();
+            let at = if born == n.born { at } else { 0 };
+            for e in &n.events[at..] {
+                self.event(id, e);
+            }
+            self.read.insert(id, (n.born, n.events.len()));
+
+            let epoch = n.a.map().epoch();
+            if self.seen.insert(id, epoch) != Some(epoch) {
+                let known = epoch.0.checked_sub(self.base).and_then(|at| self.hashes.get(at as usize));
+                assert_eq!(Some(&hash(n.a.map())), known, "{id:?} has another map at {epoch:?} than the log makes");
+            }
+            match n.a.fault() {
+                None => assert!(n.a.map().nodes().contains_key(&id), "{id:?} goes on, and its map has it no more"),
+                Some(Fault::Removed) => assert!(!self.model.nodes().contains_key(&id), "{id:?} stopped for nothing"),
+                Some(fault) => panic!("{id:?} stopped: {fault:?}"),
+            }
+
+            let (raft, now) = (n.a.raft(), w.local(id));
+            if raft.is_leader() {
+                let leader = *self.leaders.entry(raft.term()).or_insert(id);
+                assert_eq!(leader, id, "two leaders in {:?}", raft.term());
+                self.votes(id, n);
+            }
+            if n.a.holds_lease(now) {
+                let known = self.model.nodes().get(&id).is_some_and(|m| m.up && m.incarnation == n.a.incarnation());
+                assert!(known, "Claim A: {id:?} holds a lease, and the map has it down or in another start");
+                self.out.leased += 1;
+            }
+            let named = Named { node: id, incarnation: n.a.incarnation() };
+            for (group, g) in n.a.map().groups() {
+                if !n.a.leads(*group, now) {
+                    continue;
+                }
+                assert!(
+                    n.a.holds_lease(now) && g.primary() == Some(id) && g.named == named,
+                    "P1: {id:?} leads {group:?} with no lease, or without that its map names this start: {g:?}"
+                );
+                // The log may be ahead of the node. It has then taken the
+                // group from it at the most, and has given it to nobody.
+                let latest = &self.model.groups()[group];
+                assert!(
+                    latest.primary().is_none() || latest.named == named,
+                    "P2: {id:?} leads {group:?}, which the map has named to {:?}",
+                    latest.named
+                );
+                if let Some(other) = led.insert(*group, id) {
+                    panic!("P1: {other:?} and {id:?} both lead {group:?}");
+                }
+                self.out.led += 1;
+            }
+        }
+    }
+
+    /// 2.4: a leader gives a vote to a node that its map has up.
+    fn votes(&mut self, id: NodeId, n: &Node) {
+        let (term, voters) = (n.a.raft().term(), n.a.raft().voters());
+        if self.votes.get(&id).is_some_and(|(t, v)| *t == term && v == voters) {
+            return;
+        }
+        if let Some((_, before)) = self.votes.insert(id, (term, voters.clone())).filter(|(t, _)| *t == term) {
+            for new in voters.difference(&before) {
+                let up = n.a.map().nodes().get(new).is_some_and(|m| m.up);
+                assert!(up, "{id:?} gave {new:?} a vote, and its map has that node down");
+            }
+        }
+        self.voters.insert(voters.clone());
+    }
+
+    /// Whether the entry that @id applied at @epoch is one that another
+    /// node has applied: then it is this one.
+    fn known(&self, id: NodeId, epoch: Epoch, is: impl Fn(&Entry) -> bool) -> bool {
+        let next = self.model.epoch().0 + 1;
+        assert!(epoch.0 <= next, "{id:?} applied {epoch:?}, and nobody the one before");
+        let known = (epoch.0 < next).then(|| &self.entries[(epoch.0 - self.base - 1) as usize]);
+        assert!(known.is_none_or(is), "{id:?} applied another entry at {epoch:?} than {known:?}");
+        known.is_some()
+    }
+
+    fn event(&mut self, id: NodeId, e: &Event) {
+        match e {
+            Event::Applied { epoch, changes, results } => {
+                if self.known(id, *epoch, |e| matches!(e, Entry::Changes(c, r) if (c, r) == (changes, results))) {
+                    return;
+                }
+                let Checker { model, rules, out, trace, .. } = self;
+                let mut before = model.clone();
+                let applied = model.apply_seen(*epoch, changes, |after, change, result| {
+                    if *trace {
+                        eprintln!("{epoch:?} {change:?}: {result:?}");
+                    }
+                    if let Err(broken) = rules.change(&before, change, result, after) {
+                        panic!("{broken}\n  by {change:?}\n  from {before:#?}\n  to {after:#?}");
+                    }
+                    let kind = format!("{change:?}");
+                    let kind = kind.split([' ', '{']).next().unwrap_or_default();
+                    let (applied, refused) = out.changes.entry(kind.into()).or_default();
+                    *(if result.is_ok() { applied } else { refused }) += 1;
+                    before = after.clone();
+                });
+                assert_eq!(&applied.results, results, "{id:?} made something else of {epoch:?}");
+                self.entries.push(Entry::Changes(changes.clone(), results.clone()));
+                self.hashes.push(hash(&self.model));
+            }
+            Event::Voted { epoch, voters } => {
+                if self.known(id, *epoch, |e| matches!(e, Entry::Voters(v) if v == voters)) {
+                    return;
+                }
+                let nodes = voters.iter().all(|v| self.model.nodes().contains_key(v));
+                assert!(nodes, "2.4: {id:?} tells of a vote for a node that the map has not: {voters:?}");
+                self.model.voted(*epoch, voters);
+                assert!(self.model.voters().eq(voters.iter().copied()));
+                self.entries.push(Entry::Voters(voters.clone()));
+                self.hashes.push(hash(&self.model));
+            }
+            Event::Installed { epoch } => {
+                assert!(epoch.0 <= self.model.epoch().0, "{id:?} installed {epoch:?}, which nobody has applied");
+                self.out.installs += 1;
+            }
+            Event::Answer { id: request, epoch, results } => {
+                let Some(asked) = self.asked.remove(&(id, *request)) else {
+                    panic!("{id:?} has an answer to {request}, which it did not ask or has the answer to");
+                };
+                self.answer(id, &asked, *epoch, results);
+            }
+        }
+    }
+
+    /// An answer says what the log made of the request, and where.
+    fn answer(&mut self, id: NodeId, asked: &[Change], epoch: Epoch, results: &Results) {
+        self.out.answers += 1;
+        if asked.is_empty() || asked.iter().any(leaders) {
+            let whole = vec![Err(Refused::Leaders); asked.len()];
+            assert_eq!(results, &whole, "{id:?} asked for {asked:?}, which only the leader makes");
+            self.out.refused += !asked.is_empty() as usize;
+            return;
+        }
+        let entry = epoch.0.checked_sub(self.base + 1).and_then(|at| self.entries.get(at as usize));
+        let Some(Entry::Changes(changes, made)) = entry else {
+            panic!("{id:?} has an answer at {epoch:?}, which nobody has applied, or which is no command");
+        };
+        let there = (0..changes.len()).any(|at| changes[at..].starts_with(asked) && made[at..].starts_with(results));
+        assert!(
+            there && results.len() == asked.len(),
+            "{id:?} asked for {asked:?} and was told {results:?} at {epoch:?}, where the log has {changes:?}: {made:?}"
+        );
+    }
+
+    /// What holds once the faults are over: every node of the map but the
+    /// @dead is up and holds its lease, under one leader and the voters that
+    /// the map asks for, and every group is led that has a node in sync
+    /// which is not dead.
+    fn settled(&self, w: &World<Node>, gone: &BTreeSet<NodeId>, dead: &BTreeSet<NodeId>) {
+        let nodes: Vec<(NodeId, &Node)> = w.machines().filter(|(id, _)| !gone.contains(id)).collect();
+        let leaders: Vec<NodeId> = nodes.iter().filter(|(_, n)| n.a.raft().is_leader()).map(|(id, _)| *id).collect();
+        let [leader] = leaders[..] else { panic!("not one leader, once it is quiet: {leaders:?}") };
+        let ids: BTreeSet<NodeId> = nodes.iter().map(|(id, _)| *id).chain(dead.iter().copied()).collect();
+        assert!(self.model.nodes().keys().eq(ids.iter()), "the nodes that run are {ids:?}, and not the map's");
+
+        for (id, n) in &nodes {
+            assert_eq!(n.a.fault(), None, "{id:?} has stopped");
+            assert_eq!(n.a.map().epoch(), self.model.epoch(), "{id:?} has not caught up, once it is quiet");
+            assert!(self.model.nodes()[id].up, "{id:?} is down in the map, once it is quiet");
+            assert!(n.a.holds_lease(w.local(*id)), "{id:?} holds no lease, once it is quiet");
+        }
+        for id in dead {
+            let n = &self.model.nodes()[id];
+            assert!(!n.up && n.state != StoreState::In, "{id:?} is gone, and the map has it as {n:?}");
+        }
+        let voters = w.machine(leader).expect("the leader").a.raft().voters();
+        assert!(self.model.voters().eq(voters.iter().copied()), "the map's votes are not the voters, once it is quiet");
+        let wanted = voters::wanted(&self.model, voters, leader);
+        assert_eq!(voters, &wanted, "the voters are not those that the map asks for, once it is quiet");
+        for (id, g) in self.model.groups() {
+            let led = match g.primary().filter(|p| !dead.contains(p)) {
+                Some(p) => w.machine(p).is_some_and(|n| n.a.leads(*id, w.local(p))),
+                None => g.in_sync().all(|n| dead.contains(&n)),
+            };
+            assert!(led, "{id:?} is not led, once it is quiet: {g:?}");
+        }
+    }
+}
+
+/// The driver as the shells: a node that the map has and the world does
+/// not is started, from the snapshot of a member that has applied its Join.
+/// One that the map has no more is left as it is, running or not: nobody
+/// tells it, and nothing more is asked of it.
+fn grow(w: &mut World<Node>, model: &Map, drift: &mut impl FnMut() -> i64, gone: &mut BTreeSet<NodeId>) {
+    gone.extend(w.ids().filter(|id| !model.nodes().contains_key(id)));
+    for (id, n) in model.nodes() {
+        if w.ids().any(|have| have == *id) {
+            continue;
+        }
+        let knows = |(_, m): &(NodeId, &Node)| m.a.fault().is_none() && m.a.map().nodes().contains_key(id);
+        let Some((_, member)) = w.machines().find(knows) else { continue };
+        let (snap, map) = member.a.snapshot();
+        let ops = Authority::joined(n.uuid, &snap, &map).expect("a member's snapshot, with the node that joins");
+        let mut records = Records::new();
+        record::apply(&mut records, &ops);
+        w.add(*id, records, drift());
+        w.start(*id);
+    }
+}
+
+/// What a fault that lasts a while ends with.
+enum End {
+    Mend(NodeId, NodeId),
+    Crash(NodeId),
+    Pause(NodeId, u64),
+}
+
+/// How long a fault lasts: any time, or about one of the times that the
+/// leases and the elections turn on, which is where a rule matters.
+fn span(rng: &mut Rng) -> u64 {
+    let s = settings();
+    let turns = [s.heartbeat, s.lease, s.wait(), ELECTION, ELECTION * 2];
+    if rng.chance(1, 3) {
+        return rng.range(50 * MS, 3 * SEC);
+    }
+    turns[rng.below(turns.len() as u64) as usize].nanos() * rng.range(80, 120) / 100
+}
+
+/// A pool as an operator would ask for it: on stores that are up.
+fn pool(rng: &mut Rng, map: &Map) -> Option<Change> {
+    let up = |n: &&bcachefs_cluster_core::map::Node| n.kind == Kind::Store && n.up;
+    let stores: Vec<NodeId> = map.nodes().iter().filter(|(_, n)| up(n)).map(|(id, _)| *id).collect();
+    if stores.is_empty() || map.pools().len() >= 2 {
+        return None;
+    }
+    let copies = rng.range(1, stores.len().min(3) as u64) as usize;
+    let first = rng.below(stores.len() as u64) as usize;
+    let groups = (0..[1, 2, 4][rng.below(3) as usize])
+        .map(|group| {
+            let member = |k: usize| stores[(first + group + k) % stores.len()];
+            ((0..copies).map(|k| (member(k), 1)).collect(), member(0))
+        })
+        .collect();
+    let policy = Policy { copies: copies as u8, min: 1, apart: Apart::Host };
+    Some(Change::CreatePool { name: format!("pool{}", map.pools().len()), policy, groups })
+}
+
+/// What a group's primary would ask for, or whoever moves the group: a
+/// learner that is up into sync, a replica where one is wanting, the group
+/// to another primary.
+fn tend(rng: &mut Rng, map: &Map) -> Option<Change> {
+    let groups: Vec<_> = map.groups().iter().collect();
+    let (group, g) = *groups.get(rng.below(groups.len().max(1) as u64) as usize)?;
+    let (group, epoch) = (*group, g.epoch);
+    let up = |n: &NodeId| map.nodes().get(n).is_some_and(|n| n.up && n.kind == Kind::Store);
+    let learner = g.replicas.iter().find(|(n, r)| r.role == Role::Learner && up(n)).map(|(n, _)| *n);
+    let spare = map.nodes().keys().find(|n| up(n) && !g.replicas.contains_key(n)).copied();
+    let wanted = map.pools()[&group.pool].policy.copies as usize;
+    match (learner, spare) {
+        (Some(node), _) if rng.chance(2, 3) => Some(Change::Promote { group, epoch, node }),
+        (_, Some(node)) if g.replicas.len() < wanted => Some(Change::AddLearner { group, epoch, node, copies: 1 }),
+        _ if rng.chance(1, 3) => Some(Change::Release { group, epoch }),
+        _ => None,
+    }
+}
+
+/// A member asks for changes: what an operator or a primary would ask for,
+/// from the map as that member has it, or what the generator makes up.
+fn ask(w: &mut World<Node>, check: &mut Checker, generator: &mut Gen, via: NodeId) {
+    let Some(n) = w.machine(via).filter(|n| n.a.fault().is_none()) else { return };
+    let (map, rng) = (n.a.map(), &mut generator.rng);
+    let sensible = match rng.below(10) {
+        0..2 => pool(rng, map),
+        2..6 => tend(rng, map),
+        _ => None,
+    };
+    let changes: Vec<Change> = match sensible {
+        Some(change) => vec![change],
+        None => (0..generator.rng.below(4))
+            .map(|_| loop {
+                let change = generator.change(map);
+                // Mostly what a member may ask for
+                if !leaders(&change) || generator.rng.chance(1, 12) {
+                    break change;
+                }
+            })
+            .collect(),
+    };
+    ask_for(w, check, via, changes);
+}
+
+/// One run: a cluster that starts as node 1 and grows to between one and
+/// six nodes, forty-five seconds of requests and of faults, then quiet
+/// until it settles, and quiet once more after nodes have gone for good.
+pub fn run(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let mut w = World::<Node>::new(rng.u64());
+    w.net.delay = Delay { from: MS / 5, to: [2, 10, 40][rng.below(3) as usize] * MS, slow: 40 };
+    w.net.loss = [0, 50, 10][rng.below(3) as usize];
+    w.net.twice = [0, 30][rng.below(2) as usize];
+    w.disk = Delay { from: MS / 10, to: [1, 5, 30][rng.below(3) as usize] * MS, slow: 30 };
+    w.bounce = [0, 0, 4000, 800][rng.below(4) as usize];
+
+    // Clocks within five percent of true, as rho allows, or all at the ends
+    // of that
+    let (mut clocks, ends) = (Rng::new(rng.u64()), rng.chance(1, 2));
+    let mut drift = move || match ends {
+        true => [-50_000, 50_000][clocks.below(2) as usize],
+        false => clocks.range(0, 100_000) as i64 - 50_000,
+    };
+
+    let mut generator = Gen { rng: Rng::new(rng.u64()), joined: 1, room: rng.range(1, 6) as usize };
+    let about = generator.about(1);
+    let ops = Authority::bootstrap(Uuid([0xc1; 16]), seed, settings(), uuid(1), about).expect("settings for leases");
+    let mut records = Records::new();
+    record::apply(&mut records, &ops);
+    w.add(NodeId(1), records, drift());
+    w.start(NodeId(1));
+
+    let mut check = Checker::new(w.machine(NodeId(1)).expect("it has started").a.map());
+    let mut gone = BTreeSet::new();
+    let alive = |w: &World<Node>, gone: &BTreeSet<NodeId>| w.ids().filter(|id| !gone.contains(id)).collect::<Vec<_>>();
+
+    let mut ends: BTreeMap<u64, Vec<End>> = BTreeMap::new();
+    while w.now() < 45 * SEC {
+        let until = w.now() + rng.range(10 * MS, 250 * MS);
+        while let Some(due) = ends.first_entry().filter(|due| *due.key() <= until) {
+            let (at, due) = due.remove_entry();
+            w.run_until(at, |w| check.check(w));
+            for end in due {
+                match end {
+                    End::Mend(a, b) => w.net.cut.retain(|link| *link != (a, b) && *link != (b, a)),
+                    End::Crash(id) => w.crash(id),
+                    End::Pause(id, nanos) => w.pause(id, nanos),
+                }
+            }
+        }
+        w.run_until(until, |w| check.check(w));
+        grow(&mut w, &check.model, &mut drift, &mut gone);
+
+        let ids = alive(&w, &gone);
+        let any = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
+        let leader = w.machines().find(|(id, n)| ids.contains(id) && n.a.raft().is_leader()).map(|(id, _)| id);
+        match rng.below(100) {
+            0..56 => ask(&mut w, &mut check, &mut generator, any(&mut rng)),
+            56..62 => w.crash(any(&mut rng)),
+            62..74 => w.start(any(&mut rng)),
+            74..78 => {
+                let (a, b) = (any(&mut rng), any(&mut rng));
+                w.cut(a, b, rng.chance(2, 3));
+            }
+            78..83 => w.heal(),
+            83..87 => w.pause(any(&mut rng), span(&mut rng)),
+            87..90 => w.stall(any(&mut rng), span(&mut rng)),
+            // A node hears nothing of the leader for a while, or of anyone,
+            // and when that while is over the leader may be gone
+            90..96 => {
+                let node = any(&mut rng);
+                let at = w.now() + span(&mut rng);
+                let of: Vec<NodeId> = match leader.filter(|l| *l != node && rng.chance(1, 2)) {
+                    Some(leader) => vec![leader],
+                    None => ids.iter().copied().filter(|other| *other != node).collect(),
+                };
+                for other in of {
+                    w.cut(node, other, true);
+                    ends.entry(at).or_default().push(End::Mend(node, other));
+                }
+                if let Some(leader) = leader.filter(|_| rng.chance(1, 3)) {
+                    let end = if rng.chance(1, 2) { End::Crash(leader) } else { End::Pause(leader, span(&mut rng)) };
+                    ends.entry(at.saturating_sub(rng.range(0, 300 * MS))).or_default().push(end);
+                }
+            }
+            // The nodes are in two parts for a while
+            96..99 => {
+                let at = w.now() + span(&mut rng);
+                let (one, other): (Vec<NodeId>, Vec<NodeId>) = ids.iter().partition(|_| rng.chance(1, 2));
+                for (a, b) in one.iter().flat_map(|a| other.iter().map(move |b| (*a, *b))) {
+                    w.cut(a, b, true);
+                    ends.entry(at).or_default().push(End::Mend(a, b));
+                }
+            }
+            // The power goes
+            _ => ids.iter().for_each(|id| w.crash(*id)),
+        }
+    }
+
+    // The quiet end: every node of the map is up and reachable, and nothing
+    // is lost. What was asked and not answered is still asked.
+    w.heal();
+    w.net.loss = 0;
+    w.bounce = 0;
+    let mut dead = BTreeSet::new();
+    loop {
+        for _ in 0..25 {
+            grow(&mut w, &check.model, &mut drift, &mut gone);
+            alive(&w, &(&gone | &dead)).into_iter().for_each(|id| w.start(id));
+            w.run_until(w.now() + SEC, |w| check.check(w));
+        }
+        check.settled(&w, &gone, &dead);
+
+        // ... and whoever asks is answered. What is asked here moves nodes to
+        // other racks and the votes with them, and a leader that gives its
+        // vote away leaves the answers to the next
+        let mut last = Vec::new();
+        for id in alive(&w, &(&gone | &dead)) {
+            let about = generator.about(id.0 + 100);
+            last.push((id, ask_for(&mut w, &mut check, id, vec![Change::Describe { node: id, about }])));
+        }
+        let waits = |check: &Checker| last.iter().any(|request| check.asked.contains_key(request));
+        for _ in 0..15 {
+            if waits(&check) {
+                w.run_until(w.now() + SEC, |w| check.check(w));
+            }
+        }
+        assert!(!waits(&check), "a request is not answered, once it is quiet");
+        w.run_until(w.now() + 8 * SEC, |w| check.check(w));
+        check.settled(&w, &gone, &dead);
+
+        // Then nodes go for good, and it is quiet once more: the nodes that
+        // are left go on as the cluster
+        if !dead.is_empty() {
+            break;
+        }
+        dead = lose(&mut w, &check.model, &mut rng);
+        if dead.is_empty() {
+            break;
+        }
+    }
+
+    let mut out = check.out;
+    out.lost = dead.len();
+    out.nodes = w.ids().count();
+    out.epochs = check.model.epoch().0 - check.base;
+    out.terms = check.leaders.len();
+    out.voters = check.voters.len();
+    out
+}
+
+/// Fewer than half of the voters crash, and of the other nodes whoever, and
+/// none of them starts again.
+fn lose(w: &mut World<Node>, model: &Map, rng: &mut Rng) -> BTreeSet<NodeId> {
+    let mut voters: Vec<NodeId> = model.voters().collect();
+    let others = model.nodes().keys().filter(|n| !voters.contains(n));
+    let mut dead: BTreeSet<NodeId> = others.filter(|_| rng.chance(1, 3)).copied().collect();
+    for _ in 0..rng.range(0, (voters.len() as u64 - 1) / 2) {
+        dead.insert(voters.swap_remove(rng.below(voters.len() as u64) as usize));
+    }
+    dead.iter().for_each(|id| w.crash(*id));
+    dead
+}
+
+fn ask_for(w: &mut World<Node>, check: &mut Checker, via: NodeId, changes: Vec<Change>) -> u64 {
+    let id = w.with(via, |n, now| n.request(now, changes.clone())).expect("the node is up");
+    check.asked.insert((via, id), changes);
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeds() {
+        crate::seeds(100, run);
+    }
+
+    #[test]
+    fn a_seed_is_a_run() {
+        assert_eq!(run(3), run(3));
+        assert_ne!(run(3), run(4));
+    }
+}
