@@ -8,7 +8,8 @@
 //! each entry to its map. It tells the leader that it lives, with a heartbeat
 //! every h, and holds a lease from each one that the leader acknowledges.
 //! And when it leads, it is the one that acknowledges, that marks nodes down
-//! and up, names primaries and chooses the voters.
+//! and up, names primaries, chooses the voters, and takes the groups to
+//! where placement has them.
 //!
 //! A leader proposes one entry at a time, made from the map as it has applied
 //! it with nothing of its own on the way, and none before it has applied the
@@ -29,8 +30,9 @@ use alloc::vec::Vec;
 
 use crate::ids::{Epoch, GroupId, Incarnation, NodeId, Uuid};
 use crate::io::Io;
-use crate::map::{About, Change, Group, Map, Refused, Settings, StoreState};
+use crate::map::{About, Change, Group, Map, Refused, Role, Settings, StoreState};
 use crate::msg;
+use crate::placement;
 use crate::raft::{self, Body, Index, Out, Raft, Snap, Term};
 use crate::rand::Rng;
 use crate::record::{self, kind, RecordKey, RecordOp};
@@ -51,6 +53,9 @@ pub struct Config {
     pub batch:    usize,
     /// How long a request waits for its answer before it is sent again.
     pub retry:    Duration,
+    /// The groups that a store fills at a time, as far as the leader sees
+    /// to it: it gives a store no learner beyond them.
+    pub fills:    usize,
 }
 
 /// What became of each change of a command.
@@ -173,8 +178,12 @@ struct Lead {
     since:   Instant,
     from:    Index,
     nodes:   BTreeMap<NodeId, Known>,
-    /// The groups that have no primary.
+    /// The groups that have no primary,
     orphans: BTreeSet<GroupId>,
+    /// and those that are not where their targets say.
+    moving:  BTreeSet<GroupId>,
+    /// The targets may be others than the map as it is asks for.
+    stale:   bool,
     flight:  Option<Flight>,
     queue:   VecDeque<Proposal>,
     /// The proposals in the queue and in flight.
@@ -254,15 +263,16 @@ impl Lead {
             }
         }
 
-        // A group goes to a node that this command leaves as it is
+        // A group goes to a node that this command leaves as it is, and
+        // of those to one that placement keeps
         let fit = |n: &NodeId| map.nodes()[n].up && !going.contains(n) && !starting.contains_key(n);
+        let heir = |g: &Group, but: Option<NodeId>| {
+            g.in_sync().filter(|n| Some(*n) != but && fit(n)).min_by_key(|n| !g.target.contains_key(n))
+        };
         let heirs = |of: NodeId, itself: bool| -> BTreeMap<GroupId, NodeId> {
             map.groups().iter()
                 .filter(|(_, g)| g.primary() == Some(of))
-                .filter_map(|(id, g)| {
-                    let other = g.in_sync().find(|n| *n != of && fit(n));
-                    Some((*id, other.or(itself.then_some(of))?))
-                })
+                .filter_map(|(id, g)| Some((*id, heir(g, Some(of)).or(itself.then_some(of))?)))
                 .collect()
         };
 
@@ -284,9 +294,43 @@ impl Lead {
             if !map.fenced(g) && !self.seen(g) {
                 continue;
             }
-            if let Some(node) = g.in_sync().find(fit) {
+            if let Some(node) = heir(g, None) {
                 changes.push(Change::Name { group: *id, epoch: g.epoch, node });
             }
+        }
+        changes
+    }
+
+    /// Placement's part of a command: the targets, until they are those
+    /// that the map as it is asks for, and then a step for each group that
+    /// is not at its target and has one to take.
+    fn place(&mut self, map: &Map, fills: usize) -> Vec<Change> {
+        if self.stale {
+            let other = |(id, target): &(GroupId, placement::Target)| map.groups()[id].target != *target;
+            let target = |(group, target)| Change::Target { group, target };
+            let targets = placement::targets(map).into_iter().filter(other);
+            let changes: Vec<Change> = targets.take(BATCH).map(target).collect();
+            self.stale = !changes.is_empty();
+            if self.stale {
+                return changes;
+            }
+        }
+
+        // A learner that nobody fills takes no turn from one that can be
+        let mut filling: BTreeMap<NodeId, usize> = BTreeMap::new();
+        let led = self.moving.iter().map(|id| &map.groups()[id]).filter(|g| placement::led(map, g));
+        let learners = led.flat_map(|g| &g.replicas).filter(|(_, r)| r.role == Role::Learner);
+        learners.for_each(|(n, _)| *filling.entry(*n).or_default() += 1);
+        let mut changes = Vec::new();
+        for id in &self.moving {
+            if changes.len() >= BATCH {
+                break;
+            }
+            let step = placement::step(map, *id, |n| filling.get(&n).is_none_or(|groups| *groups < fills));
+            if let Some(Change::AddLearner { node, .. }) = &step {
+                *filling.entry(*node).or_default() += 1;
+            }
+            changes.extend(step);
         }
         changes
     }
@@ -554,9 +598,12 @@ impl Authority {
         if self.lead.as_ref().is_some_and(|l| l.term == term) {
             return;
         }
-        let orphans = self.map.groups().iter().filter(|(_, g)| g.primary().is_none()).map(|(id, _)| *id).collect();
-        let lead = Lead { term, since: now, from, orphans, dirty: true, looked: now, held: from, ..Lead::default() };
-        self.lead = Some(lead);
+        let groups = |of: fn(&Group) -> bool| self.map.groups().iter().filter(move |(_, g)| of(g)).map(|(id, _)| *id);
+        let (orphans, moving) = (groups(|g| g.primary().is_none()).collect(), groups(|g| !g.placed()).collect());
+        self.lead = Some(Lead {
+            term, since: now, from, orphans, moving, stale: true, dirty: true, looked: now, held: from,
+            ..Lead::default()
+        });
     }
 
     /// L1.
@@ -679,10 +726,11 @@ impl Authority {
 
     /// The leader's next entry, if it is time for one: what it has to change
     /// itself; or else a step of the voters towards what the map asks for
-    /// (voters.rs); or else what others ask for. Those two take turns.
-    /// Requests that keep coming so do not keep the voters as they are; and
-    /// the steps, of which the last may take the lead from this node and
-    /// what waits with it, do not keep the answers back.
+    /// (voters.rs); or else placement's part (placement.rs) and what others
+    /// ask for. Those two take turns. Requests that keep coming so do not
+    /// keep the voters as they are; and the steps, of which the last may
+    /// take the lead from this node and what waits with it, do not keep the
+    /// answers back.
     fn propose(&mut self, now: Instant, io: &mut Io) {
         let Some(lead) = &mut self.lead else { return };
         if !lead.dirty || lead.flight.is_some() || self.raft.snap().index < lead.from {
@@ -711,6 +759,11 @@ impl Authority {
         lead.flight = match voters {
             Some(index) => Some(Flight { index, ..Flight::default() }),
             None => {
+                // After what the leader has to change, a group is not as
+                // placement saw it
+                if changes.is_empty() {
+                    changes = lead.place(&self.map, self.cfg.fills);
+                }
                 let flight = lead.fill(&mut changes);
                 (!changes.is_empty()).then(|| {
                     let index = self.raft.propose(now, Bytes(wire::pack(&changes)), io, &mut out);
@@ -787,12 +840,15 @@ impl Authority {
         let mut own = Vec::new();
         if let Some(lead) = &mut self.lead {
             for id in &applied.groups {
-                if self.map.groups().get(id).is_some_and(|g| g.primary().is_none()) {
-                    lead.orphans.insert(*id);
-                } else {
-                    lead.orphans.remove(id);
-                }
+                let g = &self.map.groups()[id];
+                let is = |set: &mut BTreeSet<GroupId>, of: bool| if of { set.insert(*id) } else { set.remove(id) };
+                is(&mut lead.orphans, g.primary().is_none());
+                is(&mut lead.moving, !g.placed());
             }
+            let touched = |(change, result): (&Change, &Result<(), Refused>)| {
+                result.is_ok() && placement::touches(change)
+            };
+            lead.stale |= changes.iter().zip(&applied.results).any(touched);
             lead.dirty = true;
 
             if let Some(flight) = lead.flight.take_if(|f| f.index == index) {
@@ -953,7 +1009,8 @@ mod tests {
         fn start(&mut self, id: u32) {
             let m = self.nodes.get_mut(&n(id)).unwrap();
             m.starts += 1;
-            let cfg = Config { election: ms(1000), round: ms(100), retain: 64, batch: self.batch, retry: ms(300) };
+            let (election, round, retry) = (ms(1000), ms(100), ms(300));
+            let cfg = Config { election, round, retain: 64, batch: self.batch, retry, fills: 2 };
             m.a = Some(Authority::new(cfg, id as u64 * 1000 + m.starts, self.now, &m.records).unwrap());
         }
 
@@ -1614,6 +1671,149 @@ mod tests {
         b.start(3);
         b.run(1500);
         assert_eq!(b.group().primary(), Some(n(3)));
+    }
+
+    /// A pool that keeps hosts apart, of two copies: each group has both
+    /// on the store named for it, which leads it.
+    fn stacked(b: &mut Bench, on: &[u32]) {
+        let policy = Policy { copies: 2, min: 1, apart: Apart::Host };
+        let groups = on.iter().map(|store| (BTreeMap::from([(n(*store), 2)]), n(*store))).collect();
+        assert_eq!(b.ask(1, vec![Change::CreatePool { name: "stacked".into(), policy, groups }]), [Ok(())]);
+    }
+
+    fn stores(of: &[(u32, u8)]) -> placement::Target {
+        of.iter().map(|(id, copies)| (n(*id), *copies)).collect()
+    }
+
+    fn learners(g: &Group) -> Vec<u32> {
+        g.replicas.iter().filter(|(_, r)| r.role == Role::Learner).map(|(id, _)| id.0).collect()
+    }
+
+    fn promote(b: &Bench, index: u32, node: u32) -> Change {
+        Change::Promote { group: g(index), epoch: b.led().groups()[&g(index)].epoch, node: n(node) }
+    }
+
+    #[test]
+    fn the_leader_takes_the_groups_where_placement_has_them() {
+        let mut b = Bench::new(3);
+        stacked(&mut b, &[1, 1]);
+        let group = |b: &Bench, index: u32| b.led().groups()[&g(index)].clone();
+
+        // A copy of each is to go to a store of its own, and has a learner
+        // there
+        assert_eq!(group(&b, 0).target, stores(&[(1, 1), (2, 1)]));
+        assert_eq!(group(&b, 1).target, stores(&[(1, 1), (3, 1)]));
+        assert_eq!((learners(&group(&b, 0)), learners(&group(&b, 1))), (vec![2], vec![3]));
+        assert_eq!(b.lead().moving.len(), 2);
+
+        // What the primary asks is answered, in a command that placement
+        // has a part of; and once a learner is in sync, the store that had
+        // its copy gives it
+        assert_eq!(b.ask(1, vec![promote(&b, 0, 2)]), [Ok(())]);
+        assert!(group(&b, 0).placed() && !group(&b, 1).placed());
+        assert_eq!(b.ask(1, vec![promote(&b, 1, 3)]), [Ok(())]);
+        assert!(group(&b, 1).placed());
+        assert!(b.lead().moving.is_empty() && !b.lead().stale);
+
+        // A store that drains has its copies made elsewhere
+        assert_eq!(b.ask(1, vec![Change::State { node: n(3), state: StoreState::Draining }]), [Ok(())]);
+        assert_eq!(group(&b, 1).target, stores(&[(1, 1), (2, 1)]));
+        assert_eq!(learners(&group(&b, 1)), [2]);
+        assert_eq!(b.ask(1, vec![promote(&b, 1, 2)]), [Ok(())]);
+        assert!(group(&b, 1).placed() && !b.led().serves(n(3)));
+    }
+
+    #[test]
+    fn a_store_fills_a_few_groups_at_a_time() {
+        let mut b = Bench::new(2);
+        stacked(&mut b, &[1, 1, 1, 1]);
+        let filling = |b: &Bench| -> Vec<u32> {
+            let groups = b.led().groups().iter().filter(|(_, g)| !learners(g).is_empty());
+            groups.map(|(id, _)| id.index).collect()
+        };
+        assert!(b.led().groups().values().all(|g| g.target == stores(&[(1, 1), (2, 1)])));
+        assert_eq!(filling(&b), [0, 1]);
+
+        assert_eq!(b.ask(1, vec![promote(&b, 0, 2)]), [Ok(())]);
+        assert_eq!(filling(&b), [1, 2]);
+        assert_eq!(b.ask(1, vec![promote(&b, 1, 2), promote(&b, 2, 2)]), [Ok(()), Ok(())]);
+        assert_eq!(filling(&b), [3]);
+        assert_eq!(b.ask(1, vec![promote(&b, 3, 2)]), [Ok(())]);
+        assert!(b.led().groups().values().all(Group::placed));
+
+        // A learner of a group that nobody leads is not being filled
+        let mut b = Bench::new(3);
+        stacked(&mut b, &[3, 3, 1, 1]);
+        assert_eq!(filling(&b), [0, 1, 3]);
+        assert_eq!(learners(&b.led().groups()[&g(3)]), [3]);
+        b.crash(3);
+        b.run(7000);
+        assert_eq!(filling(&b), [0, 1, 2, 3]);
+
+        // ... and a command has so many changes
+        let mut b = Bench::new(2);
+        stacked(&mut b, &[1; 512]);
+        let changes = |e: &Event| match e {
+            Event::Applied { changes, .. } => changes.len(),
+            _ => 0,
+        };
+        assert_eq!(b.nodes[&n(1)].events.iter().map(changes).max(), Some(BATCH));
+        assert!(b.led().groups().values().all(|g| g.target == stores(&[(1, 1), (2, 1)])));
+    }
+
+    #[test]
+    fn a_group_goes_to_a_member_that_placement_keeps() {
+        let mut b = Bench::new(3);
+        b.pool(&[1, 2]);
+        assert_eq!(b.ask(1, vec![Change::State { node: n(1), state: StoreState::Draining }]), [Ok(())]);
+        assert_eq!((b.group().target.clone(), learners(b.group())), (stores(&[(2, 1), (3, 1)]), vec![3]));
+        assert_eq!(b.ask(1, vec![promote(&b, 0, 3)]), [Ok(())]);
+
+        // The primary is not taken from the group: it lets go, and the
+        // group then goes to a member that is to keep it
+        b.run(1000);
+        assert_eq!((b.group().primary(), b.group().in_sync().count()), (Some(n(1)), 3));
+        assert_eq!(b.ask(1, vec![Change::Release { group: g(0), epoch: b.group().epoch }]), [Ok(())]);
+        b.run(1000);
+        assert_eq!(b.group().primary(), Some(n(2)));
+        assert!(b.group().placed());
+
+        // So it does when its primary goes down. Here store 3 cannot go
+        // yet: the store that is to keep its copy has not made it
+        let mut b = Bench::new(4);
+        b.pool_named("three", &[4, 3, 2]);
+        assert_eq!(b.ask(1, vec![Change::State { node: n(2), state: StoreState::Draining }]), [Ok(())]);
+        assert_eq!(b.group().target, stores(&[(1, 1), (3, 1), (4, 1)]));
+        assert_eq!(b.ask(4, vec![promote(&b, 0, 1)]), [Ok(())]);
+        assert_eq!(b.ask(1, vec![Change::State { node: n(1), state: StoreState::Draining }]), [Ok(())]);
+        assert_eq!(b.group().target, stores(&[(3, 2), (4, 1)]));
+        assert_eq!(b.group().in_sync().count(), 3);
+        b.crash(4);
+        b.run(7000);
+        assert_eq!(b.group().primary(), Some(n(3)));
+    }
+
+    #[test]
+    fn a_new_leader_places_the_groups_as_it_finds_them() {
+        let mut b = Bench::new(3);
+        stacked(&mut b, &[2, 2]);
+        let group = |b: &Bench, index: u32| b.led().groups()[&g(index)].clone();
+        assert_eq!((learners(&group(&b, 0)), learners(&group(&b, 1))), (vec![1], vec![3]));
+
+        b.crash(1);
+        b.park = Some(|_, _, m| matches!(m, msg::Message::Raft(raft::Message::AppendReply { .. })));
+        let leads = |b: &Bench| [2, 3].iter().any(|id| b.a(*id).raft.is_leader());
+        while !leads(&b) {
+            b.run(100);
+        }
+        // The leader before may have been of a release that places
+        // otherwise, or may not have come to it
+        assert!(b.lead().stale && b.lead().moving.len() == 2);
+        b.release();
+        b.run(1000);
+        assert_eq!(b.ask(2, vec![promote(&b, 1, 3)]), [Ok(())]);
+        assert!(group(&b, 1).placed());
+        assert_eq!(b.lead().moving.iter().collect::<Vec<_>>(), [&g(0)]);
     }
 
     #[test]
