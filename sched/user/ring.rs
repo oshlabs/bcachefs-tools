@@ -30,7 +30,7 @@ use super::{current, kthread_should_stop, schedule, set_current_state, set_curre
 use crate::time::{Coarse, Instant};
 use core::cell::{Cell, RefCell};
 use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use io_uring::{opcode, squeue, types, IoUring, Probe};
 use rustix::event::epoll::EventFlags;
 use rustix::io::Errno;
@@ -247,6 +247,12 @@ pub(super) fn idle_sleep(s: &AtomicU32, v: u32, wake_by: Option<Instant<Coarse>>
                 .user_data(STATE_WAIT);
             unsafe { r.uring.submission().push(&wait) }.expect("room on a ring submitted empty");
             r.state_wait_queued = true;
+        } else if s.load(SeqCst) != v {
+            // A wait left queued by an earlier sleep compared @s then, not
+            // now. A wake from this thread - rcu.idle()'s kick of the grace
+            // period's kthread, on its own executor - changes @s and wakes
+            // nothing, and every later wake finds @s changed already.
+            return;
         }
         enter(r, 1, timeout);
     }).is_some();
