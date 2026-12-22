@@ -1,0 +1,260 @@
+{
+  "test": "cargo test -p bcachefs-cluster-core voters",
+  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim -- authority::tests::seeds operator::tests",
+  "rules": [
+    {
+      "name": "a store that is in does not count",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        StoreState::In       => true,",
+          "        StoreState::In       => false,"
+        ]
+      ]
+    },
+    {
+      "name": "a draining store counts though it serves nothing",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        StoreState::Draining => map.serves(*id),",
+          "        StoreState::Draining => true,"
+        ]
+      ]
+    },
+    {
+      "name": "a draining store that serves does not count",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        StoreState::Draining => map.serves(*id),",
+          "        StoreState::Draining => false,"
+        ]
+      ]
+    },
+    {
+      "name": "a store that is out counts",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        StoreState::Out      => false,",
+          "        StoreState::Out      => true,"
+        ]
+      ]
+    },
+    {
+      "name": "a witness that is out counts",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "of(Kind::Witness).filter(|(id, n)| counts(id, n)).min_by_key",
+          "of(Kind::Witness).min_by_key"
+        ]
+      ]
+    },
+    {
+      "name": "a node that is down is wanted as one that is up",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "(!n.up, !voters.contains(id), *id)",
+          "(false, !voters.contains(id), *id)"
+        ]
+      ]
+    },
+    {
+      "name": "a voter is not wanted before another",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "(!n.up, !voters.contains(id), *id)",
+          "(!n.up, false, *id)"
+        ]
+      ]
+    },
+    {
+      "name": "no store: no voters",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        (0, _) => voters.clone(),",
+          "        (0, _) => BTreeSet::new(),"
+        ]
+      ]
+    },
+    {
+      "name": "two stores vote without their witness",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "ids(&stores).into_iter().chain([*witness]).collect(),",
+          "ids(&stores),"
+        ]
+      ]
+    },
+    {
+      "name": "two stores both vote without a witness",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        (2, None) => ids(&stores[..1]),",
+          "        (2, None) => ids(&stores),"
+        ],
+        [
+          "        (2, None) if ids(&stores).contains(&leader) => BTreeSet::from([leader]),\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "one of two is not the leader",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        (2, None) if ids(&stores).contains(&leader) => BTreeSet::from([leader]),\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "the witness votes with three stores",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        (2, Some((witness, _))) =>",
+          "        (2..=3, Some((witness, _))) =>"
+        ]
+      ]
+    },
+    {
+      "name": "four stores have five voters",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "if n < 5 { 3 } else { 5 }",
+          "if n < 4 { 3 } else { 5 }"
+        ]
+      ]
+    },
+    {
+      "name": "five stores have three voters",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "if n < 5 { 3 } else { 5 }",
+          "if n < 6 { 3 } else { 5 }"
+        ]
+      ]
+    },
+    {
+      "name": "voters are not spread over racks",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        \"\"   => (None, Some(*id)),\n        rack => (Some(rack), None),",
+          "        _ => (None, Some(*id)),"
+        ]
+      ]
+    },
+    {
+      "name": "nodes of no rack are in one rack",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "        \"\"   => (None, Some(*id)),",
+          "        \"\"   => (None, None),"
+        ]
+      ]
+    },
+    {
+      "name": "a voter is removed before one is added",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "    if goal.difference(voters).next().is_some() {",
+          "    if goal.difference(voters).next().is_some() && voters.difference(goal).next().is_none() {"
+        ]
+      ]
+    },
+    {
+      "name": "a node that is not ready is added",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "goal.difference(voters).find(|n| follows(**n))?",
+          "goal.difference(voters).next()?"
+        ]
+      ]
+    },
+    {
+      "name": "the leader is removed first",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "min_by_key(|n| (follows(**n), **n == leader, **n))",
+          "min_by_key(|n| (follows(**n), **n != leader, **n))"
+        ]
+      ]
+    },
+    {
+      "name": "a node that is ready is removed before one that is not",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "min_by_key(|n| (follows(**n), **n == leader, **n))",
+          "min_by_key(|n| (!follows(**n), **n == leader, **n))"
+        ]
+      ]
+    },
+    {
+      "name": "a step needs no voters that follow",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "    (2 * next.iter().filter(|n| follows(**n)).count() > next.len()).then_some(next)",
+          "    Some(next)"
+        ]
+      ]
+    },
+    {
+      "name": "half of the voters is enough",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          ".count() > next.len()).then_some(next)",
+          ".count() >= next.len()).then_some(next)"
+        ]
+      ]
+    },
+    {
+      "name": "a node that is down counts though it has no vote",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "(n.up || voters.contains(id)) && match n.state {",
+          "match n.state {"
+        ]
+      ]
+    },
+    {
+      "name": "a voter that is down does not count",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "(n.up || voters.contains(id)) && match n.state {",
+          "n.up && match n.state {"
+        ]
+      ]
+    },
+    {
+      "name": "a voter counts whatever its state",
+      "file": "cluster/core/voters.rs",
+      "edits": [
+        [
+          "(n.up || voters.contains(id)) && match n.state {",
+          "voters.contains(id) || match n.state {"
+        ]
+      ]
+    }
+  ]
+}

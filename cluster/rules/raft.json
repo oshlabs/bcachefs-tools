@@ -1,0 +1,266 @@
+{
+  "test": "cargo test -p bcachefs-cluster-core raft",
+  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim raft::tests::seeds",
+  "rules": [
+    {
+      "name": "messages do not wait for persists",
+      "file": "cluster/core/io.rs",
+      "edits": [
+        [
+          "if self.issued == self.done {",
+          "if true {"
+        ]
+      ]
+    },
+    {
+      "name": "votes without comparing logs",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "(last_term, last) >= (self.last_term(), self.last())",
+          "{ let _ = (last, last_term); true }"
+        ]
+      ]
+    },
+    {
+      "name": "votes twice in a term",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                let granted = term == self.hard.term\n                    && self.hard.voted_for.is_none_or(|v| v == from)\n                    && self.up_to_date(last, last_term);\n                if granted && self.hard.voted_for.is_none() {",
+          "                let granted = term == self.hard.term\n                    && self.up_to_date(last, last_term);\n                if granted {"
+        ]
+      ]
+    },
+    {
+      "name": "a vote is not persisted",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                    self.hard.voted_for = Some(from);\n                    self.persist_hard(io);",
+          "                    self.hard.voted_for = Some(from);"
+        ]
+      ]
+    },
+    {
+      "name": "a new term is not persisted",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "            self.hard = Hard { term, voted_for: None };\n            self.persist_hard(io);",
+          "            self.hard = Hard { term, voted_for: None };"
+        ]
+      ]
+    },
+    {
+      "name": "commits an entry of an earlier term by counting",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if matched <= self.commit || self.term_of(matched) != Some(self.hard.term) {",
+          "if matched <= self.commit {"
+        ]
+      ]
+    },
+    {
+      "name": "changes voters before an entry of its own term commits",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if self.commit < l.first || !self.voters_settled() {",
+          "let _ = l;\n        if !self.voters_settled() {"
+        ]
+      ]
+    },
+    {
+      "name": "a second change of voters before the first commits",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if self.commit < l.first || !self.voters_settled() {",
+          "if self.commit < l.first {"
+        ]
+      ]
+    },
+    {
+      "name": "a change of voters by two nodes",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "voters.symmetric_difference(&self.voters).count() != 1",
+          "voters.symmetric_difference(&self.voters).count() > 2"
+        ]
+      ]
+    },
+    {
+      "name": "the leader counts its log before it is durable",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "let matched = Index(l.reached(&self.voters, self.cfg.id, self.durable.0, |p| p.matched.0));",
+          "let matched = Index(l.reached(&self.voters, self.cfg.id, self.first.0 + self.log.len() as u64 - 1, |p| p.matched.0));"
+        ]
+      ]
+    },
+    {
+      "name": "a lone voter leads before its vote is durable",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        self.role = Role::Candidate { votes: BTreeSet::new(), persist };\n        let m",
+          "        self.role = Role::Candidate { votes: BTreeSet::new(), persist };\n        if self.own_vote().len() >= self.quorum() {\n            self.lead(now, io, &mut Out::default());\n        }\n        let m"
+        ]
+      ]
+    },
+    {
+      "name": "an answer to an earlier term is an AppendReply",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                if term < self.hard.term {\n                    return self.send(io, from, Message::Stale { term: self.hard.term });\n                }\n                self.hear_leader(now, from, term, io);\n                let (ok, index)",
+          "                if term < self.hard.term {\n                    return self.send(io, from, Message::AppendReply { term: self.hard.term, ok: false, index: Index(0), round });\n                }\n                self.hear_leader(now, from, term, io);\n                let (ok, index)"
+        ]
+      ]
+    },
+    {
+      "name": "answers of other terms count",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                if term != self.hard.term {\n                    return;\n                }\n                p.heard = now;",
+          "                p.heard = now;"
+        ]
+      ]
+    },
+    {
+      "name": "half the voters are a quorum",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "self.voters.len() / 2 + 1",
+          "self.voters.len().div_ceil(2).max(1)"
+        ]
+      ]
+    },
+    {
+      "name": "a follower keeps an entry that conflicts",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                Some(_) => {\n                    assert!(i > self.commit, \"the leader's entry {i:?} differs from a committed one\");\n                    self.truncate(i, &mut ops);\n                    voters = true;\n                }",
+          "                Some(_) => continue,"
+        ]
+      ]
+    },
+    {
+      "name": "a follower does not compare the entry before",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "let agrees = prev <= self.snap.index || self.term_of(prev) == Some(prev_term);",
+          "let agrees = true;"
+        ]
+      ]
+    },
+    {
+      "name": "voters are not read again after the log changed",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        if voters {\n            self.read_voters();\n        }",
+          "        let _ = voters;"
+        ]
+      ]
+    },
+    {
+      "name": "only voters stand",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        self.is_voter() || !self.voters_settled()",
+          "        self.is_voter()"
+        ]
+      ]
+    },
+    {
+      "name": "a follower commits beyond what the leader vouched for",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "self.commit_to(commit.min(index), out);",
+          "self.commit_to(commit.min(self.last()), out);"
+        ]
+      ]
+    },
+    {
+      "name": "applied() persists no mark",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        ops.push(record::put(SNAP, &self.snap));\n\n        // The log is trimmed",
+          "        // The log is trimmed"
+        ]
+      ]
+    },
+    {
+      "name": "a leader never steps down for want of a quorum",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "            if now - heard >= self.cfg.election {",
+          "            if false && now - heard >= self.cfg.election {"
+        ]
+      ]
+    },
+    {
+      "name": "a node with a leader votes all the same",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                if self.has_leader(now) {\n                    return;\n                }\n                if term > self.hard.term {",
+          "                if term > self.hard.term {"
+        ]
+      ]
+    },
+    {
+      "name": "the truncated tail still counts as durable",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        self.durable = self.durable.min(kept);\n        self.pending.iter_mut().for_each(|p| p.1 = p.1.min(kept));",
+          "        let _ = kept;"
+        ]
+      ]
+    },
+    {
+      "name": "a snapshot is installed over a log that holds it",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "let held = index <= self.commit || self.term_of(index) == Some(snap_term);",
+          "let held = index <= self.commit;"
+        ]
+      ]
+    },
+    {
+      "name": "a removed leader does not step down",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        if !self.is_voter() && self.voters_settled() {",
+          "        if false && !self.is_voter() && self.voters_settled() {"
+        ]
+      ]
+    },
+    {
+      "name": "what one voter has reached counts for most of them",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "all.get(voters.len() / 2).copied()",
+          "all.first().copied()"
+        ]
+      ]
+    }
+  ]
+}

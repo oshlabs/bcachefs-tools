@@ -1,0 +1,666 @@
+{
+  "test": "cargo test -p bcachefs-cluster-core",
+  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim map::tests::seeds",
+  "rules": [
+    {
+      "name": "a change against an earlier epoch applies",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "if g.epoch == *epoch && g.epoch != now { Ok(g) } else { Err(Refused::Stale) }",
+          "if g.epoch != now { Ok(g) } else { Err(Refused::Stale) }"
+        ]
+      ]
+    },
+    {
+      "name": "a change names the epoch of its own command",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "if g.epoch == *epoch && g.epoch != now { Ok(g) } else { Err(Refused::Stale) }",
+          "if g.epoch == *epoch { Ok(g) } else { Err(Refused::Stale) }"
+        ]
+      ]
+    },
+    {
+      "name": "a node joins twice",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if self.node_of(*uuid).is_some() {\n                    return Err(Refused::Done);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a node joins up",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "Node { uuid, kind, about, incarnation, nonce: 0, up: false, state, votes: false }",
+          "Node { uuid, kind, about, incarnation, nonce: 0, up: true, state, votes: false }"
+        ]
+      ]
+    },
+    {
+      "name": "a start is not counted",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                n.incarnation = *incarnation;\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a start leaves the groups the node led",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "for (id, g) in self.groups.iter_mut().filter(|(_, g)| g.primary() == Some(*node)) {",
+          "for (id, g) in self.groups.iter_mut().filter(|(_, g)| g.primary() == Some(*node) && false) {"
+        ]
+      ]
+    },
+    {
+      "name": "a start asked twice counts twice",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if (*incarnation, *nonce) == (n.incarnation, n.nonce) {\n                    return Err(Refused::Done);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a primary is picked that is not in sync",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "let node = *want.filter(|n| self.is_in_sync(**n))?;",
+          "let node = *want.filter(|n| self.replicas.contains_key(*n))?;"
+        ]
+      ]
+    },
+    {
+      "name": "a node that goes down stays in sync",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                        r.role = Role::Learner;\n                        if led {",
+          "                        if led {"
+        ]
+      ]
+    },
+    {
+      "name": "the last member leaves when it goes down",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "if r.role == Role::InSync && several {",
+          "if r.role == Role::InSync {"
+        ]
+      ]
+    },
+    {
+      "name": "going down moves the epoch only where the node leaves",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    g.epoch = now;\n                    if r.role == Role::InSync && several {\n                        r.role = Role::Learner;\n",
+          "                    if r.role == Role::InSync && several {\n                        r.role = Role::Learner;\n                        g.epoch = now;\n"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that went down keeps its group",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                        if led {\n                            let to = g.pick(&self.nodes, primaries.get(id));",
+          "                        if led && false {\n                            let to = g.pick(&self.nodes, primaries.get(id));"
+        ]
+      ]
+    },
+    {
+      "name": "going down twice moves the epochs twice",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if !n.up {\n                    return Err(Refused::Done);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a store that was out stays out when it is up",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if n.state == StoreState::Out {\n                    n.state = StoreState::In;\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a store that is up is put out",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if *state == StoreState::Out && n.up {\n                    return Err(match n.kind {\n                        Kind::Store   => Refused::StoreUp,\n                        Kind::Witness => Refused::NodeUp,\n                    });\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a node that is up is removed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if n.up {\n                    return Err(Refused::NodeUp);\n                }\n                if n.votes {",
+          "                if n.votes {"
+        ]
+      ]
+    },
+    {
+      "name": "a node that holds a replica is removed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if self.groups.values().any(|g| g.replicas.contains_key(node)) {\n                    return Err(Refused::HoldsReplica);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a node that placement names is removed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if self.groups.values().any(|g| g.target.contains_key(node)) {\n                    return Err(Refused::Placed);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a name is given to two pools",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if self.pools.values().any(|p| p.name == *name) {\n                    return Err(Refused::PoolName);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a pool of three groups",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "if !groups.len().is_power_of_two() || groups.len() > MAX_GROUPS {",
+          "if groups.is_empty() || groups.len() > MAX_GROUPS {"
+        ]
+      ]
+    },
+    {
+      "name": "a pool needs more copies in sync than it keeps",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "if policy.min == 0 || policy.min > policy.copies {",
+          "if policy.min == 0 {"
+        ]
+      ]
+    },
+    {
+      "name": "the primary of a new group is no replica of it",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if !replicas.contains_key(primary) {\n                        return Err(Refused::NewPrimary);\n                    }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a replica of a new group keeps no copy",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if replicas.values().any(|copies| *copies == 0) {\n                        return Err(Refused::NoCopy);\n                    }\n                    if !replicas.keys().all(store)",
+          "                    if !replicas.keys().all(store)"
+        ]
+      ]
+    },
+    {
+      "name": "a new group on a store that is down",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "let store = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store && n.up);",
+          "let store = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store);"
+        ]
+      ]
+    },
+    {
+      "name": "a new group on a witness",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "let store = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store && n.up);",
+          "let store = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.up);"
+        ]
+      ]
+    },
+    {
+      "name": "the primary leaves the in-sync set",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    return Err(Refused::NotInSync);\n                }\n                if g.primary() == Some(*node) {\n                    return Err(Refused::Primary);\n                }\n",
+          "                    return Err(Refused::NotInSync);\n                }\n"
+        ]
+      ]
+    },
+    {
+      "name": "the last member is shrunk away",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if g.in_sync().count() == 1 {\n                    return Err(Refused::LastMember);\n                }\n                g.replicas.insert(*node, Replica { role: Role::Learner",
+          "                g.replicas.insert(*node, Replica { role: Role::Learner"
+        ]
+      ]
+    },
+    {
+      "name": "a learner that is down is promoted",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if !up(*node) {\n                    return Err(Refused::LearnerDown);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a learner is promoted beside a primary that is down",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if !g.primary().is_some_and(up) {\n                    return Err(Refused::PrimaryDown);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a group that has a primary is named another",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if g.released.is_none() {\n                    return Err(Refused::HasPrimary);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a released group is released again",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if g.released.is_some() {\n                    return Err(Refused::Done);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a group gets learners without end",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if g.replicas.len() > self.pools[&group.pool].policy.copies as usize {\n                    return Err(Refused::TooMany);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a witness becomes a learner",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if self.nodes.get(node).ok_or(Refused::NoNode)?.kind != Kind::Store {\n                    return Err(Refused::Witness);\n                }\n",
+          "                self.nodes.get(node).ok_or(Refused::NoNode)?;\n"
+        ]
+      ]
+    },
+    {
+      "name": "a learner of no copies",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if *copies == 0 {\n                    return Err(Refused::NoCopy);\n                }\n                if *copies > self.nodes[node].about.max_copies.max(1) {",
+          "                if *copies > self.nodes[node].about.max_copies.max(1) {"
+        ]
+      ]
+    },
+    {
+      "name": "the replica of the primary is removed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let r = *g.replicas.get(node).ok_or(Refused::NoReplica)?;\n                if g.primary() == Some(*node) {\n                    return Err(Refused::Primary);\n                }\n",
+          "                let r = *g.replicas.get(node).ok_or(Refused::NoReplica)?;\n"
+        ]
+      ]
+    },
+    {
+      "name": "a replica is removed though the pool wants its copies",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if r.role == Role::InSync && g.copies() - (r.copies as u32) < wanted {\n                    return Err(Refused::Fewer);\n                }\n",
+          "                let _ = (r, wanted);\n"
+        ]
+      ]
+    },
+    {
+      "name": "copies are dropped though the pool wants them",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if left < self.pools[&group.pool].policy.copies as u32 {\n                        return Err(Refused::Fewer);\n                    }\n",
+          "                    let _ = left;\n"
+        ]
+      ]
+    },
+    {
+      "name": "a store keeps more copies than it can keep apart",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if *copies > self.nodes[node].about.max_copies {\n                        return Err(Refused::TooManyCopies);\n                    }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a replica is set to keep no copy",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if *copies == 0 {\n                    return Err(Refused::NoCopy);\n                }\n                if *copies > r.copies {",
+          "                if *copies > r.copies {"
+        ]
+      ]
+    },
+    {
+      "name": "a target names a node that is no store",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if !target.keys().all(|n| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store)) {\n                    return Err(Refused::NoNode);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a target moves the epoch of its group",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                g.target = target.clone();\n",
+          "                g.target = target.clone();\n                g.epoch = now;\n"
+        ]
+      ]
+    },
+    {
+      "name": "the record of a node is not written",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    n.state = StoreState::In;\n                }\n                touched.nodes.insert(*node);\n",
+          "                    n.state = StoreState::In;\n                }\n"
+        ]
+      ]
+    },
+    {
+      "name": "the record of a group is not written",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                        }\n                    }\n                    touched.groups.insert(*id);\n                }\n            }\n            Change::Up { node } => {",
+          "                        }\n                    }\n                }\n            }\n            Change::Up { node } => {"
+        ]
+      ]
+    },
+    {
+      "name": "the one record of the map is not written",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                self.nodes.insert(id, Node::new(*uuid, *kind, about.clone()));\n                touched.header = true;\n",
+          "                self.nodes.insert(id, Node::new(*uuid, *kind, about.clone()));\n"
+        ]
+      ]
+    },
+    {
+      "name": "a lineage keeps its generation",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "generation: self.lineage.generation + 1",
+          "generation: self.lineage.generation"
+        ]
+      ]
+    },
+    {
+      "name": "a node that started again is not fenced",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "is_none_or(|n| !n.up || n.incarnation > g.named.incarnation)",
+          "is_none_or(|n| !n.up)"
+        ]
+      ]
+    },
+    {
+      "name": "a node that is down is not fenced",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "is_none_or(|n| !n.up || n.incarnation > g.named.incarnation)",
+          "is_none_or(|n| n.incarnation > g.named.incarnation)"
+        ]
+      ]
+    },
+    {
+      "name": "a snapshot leaves the records that were there",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "let mut ops = vec![RecordOp::DeleteRange(first, last)];",
+          "let mut ops = vec![RecordOp::DeleteRange(first, first)];"
+        ]
+      ]
+    },
+    {
+      "name": "records that break the rules are loaded",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "        map.check().map_err(|_| DecodeError::Invalid(\"a map that breaks its rules\"))?;\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "an earlier start is registered",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if *incarnation <= n.incarnation {\n                    return Err(Refused::EarlierStart);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a start of a count is registered by two daemons",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if *incarnation <= n.incarnation {",
+          "                if *incarnation < n.incarnation {"
+        ]
+      ]
+    },
+    {
+      "name": "a target of no store",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if target.is_empty() {\n                    return Err(Refused::NoTarget);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a target of no copy on a store",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if target.values().any(|copies| *copies == 0) {\n                    return Err(Refused::NoCopy);\n                }\n                if !target.keys()",
+          "                if !target.keys()"
+        ]
+      ]
+    },
+    {
+      "name": "a node that votes is removed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if n.votes {\n                    return Err(Refused::Votes);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a vote is not marked",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "            n.votes = !n.votes;\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "the record of a vote is not written",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "            n.votes = !n.votes;\n            touched.nodes.insert(*id);",
+          "            n.votes = !n.votes;"
+        ]
+      ]
+    },
+    {
+      "name": "the first node has no vote",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "Node { votes: true, ..Node::new(uuid, Kind::Store, about) }",
+          "Node { votes: false, ..Node::new(uuid, Kind::Store, about) }"
+        ]
+      ]
+    },
+    {
+      "name": "a node joins with a vote",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "Node { uuid, kind, about, incarnation, nonce: 0, up: false, state, votes: false }",
+          "Node { uuid, kind, about, incarnation, nonce: 0, up: false, state, votes: true }"
+        ]
+      ]
+    },
+    {
+      "name": "a vote does not pass the epoch",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "        assert!(epoch > self.epoch, \"the map is at {:?} and is handed {epoch:?}\", self.epoch);\n        self.epoch = epoch;\n        debug_assert!(voters.iter()",
+          "        assert!(epoch > self.epoch, \"the map is at {:?} and is handed {epoch:?}\", self.epoch);\n        debug_assert!(voters.iter()"
+        ]
+      ]
+    },
+    {
+      "name": "a map where nobody votes passes",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "        ensure!(self.voters().next().is_some(), \"no node has a vote\");\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a group with a learner is placed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "self.replicas.get(n) == Some(&Replica { role: Role::InSync, copies: *copies })",
+          "self.replicas.get(n).is_some_and(|r| r.copies == *copies)"
+        ]
+      ]
+    },
+    {
+      "name": "a group with other copies than its target is placed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "self.replicas.get(n) == Some(&Replica { role: Role::InSync, copies: *copies })",
+          "self.replicas.get(n).is_some_and(|r| r.role == Role::InSync)"
+        ]
+      ]
+    },
+    {
+      "name": "a group with a replica beyond its target is placed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "self.replicas.len() == self.target.len() && self.target.iter().all(there)",
+          "self.target.iter().all(there)"
+        ]
+      ]
+    },
+    {
+      "name": "a pool is made with more copies than a store has disks for",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if replicas.iter().any(|(n, copies)| *copies > self.nodes[n].about.max_copies.max(1)) {\n                        return Err(Refused::TooManyCopies);\n                    }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a learner with more copies than its store has disks for",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if *copies > self.nodes[node].about.max_copies.max(1) {\n                    return Err(Refused::TooManyCopies);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a target with more copies than a store has disks for",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if target.iter().any(|(n, copies)| *copies > self.nodes[n].about.max_copies.max(1)) {\n                    return Err(Refused::TooManyCopies);\n                }\n",
+          ""
+        ]
+      ]
+    }
+  ]
+}
