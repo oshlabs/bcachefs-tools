@@ -81,7 +81,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::c;
 use super::sched::{possible_cpus, smp_processor_id, PreemptOff};
 use crate::locking::{ByteLock, Locked, MemallocFlags};
-use crate::util::alloc::{init_at, AllocError};
+use crate::util::alloc::{flags, init_at, AllocError, Flags};
 use std::sync::OnceLock;
 use crate::util::ffi::Opaque;
 use crate::util::vstructs::Plain;
@@ -247,7 +247,7 @@ impl State {
     }
 }
 
-fn alloc_percpu(size: usize, align: usize) -> *mut c_void {
+fn alloc_percpu(size: usize, align: usize, gfp: Flags) -> *mut c_void {
     /*
      * Zero has no grain to record a size in: the free list would match the
      * first run without consuming anything and hand the same offset out
@@ -258,7 +258,15 @@ fn alloc_percpu(size: usize, align: usize) -> *mut c_void {
     assert!(align <= GRAIN);
     let size = size.next_multiple_of(GRAIN);
 
-    let mut s = STATE.lock();
+    // The lock sleeps, and what can't wait may be an endio in an executor's
+    // loop, with no kthread to sleep, or hold a spinlock: it fails instead,
+    // as the kernel's may.
+    let mut s = if gfp.intersects(flags::NOWAIT | flags::ATOMIC) {
+        let Some(s) = STATE.try_lock() else { return ptr::null_mut() };
+        s
+    } else {
+        STATE.lock()
+    };
 
     let Some(off) = s.dynamic_alloc(size) else {
         eprintln!("alloc_percpu: dynamic arena exhausted (used {}, requested {size}, max {CHUNK_SIZE})",
@@ -439,12 +447,12 @@ impl<T> Copy for PerCpuRef<'_, T> {}
 impl<T: ::pin_init::Zeroable> PerCpu<T> {
     /// Every possible CPU's copy, zeroed: alloc_percpu().
     pub fn alloc() -> Result<Self, AllocError> {
-        Self::alloc_gfp(crate::util::alloc::Flags::empty())
+        Self::alloc_gfp(Flags::empty())
     }
 
     /// alloc(), allocating with @gfp: alloc_percpu_gfp().
-    pub fn alloc_gfp(_gfp: crate::util::alloc::Flags) -> Result<Self, AllocError> {
-        let p = alloc_percpu(size_of::<T>(), align_of::<T>());
+    pub fn alloc_gfp(gfp: Flags) -> Result<Self, AllocError> {
+        let p = alloc_percpu(size_of::<T>(), align_of::<T>(), gfp);
         if p.is_null() { Err(AllocError) } else { Ok(PerCpu(p.cast())) }
     }
 
@@ -489,7 +497,7 @@ unsafe impl Sync for PerCpuU64s {}
 
 impl PerCpuU64s {
     pub fn new(n: usize) -> Result<Self, AllocError> {
-        let p = alloc_percpu(n * size_of::<u64>(), align_of::<u64>());
+        let p = alloc_percpu(n * size_of::<u64>(), align_of::<u64>(), Flags::empty());
         Ok(Self { p: NonNull::new(p.cast()).ok_or(AllocError)?, n })
     }
 
