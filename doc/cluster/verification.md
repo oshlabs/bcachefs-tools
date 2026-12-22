@@ -14,7 +14,7 @@ Written before the group code, checked by a model checker.
   [protocol.md](protocol.md)), over an abstract authority: an atomic
   sequence of map changes, plus leases with their timing. Raft itself is
   not specified again; our implementation of it is tested in the simulator.
-- **Properties.** The invariants I1 to I14, and claim A for the leases.
+- **Properties.** The invariants I1 to I15, and claim A for the leases.
   Linearizability (I5) is checked through its parts: one primary at a time,
   which holds every committed entry before it serves, and a request that
   takes effect once. The histories themselves are the simulator's to check.
@@ -35,14 +35,15 @@ Written before the group code, checked by a model checker.
 - **State.** Two models are checked: the group protocol, in which a lease
   is a flag, and the leases with their clocks under a leader that changes.
   The simulator finds no run that breaks an invariant, and it breaks one
-  for each of the 34 rules that can be switched off. In the smallest bound
+  for each of the 36 rules that can be switched off. In the smallest bound
   of the lease model Apalache finds no execution of up to twelve steps
   that breaks claim A. The group model is too large to search completely:
   before trimming and backfill were added to it, TLC visited 55 million
   states of its smallest bound, to a depth of about twenty steps, without
   finishing. Not modelled: the operator's overrides, the split of a group,
-  the voters of the authority, and the deletion of objects. Nothing about
-  progress is checked.
+  the voters of the authority, the deletion of objects, and preconditions
+  with the entries of refused operations. Nothing about progress is
+  checked.
 
 ## 2. Deterministic simulator
 
