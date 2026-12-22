@@ -440,14 +440,17 @@ unscanned. From there on it receives the log as any learner does (4.3).
   log. An offer that arrives late, or twice, would otherwise make it drop
   entries it has acknowledged.
 
-The primary then walks the group in hash order and sends names and
-versions. The learner compares them with what it has, fetches what differs
-and deletes what the primary no longer has. A replica that returns after a
-long outage with most of its data intact moves only the difference. It
-keeps a persistent cursor. What lies ahead of the cursor is in its missing
-set (4.1) without being listed there: an entry that replaces such an
-object whole is applied, any other is skipped, and the scan brings the
-object at a version at least as new.
+The learner then walks the group in hash order. It asks the primary, or
+another replica that G12 allows, for the names and versions in the next
+range of hashes, compares them with what it has, fetches what differs and
+deletes what the other no longer has. The learner sets the pace, and one
+that starts again goes on from its cursor, which is persistent; the
+primary keeps nothing for it. A replica that returns after a long outage
+with most of its data intact moves only the difference. What lies ahead of
+the cursor is in its missing set (4.1) without being listed there: an
+entry that replaces such an object whole is applied, any other is skipped
+once it is committed (G9), and the scan brings the object at a version at
+least as new.
 
 - **G12.** A scan record or a fetched piece is taken only from a replica
   that has applied at least up to the point where the learner's log
@@ -455,11 +458,10 @@ object at a version at least as new.
   the learner's copy is good only for data it has not recorded as lost
   (4.5): what is in its missing set by name is fetched.
 
-The primary puts an object's scan record and that object's later entries
-in order on one stream, so that the learner seldom has to refuse and ask
-again. What keeps an update from falling between the two is G12. At the
-end of the scan the learner's missing set is explicit, and it can be
-promoted.
+The scan and the log are not put in order against each other. What keeps
+an update from falling between the two is G12: the learner refuses a
+record or a piece that is too old for its log, and asks again. At the end
+of the scan the learner's missing set is explicit, and it can be promoted.
 
 ### 4.5 Local damage
 
@@ -592,7 +594,7 @@ For the specification and the simulator's checkers.
 | Log position | primary, replica | Starting as primary (3.6). |
 | Log tail | primary, learner | Entries without payload (4.3). |
 | Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
-| Scan records | primary, learner | Names and versions in hash order (4.4). |
+| Scan request, records | learner, replica | A range of hashes; the names and versions in it, and how far the sender has applied (4.4, G12). |
 | Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender does not hold them; how far the sender has applied (G12). |
 | Admin | CLI, any node | Forwarded to the leader. |
 
