@@ -1509,6 +1509,20 @@ mod tests {
     }
 
     #[test]
+    fn a_new_leader_gives_the_voters_a_round_before_it_looks_at_them() {
+        let mut b = Bench::new(3);
+        // Nothing of the new leader's is committed, so it has not looked yet
+        b.park = Some(|_, _, m| matches!(m, msg::Message::Raft(raft::Message::AppendReply { .. })));
+        b.crash(1);
+        let end = b.now + ms(10_000);
+        while !b.nodes.values().any(|m| m.a.as_ref().is_some_and(|a| a.raft.is_leader())) {
+            assert!(b.now < end, "no node comes to lead");
+            b.run(10);
+        }
+        assert_eq!(b.lead().looked, b.lead().since);
+    }
+
+    #[test]
     fn a_node_that_is_down_comes_up_before_it_is_acknowledged() {
         let mut b = Bench::new(3);
         b.park = Some(from(3));
