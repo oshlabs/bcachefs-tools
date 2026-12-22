@@ -41,7 +41,7 @@ id! {
 }
 
 id! {
-    /// A start of a node's daemon, as the authority counts them.
+    /// A start of a node's daemon, as the node counts them.
     Incarnation(u64)
 }
 

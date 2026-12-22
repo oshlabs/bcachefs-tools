@@ -50,6 +50,16 @@ pub struct Settings {
     pub down_out:  Duration,
 }
 
+impl Settings {
+    /// W of L4. When this long has passed on the leader's clock since a
+    /// heartbeat arrived, the lease that it gave has run out on the node's,
+    /// at the worst rates of both; a heartbeat's time more is the margin.
+    pub fn wait(&self) -> Duration {
+        const ONE: u64 = 1_000_000;
+        self.lease.scale_up(ONE + self.rho as u64, ONE - self.rho as u64) + self.heartbeat
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -321,7 +331,8 @@ refused! {
 pub struct Applied {
     /// Of each change, in order.
     pub results: Vec<Result<(), Refused>>,
-    /// The records that changed.
+    /// The groups that changed, and the records that did.
+    pub groups:  BTreeSet<GroupId>,
     pub ops:     Vec<RecordOp>,
 }
 
@@ -467,7 +478,7 @@ impl Map {
             results.push(result);
         }
         debug_assert_eq!(self.check(), Ok(()));
-        Applied { results, ops: self.ops(&touched) }
+        Applied { results, ops: self.ops(&touched), groups: touched.groups }
     }
 
     fn change(&mut self, change: &Change, touched: &mut Touched) -> Result<(), Refused> {
@@ -760,6 +771,11 @@ impl Map {
             };
         }
 
+        let s = &self.settings;
+        ensure!(
+            s.rho < 500_000 && s.heartbeat > Duration::ZERO && s.lease > s.heartbeat,
+            "{s:?} are no settings to hold a lease by"
+        );
         let uuids: BTreeSet<Uuid> = self.nodes.values().map(|n| n.uuid).collect();
         ensure!(uuids.len() == self.nodes.len(), "two nodes of one uuid");
         for (id, n) in &self.nodes {
@@ -973,9 +989,10 @@ mod tests {
         fn apply(&mut self, changes: &[Change]) -> Vec<Result<(), Refused>> {
             let mut before = self.map.clone();
             let epoch = Epoch(self.map.epoch().0 + 1);
-            let Applied { results, ops } = self.map.apply(epoch, changes);
+            let Applied { results, ops, groups } = self.map.apply(epoch, changes);
 
             assert_eq!(self.map.check(), Ok(()));
+            assert!(self.map.groups().iter().all(|(id, g)| groups.contains(id) || before.groups().get(id) == Some(g)));
             if results.iter().all(|r| r.is_err()) {
                 before.epoch = epoch;
                 assert_eq!(before, self.map);
@@ -1353,6 +1370,19 @@ mod tests {
         assert_eq!(b.one(Change::Describe { node: n(1), about: about.clone() }), Ok(()));
         assert_eq!(b.one(Change::Describe { node: n(1), about: about.clone() }), Err(Refused::Done));
         assert_eq!(b.map.nodes()[&n(1)].about, about);
+    }
+
+    #[test]
+    fn the_wait_outlasts_a_lease_on_two_clocks() {
+        // 4 s on a clock that runs 5 % slow is this long on one that runs 5 % fast
+        let s = Settings::default();
+        assert_eq!(s.wait(), Duration::from_nanos(4_000_000_000 * 105 / 95 + 1) + s.heartbeat);
+
+        let with = |settings| Map::bootstrap(uuid(9), 1, settings, uuid(1), about("node1")).check();
+        assert_eq!(with(s), Ok(()));
+        assert!(with(Settings { rho: 500_000, ..s }).is_err());
+        assert!(with(Settings { lease: s.heartbeat, ..s }).is_err());
+        assert!(with(Settings { heartbeat: Duration::ZERO, ..s }).is_err());
     }
 
     #[test]

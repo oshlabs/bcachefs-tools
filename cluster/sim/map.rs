@@ -401,7 +401,7 @@ pub fn run(seed: u64) -> Outcome {
         let epoch = Epoch(map.epoch().0 + 1 + generator.rng.below(8) / 7);
 
         let mut before = map.clone();
-        let Applied { results, ops } = map.apply_seen(epoch, &changes, |after, change, result| {
+        let Applied { results, ops, groups } = map.apply_seen(epoch, &changes, |after, change, result| {
             if trace {
                 eprintln!("{epoch:?} {change:?}: {result:?}");
             }
@@ -415,6 +415,7 @@ pub fn run(seed: u64) -> Outcome {
             before = after.clone();
         });
         assert_eq!(results.len(), changes.len());
+        assert!(map.groups().iter().all(|(id, g)| g.epoch != epoch || groups.contains(id)), "a group is not listed");
 
         record::apply(&mut records, &ops);
         assert_eq!(Map::load(&records, epoch).as_ref(), Ok(&Some(before)), "the records give another map");
