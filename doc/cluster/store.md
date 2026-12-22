@@ -83,7 +83,7 @@ Five new ones, of 22 free (key type ids end at 63).
 
 | Type | In | Content |
 |---|---|---|
-| `object` | `objects` | Name, kind (blob or map), version, size, live data id or map root, flags, and what is missing (all, or a short list of ranges). |
+| `object` | `objects` | Name, kind (blob or map), version, size, live data id or map root, flags, and what is missing (all, or a short list of ranges) with the last log entry that it did not get. |
 | `cluster_log` | `cluster_log` | An entry: epoch, operation, object, new version, request id, the data id its payload was staged under; or a chunk of its inline payload. |
 | `cluster_group` | `cluster_state` | A group replica's state: epoch, role, end of log, commit point, applied point, backfill cursor. |
 | `cluster_record` | `cluster_state` | Bytes the store does not interpret: the node's identity, the map, Raft state, pool settings. |
@@ -437,18 +437,70 @@ does not survive a renumbering and holds test data only.
 
 ## The seam: LocalStore
 
-The node shell and the simulator reach storage through one trait. Its
-shape, to be fixed with the model store in phases 1 and 2:
+A core does no input or output: it hands requests to its shell and is
+handed the answers. The node shell and the simulator reach storage through
+one trait, which the stores implement; how its calls are spread over
+threads is the shell's business. Rules and sections named here are those
+of [protocol.md](protocol.md).
 
-- **records**: get, put, delete and scan opaque state;
-- **log**: stage an entry's payload; persist entries in order, returning a
-  token that completes when they are durable; read; drop a tail; trim;
-- **apply**: apply entries up to a commit point;
-- **objects**: read a range or learn that it is missing; stat; scan a
-  group's names and versions from a cursor; install an object, ranges or
-  map keys at a version; list what is missing;
-- **settings**: pools, and the groups held here with their local copies;
-- **events**: damage found, a device changing state, capacity.
+What a group replica asks:
+
+- **Changes**, which take effect in the order they are issued: append
+  entries after the end of the log, each with its payload inline, staged
+  or absent; drop the tail (G2); start the log again at a point, which
+  leaves all the group's data unscanned (4.4); apply up to a commit point;
+  install an object, ranges of a blob or keys of a map as of an entry,
+  which the store takes or refuses as stale; move the backfill cursor;
+  trim applied entries from the head; make the replica, set its local
+  copies, drop it.
+- **Staging** a payload, outside that order: it is slow, and must not hold
+  up the log of its group.
+- **Reads**: the log, to send it again and for its request ids; for
+  clients a range of a blob, an object's version and size, keys of a map;
+  for another replica a piece with its version and how far this replica
+  has applied, or the answer that the piece is missing here, and the
+  names and versions in a range of hashes; the names that are missing.
+
+What the store tells unasked: how much of the log is durable; that an
+object stopped or started being whole; that local copies are in place; a
+device changing state; capacity.
+
+The node's own state, bytes that the store does not interpret, is put,
+deleted and read back as records.
+
+The contract:
+
+1. **Order.** A group's changes take effect in the order issued, and a read
+   reflects every change issued before it.
+2. **Reads are atomic.** A read shows an object as some applied point left
+   it, never between two entries or inside one.
+3. **Durability.** The store reports in order how many of the appends, tail
+   drops and restarts are durable. An install and a move of the cursor are
+   answered when they are durable: a replica says that it is whole, or done
+   with its backfill, only of what a crash cannot take back. Nothing waits
+   for an apply or a trim to be durable.
+4. **A crash** keeps the changes up to some point of their order, and at
+   least those reported durable. Staged data that no durable entry names
+   is gone.
+5. **The rules about data are the store's**, kept in one step with the
+   data. An entry is not applied to an object, or to a map key, that
+   already is at its version or a later one (G5). An entry without payload
+   leaves what it touches missing, and a change to part of an object that
+   is missing, or that a backfill has not reached, changes nothing (4.3 to
+   4.5); with the missing piece the store notes that entry, as the last one
+   the piece did not get. An install is taken only for what is still
+   missing, and only if it is as of that entry or a later one (4.3, G12).
+6. **Completeness.** The store says when an object stops or starts being
+   whole, whatever the cause: damage, an entry applied, an install. A core
+   keeps its replica's missing set in memory from that, and reads it once
+   when the node starts.
+7. **Failure.** A change that the store cannot make is the end of the node.
+   Staging can fail: no space, no device to write to.
+
+The rules of point 5 compare an entry with the data it meets, which has to
+be one step with the change. A core cannot make it one: applying goes on
+between its question and the answer. So the model store is the
+specification of these rules.
 
 Three implementations: the in-memory model, which is also the specification
 the native store is tested against; the native store called directly; and

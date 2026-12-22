@@ -239,8 +239,8 @@ Proposed layout:
 | Path | Content |
 |---|---|
 | `fs/cluster/` | The native store: formats, transactions, triggers, fsck. Part of the `fs` crate, as `fs/posix/` is. |
-| `cluster/core/` | The cores. `no_std`, no dependency on `fs`. |
-| `cluster/sim/` | The simulator, the model store, the checkers. |
+| `cluster/core/` | The cores, and the model store, which their own tests need. `no_std`, no dependency on `fs`. |
+| `cluster/sim/` | The simulator and the checkers. |
 | `cluster/spec/` | The specification of the group protocol. |
 | `cluster/rules/` | The changes to the cores that the tests have to catch: a tool's, and tables of ours. |
 | `cluster/node/` | The node shell and the adapter from `LocalStore` to `fs/cluster/`. |
