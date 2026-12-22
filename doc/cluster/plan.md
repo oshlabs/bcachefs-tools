@@ -200,7 +200,9 @@ are lost for good (protocol.md, 2.5).
 ## Phase 7: block device
 
 Client credentials first. Then images, the lease, the ublk server, and
-after it vhost-user-blk.
+after it vhost-user-blk. With them a primary that knows what its members
+are missing, so that a write to part of a blob that a member is fetching
+holds back that blob and not the group (protocol.md, 4.5).
 
 ## Phase 8: kernel coexistence
 

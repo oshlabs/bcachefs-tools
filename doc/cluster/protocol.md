@@ -230,9 +230,10 @@ or a reference to payload stored beside it.
   after it, then appends. It never removes an entry at or below the commit
   point it knows; no append of a correct primary asks for that (I3).
 - **G3.** A replica acknowledges entries only when they and their payload
-  are durable. The acknowledgement names the last entry the replica has
-  compared with the log of the primary of its epoch. That is not the end of
-  its own log, which may still carry a tail that an earlier primary left.
+  are durable. The acknowledgement names the last entry of its log that the
+  replica has compared with the log of the primary of its epoch. That is
+  not the end of its own log, which may still carry a tail that an earlier
+  primary left.
 - **G4.** The commit point is the highest *seq* that is durable on the
   primary, on every member of *S*, and on every learner whose promotion the
   primary has proposed. It never moves back, and it does not move while
@@ -257,8 +258,9 @@ drops the tail and nothing has to be undone.
    operation's precondition against the object as the entries already in
    its log leave it, and that *S* is not smaller than the pool's minimum.
    It appends an entry (G1) and sends it to *S* and to the learners.
-3. Each replica makes the entry durable and acknowledges (G3). The primary
-   does the same on its own store, in parallel.
+3. Each replica that can apply the entry (G9) makes it durable and
+   acknowledges (G3). The primary does the same on its own store, in
+   parallel.
 4. When G4 covers the entry it is committed, and the primary replies. It
    applies the entry then or soon after; a reply that carries data from the
    object waits for that.
@@ -278,22 +280,23 @@ at other replicas are not in the first version.
 
 ### 3.5 Changing the configuration
 
-- **Shrink.** A primary that gets no acknowledgement from a member of *S*
-  for too long asks the authority to remove it, and commits nothing until
-  the answer is in the map. The authority also removes a node from the
+- **Shrink.** A primary that waits too long for a member of *S* to
+  acknowledge an entry asks the authority to remove it, and commits nothing
+  until the answer is in the map. The authority also removes a node from the
   in-sync sets when it marks the node down. The last member of *S* is never
   removed, whatever its state. A removed member stays a replica, as a
   learner. When a node is marked down, every group it is a replica of gets
   a new epoch, also where it is a learner or the last member, so that a
   promotion proposed before lapses.
 - **Promote.** When a learner's log matches the primary's up to the commit
-  point and the learner knows exactly what it is missing (4.1), the primary
-  proposes to promote it. A primary that has not finished starting (3.6)
-  may know a lower commit point than the primary before it reached; until
-  it has, the learner must hold its whole log. From the proposal on, the
-  primary counts the learner in G4. The authority promotes no learner that
-  is down. A proposal lapses when the group's epoch changes, and only then
-  does the primary stop counting the learner.
+  point and the learner knows exactly what it is missing (4.1), as its
+  acknowledgements tell, the primary proposes to promote it. A primary
+  that has not finished starting (3.6) may know a lower commit point than
+  the primary before it reached; until it has, the learner must hold its
+  whole log. From the proposal on, the primary counts the learner in G4.
+  The authority promotes no learner that is down. A proposal lapses when
+  the group's epoch changes, and only then does the primary stop counting
+  the learner.
 - **Change of primary.** Planned: P2. On failure: when the authority marks
   the primary down it names another member of *S* in the same epoch,
   preferring one that is complete (4.1).
@@ -318,9 +321,8 @@ at other replicas are not in the first version.
 In order:
 
 1. Learn the epoch and hold a lease (P1).
-2. Ask every other member of *S* for the end of its log and for its missing
-   set. Bring each log to match. A member that does not answer is handled
-   as in 3.5.
+2. Ask every other member of *S* for the end of its log. Bring each log to
+   match. A member that does not answer is handled as in 3.5.
 3. Commit and apply the whole log. An entry whose fate was unknown is
    thereby committed; the client that sent it gets its answer when it
    retries (3.7). Below the minimum (3.5) the primary waits here.
@@ -371,18 +373,21 @@ replica did not receive (4.3), local data is lost (4.5), or a backfill has
 not reached the object yet (4.4).
 
 A replica never serves, and never offers to a peer, anything in its missing
-set. The primary knows every member's missing set: it collects them when it
-starts (3.6) and members report additions.
+set. No other replica has to know the set: each keeps for itself the rule
+that depends on it (G9), and asks the others for what it lacks.
 
 A learner may be promoted when its log is caught up and its missing set is
 explicit. A replica still being backfilled does not qualify: it does not
-know what it lacks beyond its cursor.
+know what it lacks beyond its cursor. Every acknowledgement says which of
+the two it is.
 
 ### 4.2 The stream
 
 The primary sends each replica its entries in order, and resends from the
-last acknowledged entry after a reconnect. This covers every short
-interruption.
+last acknowledged entry after a reconnect, or when the replica has started
+again. This covers every short interruption. A replica that could not take
+an entry (G9) acknowledges again when it can, and the primary sends from
+there.
 
 ### 4.3 Recovery from the log
 
@@ -454,26 +459,41 @@ When a replica loses data it held (a disk died, or a read failed its
 checksum with no good local copy) the store records exactly which objects
 and ranges are affected, in the same transaction that records the loss; see
 [store.md](store.md#dead-disks-and-media-errors). They enter the missing
-set, the replica reports them, and it fetches them from a complete member.
-The replica stays in sync throughout: its log is whole.
+set, and the replica fetches them from a complete member. The replica
+stays in sync throughout: its log is whole.
 
 A dead disk is therefore many media errors at once, and takes the same
 path.
 
-- **G9.** Before the primary appends an entry that changes part of a blob,
-  every member of *S*, itself included, is complete for that blob. An entry
-  that replaces a whole object, or sets or deletes map keys, needs no such
-  step: applying it makes the replica complete for what it touches.
+- **G9.** A replica puts an entry that changes part of a blob in its log
+  only if it is complete for that blob, as the entries before leave it: the
+  primary when it appends the entry, any other replica when it receives it.
+  A replica that is not complete fetches the blob first. Until then it
+  takes neither that entry nor those after it, and its acknowledgement
+  shows where it stopped. An entry that is committed already is taken as it
+  comes: nothing waits for the replica that takes it. An entry that
+  replaces a whole object, or sets or deletes map keys, needs no such step:
+  applying it makes the replica complete for what it touches.
 
-So an acknowledged write always leaves every in-sync replica holding the
-whole object it touched.
+So when a write is committed, every replica that was counted for it holds
+the whole object it touched, or has lost it since. And no log holds an
+entry that its replica could not apply when it took it, which matters for
+the replica that leads next: it commits its whole log (G8).
+
+While a member of *S* fetches, the group commits nothing beyond that
+entry. That lasts as long as one fetch does; a member that takes longer is
+a slow replica (3.5). A primary that knew what its members are missing
+could hold back the one write instead of the group. That is left for the
+block device, which changes parts of blobs all the time.
 
 ### 4.6 Unfound objects
 
 An object that is in the missing set of every in-sync member is *unfound*.
-Operations on it fail with an error of their own. It comes back when a
-replica that holds it returns; or the operator declares it lost and chooses
-between deleting it and reverting to the newest version any replica has.
+A replica that misses it learns so by asking: every other member answers
+that it does not hold the object either. Operations on it fail with an
+error of their own. It comes back when a replica that holds it returns; or
+the operator declares it lost and chooses between deleting it and
+reverting to the newest version any replica has.
 
 ### 4.7 Scrub
 
@@ -548,6 +568,9 @@ For the specification and the simulator's checkers.
 - **I13.** An in-sync set of more than one member holds no node that the
   map says is down.
 - **I14.** No member of an in-sync set is being backfilled.
+- **I15.** When an entry that changes part of a blob is committed, every
+  replica that was counted for it is complete for the blob, or has lost it
+  since it took the entry.
 
 ## 8. Messages
 
@@ -557,12 +580,12 @@ For the specification and the simulator's checkers.
 | Heartbeat, acknowledgement | node, leader | L1 to L3. |
 | Map request, deltas | client, any node | Catch up on the map. A node has the log for that. |
 | Request, reply | client, primary | An operation; its result, or "not the primary" with a newer epoch. |
-| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3). |
-| Log position, missing set | primary, replica | Starting as primary (3.6); reports of new damage (4.5). |
+| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3), and whether the replica knows what it is missing (4.1). |
+| Log position | primary, replica | Starting as primary (3.6). |
 | Log tail | primary, learner | Entries without payload (4.3). |
 | Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
 | Scan records | primary, learner | Names and versions in hash order (4.4). |
-| Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version; how far the sender has applied (G12). |
+| Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender does not hold them; how far the sender has applied (G12). |
 | Admin | CLI, any node | Forwarded to the leader. |
 
 Every message carries the cluster id, the sender's node id and incarnation,
