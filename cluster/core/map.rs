@@ -1299,6 +1299,12 @@ mod tests {
         let target = |copies: u8| Change::Target { group: g(0), target: [(n(1), 3), (n(2), copies)].into() };
         assert_eq!(b.one(target(4)), Err(Refused::TooManyCopies));
         assert_eq!(b.one(target(1)), Ok(()));
+
+        let learner = Change::AddLearner { group: g(0), epoch: b.at(0), node: n(2), copies: 2 };
+        assert_eq!(b.one(learner), Ok(()));
+        let copies = |b: &Bench, copies: u8| Change::SetCopies { group: g(0), epoch: b.at(0), node: n(2), copies };
+        assert_eq!(b.one(copies(&b, 4)), Err(Refused::TooManyCopies));
+        assert_eq!(b.one(copies(&b, 3)), Ok(()));
     }
 
     #[test]
@@ -1370,6 +1376,11 @@ mod tests {
         assert_eq!(b.one(pool("data", 1, two.clone())), Err(Refused::NewReplicas));
         b.one(Change::Up { node: n(2) }).unwrap();
         assert!(b.map.pools().is_empty() && b.map.groups().is_empty());
+        let many = |groups: usize| {
+            let most = pool("most", 1, vec![(both.clone(), n(1)); groups]);
+            b.map.clone().apply(Epoch(b.map.epoch().0 + 1), &[most]).results
+        };
+        assert_eq!((many(MAX_GROUPS), many(2 * MAX_GROUPS)), (vec![Ok(())], vec![Err(Refused::PoolGroups)]));
 
         assert_eq!(b.one(pool("data", 1, two.clone())), Ok(()));
         let made = b.map.epoch();
@@ -1493,7 +1504,7 @@ mod tests {
     #[test]
     fn a_lineage_follows_the_one_before() {
         let mut b = Bench::new(1);
-        assert_eq!(b.map.lineage(), Lineage { generation: 0, id: 1 });
+        assert_eq!((b.map.cluster(), b.map.lineage()), (uuid(100), Lineage { generation: 0, id: 1 }));
         b.one(Change::NewLineage { id: 77 }).unwrap();
         assert_eq!(b.map.lineage(), Lineage { generation: 1, id: 77 });
         assert!(b.map.lineage() > Lineage { generation: 0, id: 99 });

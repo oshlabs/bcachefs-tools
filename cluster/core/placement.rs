@@ -363,6 +363,37 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_goes_to_the_store_furthest_below_its_share() {
+        let b = Bench::new(&[("", 2, 1), ("", 6, 1)]);
+        let stores: Vec<(NodeId, &Node)> = b.map.nodes().iter().map(|(id, n)| (*id, n)).collect();
+        let mut pool = Pool::new(Policy { copies: 1, min: 1, apart: Apart::Host }, &stores);
+        let mut next = || {
+            let mut t = Target::new();
+            pool.fill(&mut t);
+            t.into_keys().next().expect("a store for the copy").0
+        };
+        // Before even() has a hand in it: the second store has three times the share of the first
+        assert_eq!([next(), next(), next(), next()], [2, 2, 1, 2]);
+    }
+
+    #[test]
+    fn a_target_has_no_more_copies_than_its_pool_asks_for() {
+        let mut b = Bench::new(&[("", 1, 3)]);
+        let group = GroupId { pool: b.pool(2, Apart::Host, 1), index: 0 };
+        b.change(Change::Target { group, target: Target::from([(NodeId(1), 3)]) });
+        assert_eq!(targets(&b.map)[&group], Target::from([(NodeId(1), 2)]));
+    }
+
+    #[test]
+    fn a_step_of_a_group_is_no_reason_to_place_again() {
+        let (group, epoch, node) = (GroupId { pool: PoolId(1), index: 0 }, Epoch(1), NodeId(1));
+        assert!(touches(&Change::Target { group, target: Target::new() }));
+        assert!(!touches(&Change::AddLearner { group, epoch, node, copies: 1 }));
+        assert!(!touches(&Change::SetCopies { group, epoch, node, copies: 1 }));
+        assert!(!touches(&Change::RemoveReplica { group, epoch, node }));
+    }
+
+    #[test]
     fn a_pool_keeps_its_copies_apart_by_rack() {
         let mut b = Bench::new(&[("a", 1, 2), ("a", 1, 2), ("b", 1, 2), ("b", 1, 2)]);
         let racks = |t: &Target| (on(t, NodeId(1)) + on(t, NodeId(2)), on(t, NodeId(3)) + on(t, NodeId(4)));
