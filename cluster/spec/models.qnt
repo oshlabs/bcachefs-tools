@@ -21,6 +21,22 @@ module three {
 
   def at(n: str): Replica = replicas.get((n, "g"))
 
+  /// Of the appends that n can take, the one with p's commit point.
+  action catchUp(p: str, n: str): bool = {
+    nondet a = net.appends
+      .filter(a => a.to == n and taken(a).ok and a.commit == at(p).commit)
+      .oneOf()
+    receive(a)
+  }
+
+  /// Of the appends that n can take, one that changes its log.
+  action extend(n: str): bool = {
+    nondet a = net.appends
+      .filter(a => a.to == n and taken(a).ok and taken(a).rep.log != at(n).log)
+      .oneOf()
+    receive(a)
+  }
+
   /// 3.3: a write, from the request to the answer.
   run writeTest =
     init
@@ -87,6 +103,107 @@ module three {
       .expect(at("a").missing == Set("y"))
       .then(fetch("a", "g", "y", "c"))
       .expect(at("a").missing == Set() and at("a").data.get("y") == [1])
+
+  /// c is away for a write to x, returns, gets the entry without its
+  /// payload and is promoted: in sync, and without x.
+  run short =
+    init
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(crash("c"))
+      .then(markDownTo("c", Map("g" -> "a")))
+      .then(heartbeat("a"))
+      .then(heartbeat("b"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .then(flush("a", "g"))
+      .then(sendFrom("a", "g", "b", 0, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(restartTo("c", Map("g" -> "a")))
+      .then(markUp("c"))
+      .then(heartbeat("c"))
+      .then(sendFrom("a", "g", "c", 0, true))
+      .then(deliver("c", "g"))
+      .then(hear("c", "g"))
+      .then(propose("a", "g", "c"))
+      .then(promote)
+      .then(heartbeat("a"))
+      .then(heartbeat("b"))
+      .then(heartbeat("c"))
+      .then(serve("a", "g"))
+      .then(apply("c", "g"))
+      .expect(cfgNow("g").insync == Set("a", "b", "c") and at("c").missing == Set("x"))
+
+  /// G9: the primary writes part of x all the same, and c does not take
+  /// the entry while it has no x to apply it to. So it is not committed.
+  run stalled =
+    short
+      .then(write("a", "g", "p1"))
+      .then(flush("a", "g"))
+      .then(sendFrom("a", "g", "b", 1, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .then(sendFrom("a", "g", "c", 1, false))
+      .then(deliver("c", "g"))
+      .then(hear("c", "g"))
+      .expect(at("b").log.length() == 2 and at("c").log.length() == 1)
+      .expect(at("a").acked.get("b") == 2 and at("a").acked.get("c") == 1)
+
+  run stalledTest =
+    stalled
+      .then(commit("a", "g"))
+      .fail()
+
+  /// When c has fetched x it takes the entry, and applies it to the whole.
+  run wholeTest =
+    stalled
+      .then(fetch("c", "g", "x", "a"))
+      .then(extend("c"))
+      .then(hear("c", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(sendFrom("a", "g", "c", 2, false))
+      .then(catchUp("a", "c"))
+      .then(apply("c", "g"))
+      .expect(at("c").data.get("x") == [1, 2] and not(ghost.short) and ghost.fewest == 2)
+
+  /// The primary fails instead, and c leads. Its log holds nothing that it
+  /// could not apply, so it serves at once. It does not write part of x
+  /// either, while it has no x.
+  run inherits =
+    stalled
+      .then(crash("a"))
+      .then(markDownTo("a", Map("g" -> "c")))
+      .then(heartbeat("b"))
+      .then(heartbeat("c"))
+      .then(serve("c", "g"))
+
+  run inheritsTest =
+    inherits
+      .then(write("c", "g", "p1"))
+      .fail()
+
+  /// The client asks again. c has fetched x by then, from b, and b drops
+  /// what the old primary had sent it.
+  run retriedTest =
+    inherits
+      .then(sendFrom("c", "g", "b", 1, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .then(apply("b", "g"))
+      .then(fetch("c", "g", "x", "b"))
+      .then(write("c", "g", "p1"))
+      .then(flush("c", "g"))
+      .then(sendFrom("c", "g", "b", 1, false))
+      .then(extend("b"))
+      .then(hear("b", "g"))
+      .then(commit("c", "g"))
+      .then(apply("c", "g"))
+      .expect(at("c").data.get("x") == [1, 2] and at("b").log == at("c").log)
+      .expect(not(ghost.short) and ghost.fewest == 2)
 }
 
 /// Two nodes, of which one is enough to write.
@@ -165,7 +282,8 @@ module fill {
       .expect(at("b").base == 1 and at("b").unscanned == Set("x", "y"))
       .then(hear("b", "g"))
 
-  /// 4.1: b is not promoted while the scan has objects to reach.
+  /// 4.1: b is not promoted while the scan has objects to reach: its
+  /// acknowledgement does not say that it knows what it is missing.
   run scanningTest = offered.then(propose("a", "g", "b")).fail()
 
   /// The scan finds y the same and fetches x. Then b is promoted.
@@ -174,6 +292,9 @@ module fill {
       .then(confirm("b", "g", "y", "a"))
       .then(fetch("b", "g", "x", "a"))
       .expect(at("b").unscanned == Set() and at("b").data == at("a").data)
+      .then(sendFrom("a", "g", "b", 1, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
       .then(propose("a", "g", "b"))
       .then(promote)
       .expect(cfgNow("g").insync == Set("a", "b"))

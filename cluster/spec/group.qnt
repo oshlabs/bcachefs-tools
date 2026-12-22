@@ -68,7 +68,8 @@ module group {
     flushed: int,
     applied: int,
     // For each object the writes its data reflects, by seq, since the last
-    // one that replaced it. A -1 in front marks data that was damaged.
+    // one that replaced it. A negative number in front marks data that was
+    // damaged, and tells how long the log was then.
     data: Obj -> List[int],
     missing: Set[Obj],
     // The objects a backfill has not reached: those ahead of its cursor.
@@ -78,8 +79,11 @@ module group {
     // How far the log is known to equal that of the primary of this epoch.
     matched: int,
     phase: str,
-    // As primary: what each replica acknowledged in this epoch.
+    // As primary: what each replica acknowledged in this epoch, the
+    // learners among them that know what they are missing (4.1), and those
+    // whose promotion it has proposed.
     acked: Node -> int,
+    explicit: Set[Node],
     proposed: Set[Node],
   }
 
@@ -87,7 +91,9 @@ module group {
     group: Group, epoch: int, to: Node,
     prev: int, prevEpoch: int, entries: List[Entry], nopay: Set[int], commit: int,
   }
-  type Ack = { group: Group, epoch: int, from: Node, end: int }
+  /// explicit: the replica knows what it is missing, no backfill having
+  /// objects left to reach (4.1).
+  type Ack = { group: Group, epoch: int, from: Node, end: int, explicit: bool }
   type Promote = { group: Group, epoch: int, learner: Node }
   /// The offer of a backfill. prefix is not in the message: it is what the
   /// list of a replica that starts at base keeps of the entries before.
@@ -101,8 +107,10 @@ module group {
 
   /// What no node knows: the longest log prefix any primary committed, the
   /// fewest nodes that held an entry with its data when it was committed,
-  /// the requests answered, the requests whose client has given up, and
-  /// the replicas that were backfilled.
+  /// the requests answered, the requests whose client has given up, the
+  /// replicas that were backfilled, and whether a change to part of an
+  /// object was committed with a replica that would not hold the object
+  /// whole.
   type Ghost = {
     committed: Group -> List[Entry],
     forked: bool,
@@ -110,6 +118,7 @@ module group {
     replied: Set[(Group, Req)],
     expired: Set[(Group, Req)],
     adopted: Set[(Node, Group)],
+    short: bool,
   }
 
   var maps: List[ClusterMap]
@@ -229,6 +238,7 @@ module group {
         matched: 0,
         phase: if (c.primary == n) "starting" else "none",
         acked: Nodes.mapBy(m => 0),
+        explicit: Set(),
         proposed: Set(),
       }
     })
@@ -379,6 +389,7 @@ module group {
     matched: 0,
     phase: "none",
     acked: Nodes.mapBy(m => 0),
+    explicit: Set(),
     proposed: Set(),
   }
 
@@ -451,6 +462,35 @@ module group {
     nodes.get(n).lease or not(LeaseForWrites),
   }
 
+  /// Whether r holds o whole as its log leaves it before entry s. An entry
+  /// that came without its payload and is not applied yet will leave its
+  /// object missing (4.3).
+  pure def wholeBefore(r: Replica, o: Obj, s: int): bool = and {
+    not(r.missing.contains(o)),
+    not(r.unscanned.contains(o)),
+    (r.applied + 1).to(s - 1).forall(j =>
+      not(r.nopay.contains(j)) or ObjOf.get(r.log[j - 1].req) != o),
+  }
+
+  /// G9, which a replica keeps for itself. It takes entry s of its log, a
+  /// change to part of an object, only if it will be able to apply it: it
+  /// holds the object whole, and fetches it first if it does not (4.5). An
+  /// entry that is committed needs no replica more to hold it, and is taken
+  /// as it comes.
+  pure def takes(r: Replica, s: int, commit: int): bool = or {
+    not(Partial.contains(r.log[s - 1].req)),
+    r.nopay.contains(s),
+    s <= commit,
+    wholeBefore(r, ObjOf.get(r.log[s - 1].req), s),
+    flaw("take-short"),
+  }
+
+  /// Whether r lost o when its log held entry s (4.5).
+  pure def lostSince(r: Replica, o: Obj, s: int): bool = {
+    val d = r.data.get(o)
+    d.length() > 0 and -d[0] > s
+  }
+
   /// 3.3, step 2: G1, with the checks of 3.7, 3.5 and G9. The primary knows
   /// the requests of the entries it holds. A client has given up on a
   /// request by the time any replica trims its entry (3.7).
@@ -465,7 +505,7 @@ module group {
       not(ghost.expired.contains((g, r))),
       c.insync.size() >= MinInSync,
       Partial.contains(r) implies
-        c.insync.forall(m => not(replicas.get((m, g)).missing.contains(ObjOf.get(r)))),
+        (wholeBefore(me, ObjOf.get(r), me.log.length() + 1) or flaw("write-short")),
       stores(p, g, { ...me, log: me.log.append({ epoch: c.epoch, req: r }) }),
     }
   }
@@ -516,7 +556,9 @@ module group {
   /// What a replica makes of an append. It takes it only from the primary
   /// of the epoch it is in and only if it holds the entry before (G2, G7),
   /// which for the last entry it does not hold means: knows its epoch.
-  /// cut is the number of entries it keeps when it has to drop a tail.
+  /// Of the entries that are new to it, it takes those before the first
+  /// that it cannot apply (G9). cut is the number of entries it keeps when
+  /// it has to drop a tail.
   def taken(a: Append): { ok: bool, cut: int, rep: Replica } = {
     val me = replicas.get((a.to, a.group))
     val k = a.prev
@@ -533,10 +575,20 @@ module group {
       else if (me.log[k + j].epoch != a.entries[j].epoch) j
       else best)
     val grows = holdsPrev and i < n
-    val log = if (grows) me.log.slice(0, k + i).concat(a.entries.slice(i, n)) else me.log
-    val nopay =
-      if (grows) me.nopay.filter(s => s <= k + i).union(a.nopay.filter(s => s > k + i))
-      else me.nopay
+    val full = {
+      ...me,
+      log: if (grows) me.log.slice(0, k + i).concat(a.entries.slice(i, n)) else me.log,
+      nopay:
+        if (grows) me.nopay.filter(s => s <= k + i).union(a.nopay.filter(s => s > k + i))
+        else me.nopay,
+    }
+    val end =
+      if (not(grows)) k + n
+      else (k + i + 1).to(k + n)
+        .filter(s => not(takes(full, s, a.commit)))
+        .fold(k + n + 1, (x, s) => least(x, s)) - 1
+    val log = if (grows) full.log.slice(0, end) else me.log
+    val nopay = if (grows) full.nopay.filter(s => s <= end) else me.nopay
     val mine = cfgOf(a.to, a.group).epoch
     {
       ok: holdsPrev and (if (flaw("old-epoch")) mine >= a.epoch else mine == a.epoch),
@@ -546,14 +598,15 @@ module group {
         log: log,
         flushed: log.length(),
         nopay: nopay,
-        matched: most(me.matched, k + n),
-        commit: most(me.commit, least(a.commit, k + n)),
+        matched: most(me.matched, end),
+        commit: most(me.commit, least(a.commit, end)),
       },
     }
   }
 
   /// 3.3, step 3. The entries are durable before the acknowledgement (G3),
-  /// which says how far the log is known to equal the primary's.
+  /// which says how far the log is known to equal the primary's, and whether
+  /// the replica knows what it is missing (4.1).
   action receive(a: Append): bool = {
     val t = taken(a)
     all {
@@ -564,8 +617,26 @@ module group {
               { ...net, acks: net.acks.union(Set({
                   group: a.group, epoch: a.epoch, from: a.to,
                   end: if (flaw("ack-log-end")) t.rep.log.length() else t.rep.matched,
+                  explicit: t.rep.unscanned == Set(),
                 })) },
               ghost),
+    }
+  }
+
+  /// Whether the primary of k's epoch learns from k: the replica has come
+  /// further, or has come to know what it is missing.
+  def news(k: Ack): bool = {
+    val p = maps[k.epoch].groups.get(k.group).primary
+    val me = replicas.get((p, k.group))
+    and {
+      p != NoNode,
+      nodes.get(p).alive,
+      me.phase != "none",
+      cfgOf(p, k.group).epoch == k.epoch,
+      or {
+        k.end > me.acked.get(k.from),
+        k.end == me.acked.get(k.from) and k.explicit and not(me.explicit.contains(k.from)),
+      },
     }
   }
 
@@ -573,12 +644,13 @@ module group {
     val p = maps[k.epoch].groups.get(k.group).primary
     val me = replicas.get((p, k.group))
     all {
-      p != NoNode,
-      nodes.get(p).alive,
-      me.phase != "none",
-      cfgOf(p, k.group).epoch == k.epoch,
-      k.end > me.acked.get(k.from),
-      stores(p, k.group, { ...me, acked: me.acked.set(k.from, k.end) }),
+      news(k),
+      stores(p, k.group, {
+        ...me,
+        acked: me.acked.set(k.from, k.end),
+        explicit:
+          if (k.explicit) me.explicit.union(Set(k.from)) else me.explicit.exclude(Set(k.from)),
+      }),
     }
   }
 
@@ -590,6 +662,21 @@ module group {
       if (it.flushed < s or it.log.slice(0, s) != log.slice(0, s)) false
       else not(it.nopay.contains(s)) or version(it.data.get(ObjOf.get(log[s - 1].req))) >= s
     })
+
+  /// I15: whether m will hold what entry s of log makes of its object, once
+  /// it has applied it. A replica that lost the object when it had the
+  /// entry is not asked (4.5), and one that does not hold the entry is the
+  /// business of I3.
+  def keeps(g: Group, m: Node, log: List[Entry], s: int): bool = {
+    val it = replicas.get((m, g))
+    val o = ObjOf.get(log[s - 1].req)
+    if (it.log.length() < s or it.log.slice(0, s) != log.slice(0, s)) true
+    else or {
+      not(Partial.contains(log[s - 1].req)),
+      not(it.nopay.contains(s)) and wholeBefore(it, o, s),
+      lostSince(it, o, s),
+    }
+  }
 
   /// G4. Below the minimum of 3.5 nothing is committed.
   action commit(p: Node, g: Group): bool = {
@@ -611,7 +698,9 @@ module group {
               { ...ghost,
                 committed: if (grows) ghost.committed.set(g, now) else ghost.committed,
                 forked: ghost.forked or not(agree),
-                fewest: fresh.fold(ghost.fewest, (x, s) => least(x, holders(g, now, s).size())) }),
+                fewest: fresh.fold(ghost.fewest, (x, s) => least(x, holders(g, now, s).size())),
+                short: ghost.short or
+                  fresh.exists(s => others.union(Set(p)).exists(m => not(keeps(g, m, now, s)))) }),
     }
   }
 
@@ -629,7 +718,8 @@ module group {
   /// 3.5. Only a primary that serves knows the commit point of the group.
   /// One that is still starting may have less committed than the primary
   /// before it had, so the learner has to hold its whole log. A learner
-  /// that is being backfilled is not proposed (4.1).
+  /// that is being backfilled is not proposed (4.1): the primary has its
+  /// word for it, in the acknowledgement.
   action propose(p: Node, g: Group, l: Node): bool = {
     val me = replicas.get((p, g))
     val c = cfgOf(p, g)
@@ -640,7 +730,7 @@ module group {
       c.learners.contains(l),
       not(me.proposed.contains(l)),
       me.acked.get(l) >= upTo or flaw("propose-behind"),
-      replicas.get((l, g)).unscanned == Set() or flaw("promote-scanning"),
+      me.explicit.contains(l) or flaw("promote-scanning"),
       becomes(maps, seen, nodes,
               replicas.set((p, g), { ...me, proposed: me.proposed.union(Set(l)) }),
               { ...net, promotes: net.promotes.union(Set(ask)) },
@@ -758,6 +848,7 @@ module group {
               }),
               { ...net, acks: net.acks.union(Set({
                   group: s.group, epoch: s.epoch, from: s.to, end: s.base,
+                  explicit: Objs == Set(),
                 })) },
               { ...ghost, adopted: ghost.adopted.union(Set((s.to, s.group))) }),
     }
@@ -772,7 +863,7 @@ module group {
       me.data.get(o) != [],
       stores(n, g, {
         ...me,
-        data: me.data.set(o, [-1].concat(me.data.get(o))),
+        data: me.data.set(o, [-(me.log.length() + 1)].concat(me.data.get(o))),
         missing: me.missing.union(Set(o)),
       }),
     }
@@ -841,7 +932,7 @@ module group {
 
   action hear(m: Node, g: Group): bool = {
     nondet k = net.acks
-      .filter(k => k.from == m and k.group == g and k.epoch == cfgNow(g).epoch)
+      .filter(k => k.from == m and k.group == g and k.epoch == cfgNow(g).epoch and news(k))
       .oneOf()
     acknowledged(k)
   }
@@ -866,12 +957,12 @@ module group {
         data: Objs.mapBy(o => []), missing: Set(), unscanned: Set(),
         commit: 0, matched: 0,
         phase: if (k._1 == InitPrimary) "starting" else "none",
-        acked: Nodes.mapBy(m => 0), proposed: Set(),
+        acked: Nodes.mapBy(m => 0), explicit: Set(), proposed: Set(),
       }),
       net' = { appends: Set(), acks: Set(), promotes: Set(), starts: Set() },
       ghost' = {
         committed: Groups.mapBy(g => []), forked: false, fewest: Nodes.size(),
-        replied: Set(), expired: Set(), adopted: Set(),
+        replied: Set(), expired: Set(), adopted: Set(), short: false,
       },
     }
   }
@@ -1069,6 +1160,11 @@ module group {
   /// G6.
   invariant repliedIsCommitted =
     ghost.replied.forall(k => ghost.committed.get(k._1).select(x => x.req == k._2).length() == 1)
+
+  /// I15: when a change to part of an object is committed, every replica
+  /// that counted for it holds the object whole, or lost it since it took
+  /// the change.
+  invariant partsMeetWholes = not(ghost.short)
 
   /// I13: a group does not wait for a node that is down while another is
   /// in sync.

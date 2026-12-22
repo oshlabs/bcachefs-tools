@@ -38,19 +38,26 @@ here first. Rule and invariant numbers are the protocol's.
   or fetched it. The list that stands for a log keeps the entries a
   replica no longer holds, since the invariants are about whole logs, but
   no rule reads them.
+- **What a replica is missing** only the replica knows. It does not take
+  an entry that changes part of an object it does not hold whole, unless
+  the entry is committed (G9), and its acknowledgement says whether it
+  knows what it is missing (4.1).
 - **Clients** are not modelled. Any request may reach a primary at any
   time, again and again, until some replica trims its entry: by then its
   client has given up (3.7). A primary knows the requests of the entries
   it holds.
 - **What no node knows** is kept beside the state: the longest log prefix
   any primary committed, how many nodes held each entry when it was
-  committed, the requests that were answered, and those whose clients
-  have given up. The invariants compare the nodes with it.
+  committed, the requests that were answered, those whose clients have
+  given up, and whether a change to part of an object was committed with a
+  replica that would not hold the object whole. The invariants compare the
+  nodes with it.
 
 Not modelled: the operator's overrides (3.5, 2.5), splitting a group (6),
-the voters of the authority (2.5), deleting an object, and anything about
-progress. The models check safety only. The lease model follows a node
-until it is marked down, not beyond.
+the voters of the authority (2.5), deleting an object, preconditions and
+the entries of refused operations (3.3), and anything about progress. The
+models check safety only. The lease model follows a node until it is
+marked down, not beyond.
 
 ## Invariants
 
@@ -70,6 +77,7 @@ until it is marked down, not beyond.
 | I13 | `inSyncAreUp` | An in-sync set of more than one member holds no node the map says is down. |
 | I14 | `inSyncAreFilled` | No in-sync member is being backfilled. |
 | G6 | `repliedIsCommitted` | An answered request is committed. |
+| I15 | `partsMeetWholes` | When a change to part of an object is committed, every replica that counted for it holds the object whole, or lost it since it took the change. |
 | Claim A | `downHasNoLease`, in `lease.qnt` | A node the map says is down holds no lease. |
 
 I5 is linearizability, which these models do not state as such. Its parts
@@ -83,14 +91,16 @@ A model that holds proves little if its invariants could not fail. Each
 name below, put in `Flaws`, switches one rule off, and `check.sh all`
 expects the simulator to find a run that breaks an invariant. The last
 column says which it finds. Most flaws are tried in the bound `three`;
-`unflushed` and `resume` in `two`, the three about fetching in `grow`,
-and those about trimming and backfill in `fill`, where the simulator
-reaches them far sooner.
+`unflushed` and `resume` in `two`, the three about fetching and the two
+of G9 in `grow`, and those about trimming and backfill in `fill`, where
+the simulator reaches them far sooner.
 
 | Flaw | The rule it switches off | Breaks |
 |---|---|---|
 | `ack-log-end` | G3: an acknowledgement says how far the log equals the primary's, not where it ends | I3, I12 |
 | `old-epoch` | G2, G7: a replica takes appends only in the epoch it is in | I2, I3, I12 |
+| `take-short` | G9: a replica takes a change to part of an object, unless it is committed, only when it holds the object whole | I15 |
+| `write-short` | G9: so does the primary that appends it | I15 |
 | `unflushed` | G4: the commit point is durable on the primary | I3, I4, I12 |
 | `uncounted` | 3.5: a learner counts in G4 once its promotion is proposed | I3 |
 | `commit-below` | 3.5: nothing is committed below the minimum | I12 |
@@ -106,7 +116,7 @@ reaches them far sooner.
 | `stale-proposal` | 2.2: a command names the epoch it was computed against | I3, I13 |
 | `propose-early` | 3.5: a primary that is still starting proposes only a learner that holds its whole log | I3 |
 | `propose-behind` | 3.5: a learner is proposed when its log matches | I3 |
-| `strip-any` | 4.3: only applied entries travel without their payload | I12 |
+| `strip-any` | 4.3: only applied entries travel without their payload | I12, I15 |
 | `apply-old` | G5: an entry older than an object's data is not applied to it | I8 |
 | `fetch-old` | 4.1: a fetched copy is not older than the log here | I8 |
 | `fetch-missing` | I9 | I8 |
@@ -132,7 +142,7 @@ Each breaks claim A.
 
     npm ci
     ./check.sh          # about two minutes on 32 cores
-    ./check.sh all      # every flaw, and Apalache: about half an hour
+    ./check.sh all      # every flaw, and Apalache: about an hour
 
 Apalache needs the `java` on the path to be Java 17 or later; `JAVA_HOME`
 is not looked at. Quint fetches Apalache and its own simulator into
