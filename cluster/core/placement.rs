@@ -153,10 +153,12 @@ pub fn targets(map: &Map) -> BTreeMap<GroupId, Target> {
         targets.values_mut().for_each(|t| pool.fill(t));
         pool.even(&mut targets);
 
-        // A group that no store can be named for stays where it is.
+        // A group that no store can be named for stays where it is, as far
+        // as the stores there have disks for it.
         for (id, g) in groups() {
             if targets[id].is_empty() {
-                targets.insert(*id, g.target.clone());
+                let disks = |(n, copies): (&NodeId, &u8)| (*n, (*copies).min(map.nodes()[n].about.max_copies.max(1)));
+                targets.insert(*id, g.target.iter().map(disks).collect());
             }
         }
         all.append(&mut targets);
@@ -256,11 +258,12 @@ mod tests {
             id
         }
 
-        /// A pool whose groups each have all their copies on the first
-        /// store, and are then placed.
+        /// A pool whose groups each have their copies on the first store,
+        /// as many as it has disks for, and are then placed.
         fn pool(&mut self, copies: u8, apart: Apart, groups: usize) -> PoolId {
             let (name, policy) = (alloc::format!("pool{}", self.map.pools().len()), Policy { copies, min: 1, apart });
-            let group = (BTreeMap::from([(NodeId(1), copies)]), NodeId(1));
+            let disks = self.map.nodes()[&NodeId(1)].about.max_copies.max(1);
+            let group = (BTreeMap::from([(NodeId(1), copies.min(disks))]), NodeId(1));
             self.change(Change::CreatePool { name, policy, groups: alloc::vec![group; groups] });
             self.place();
             *self.map.pools().keys().next_back().unwrap()
@@ -405,6 +408,11 @@ mod tests {
         b.change(Change::State { node: NodeId(2), state: StoreState::Draining });
         assert_eq!(b.place(), 0);
         assert_eq!(b.loads(pool), [1, 2]);
+
+        // As far as their stores have disks for them
+        b.change(Change::Describe { node: NodeId(2), about: about(("", 1, 1)) });
+        assert_eq!(b.place(), 0);
+        assert_eq!(b.loads(pool), [1, 1]);
     }
 
     /// A step without its group and epoch: the store, and its copies.

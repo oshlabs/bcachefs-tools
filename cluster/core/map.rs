@@ -643,6 +643,9 @@ impl Map {
                     if !replicas.keys().all(store) {
                         return Err(Refused::NewReplicas);
                     }
+                    if replicas.iter().any(|(n, copies)| *copies > self.nodes[n].about.max_copies.max(1)) {
+                        return Err(Refused::TooManyCopies);
+                    }
                 }
 
                 let pool = PoolId(self.next_pool);
@@ -725,6 +728,9 @@ impl Map {
                 if *copies == 0 {
                     return Err(Refused::NoCopy);
                 }
+                if *copies > self.nodes[node].about.max_copies.max(1) {
+                    return Err(Refused::TooManyCopies);
+                }
                 if g.replicas.len() > self.pools[&group.pool].policy.copies as usize {
                     return Err(Refused::TooMany);
                 }
@@ -781,6 +787,9 @@ impl Map {
                 }
                 if !target.keys().all(|n| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store)) {
                     return Err(Refused::NoNode);
+                }
+                if target.iter().any(|(n, copies)| *copies > self.nodes[n].about.max_copies.max(1)) {
+                    return Err(Refused::TooManyCopies);
                 }
                 if g.target == *target {
                     return Err(Refused::Done);
@@ -1275,6 +1284,21 @@ mod tests {
         assert_eq!(b.one(Change::Name { group: g(0), epoch: released, node: n(2) }), Ok(()));
         assert_eq!(b.group(0).named, Named { node: n(2), incarnation: Incarnation(1) });
         assert_eq!((b.group(0).primary(), b.group(0).released), (Some(n(2)), None));
+    }
+
+    #[test]
+    fn a_store_is_asked_for_no_more_copies_than_it_has_disks_for() {
+        let mut b = Bench::new(2);
+        let policy = Policy { copies: 4, min: 1, apart: Apart::Host };
+        let groups = vec![(BTreeMap::from([(n(1), 4)]), n(1))];
+        assert_eq!(b.one(Change::CreatePool { name: "data".into(), policy, groups }), Err(Refused::TooManyCopies));
+
+        b.pool(4, &[(&[(1, 3)], 1)]);
+        let learner = Change::AddLearner { group: g(0), epoch: b.at(0), node: n(2), copies: 4 };
+        assert_eq!(b.one(learner), Err(Refused::TooManyCopies));
+        let target = |copies: u8| Change::Target { group: g(0), target: [(n(1), 3), (n(2), copies)].into() };
+        assert_eq!(b.one(target(4)), Err(Refused::TooManyCopies));
+        assert_eq!(b.one(target(1)), Ok(()));
     }
 
     #[test]
