@@ -16,7 +16,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::ids::{GroupId, NodeId};
-use crate::map::{Apart, Kind, Map, Node, Policy, StoreState};
+use crate::map::{Apart, Change, Group, Kind, Map, Node, Policy, Replica, Role, StoreState};
 use crate::voters::rack;
 
 /// The copies that each store keeps of a group.
@@ -164,11 +164,60 @@ pub fn targets(map: &Map) -> BTreeMap<GroupId, Target> {
     all
 }
 
+/// Whether @change is to what targets() goes by.
+pub fn touches(change: &Change) -> bool {
+    use Change::*;
+    matches!(change, Up { .. } | State { .. } | Describe { .. } | Remove { .. } | CreatePool { .. } | Target { .. })
+}
+
+/// Whether @g has a primary to fill a learner from: one that is up.
+pub fn led(map: &Map, g: &Group) -> bool {
+    g.primary().is_some_and(|p| map.nodes()[&p].up)
+}
+
+/// The leader's next step for @group towards its target (protocol.md, 5):
+/// a learner for a store that the target names, once the store is up and
+/// @fills no more groups than it is to, and the group is led; and what the
+/// target does not name goes when the copies in sync allow (I11). Between
+/// the two the primary fills the learner and asks for its promotion, and a
+/// store that is to keep more copies makes them and says so. Those are not
+/// the leader's, and neither is it the leader that takes a group from a
+/// primary that is to go.
+pub fn step(map: &Map, group: GroupId, fills: impl Fn(NodeId) -> bool) -> Option<Change> {
+    let g = &map.groups()[&group];
+    let (epoch, wanted) = (g.epoch, map.pools()[&group.pool].policy.copies as u32);
+
+    // It holds a place that a learner of the target may need
+    let stray = |(n, r): &(&NodeId, &Replica)| r.role == Role::Learner && !g.target.contains_key(n);
+    if let Some((node, _)) = g.replicas.iter().find(stray) {
+        return Some(Change::RemoveReplica { group, epoch, node: *node });
+    }
+    let new = |(n, _): &(&NodeId, &u8)| !g.replicas.contains_key(n) && map.nodes()[n].up && fills(**n);
+    if g.replicas.len() as u32 <= wanted
+        && led(map, g)
+        && let Some((node, copies)) = g.target.iter().find(new)
+    {
+        return Some(Change::AddLearner { group, epoch, node: *node, copies: *copies });
+    }
+
+    let spare = g.copies().saturating_sub(wanted);
+    g.replicas.iter().find_map(|(node, r)| {
+        let (node, to) = (*node, on(&g.target, *node) as u8);
+        let gives = if r.role == Role::InSync { r.copies.saturating_sub(to) as u32 } else { 0 };
+        match to {
+            _ if r.copies <= to || gives > spare => None,
+            0 if g.primary() == Some(node) => None,
+            0 => Some(Change::RemoveReplica { group, epoch, node }),
+            _ => Some(Change::SetCopies { group, epoch, node, copies: to }),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ids::{Epoch, PoolId, Uuid};
-    use crate::map::{About, Change, Settings};
+    use crate::map::{About, Settings};
     use crate::rand::Rng;
 
     /// A store: its rack, its capacity and the copies it has disks for.
@@ -194,8 +243,9 @@ mod tests {
         }
 
         fn change(&mut self, change: Change) {
-            let epoch = Epoch(self.map.epoch().0 + 1);
-            assert_eq!(self.map.apply(epoch, &[change]).results, [Ok(())]);
+            let (epoch, before) = (Epoch(self.map.epoch().0 + 1), targets(&self.map));
+            assert_eq!(self.map.apply(epoch, core::slice::from_ref(&change)).results, [Ok(())]);
+            assert!(touches(&change) || targets(&self.map) == before, "{change:?} is not said to touch the targets");
         }
 
         fn join(&mut self, store: Store) -> NodeId {
@@ -292,6 +342,21 @@ mod tests {
         b.change(Change::Up { node: NodeId(5) });
         let pool = b.pool(2, Apart::Host, 32);
         assert_eq!(b.loads(pool), [32, 16, 8, 8, 0]);
+
+        b.change(Change::Describe { node: NodeId(3), about: about(("", 4, 1)) });
+        b.place();
+        assert_eq!(b.loads(pool), [23, 12, 23, 6, 0]);
+
+        // A store that kept nothing had a share all the same
+        let mut b = Bench::new(&[("", 1, 2), ("", 4, 2), ("", 1, 1)]);
+        let policy = Policy { copies: 2, min: 1, apart: Apart::Disk };
+        let groups = alloc::vec![(BTreeMap::from([(NodeId(1), 1), (NodeId(2), 1)]), NodeId(1))];
+        b.change(Change::CreatePool { name: "pool".into(), policy, groups });
+        assert_eq!(b.place(), 0);
+        b.change(Change::Down { node: NodeId(3), primaries: BTreeMap::new() });
+        b.change(Change::Remove { node: NodeId(3) });
+        assert_eq!(b.place(), 1);
+        assert_eq!(b.loads(PoolId(1)), [0, 2]);
     }
 
     #[test]
@@ -340,6 +405,125 @@ mod tests {
         b.change(Change::State { node: NodeId(2), state: StoreState::Draining });
         assert_eq!(b.place(), 0);
         assert_eq!(b.loads(pool), [1, 2]);
+    }
+
+    /// A step without its group and epoch: the store, and its copies.
+    #[derive(PartialEq, Eq, Debug)]
+    enum Step {
+        Learner(u32, u8),
+        Fewer(u32, u8),
+        Gone(u32),
+    }
+    use Step::*;
+
+    fn brief(step: &Change) -> Step {
+        match step {
+            Change::AddLearner { node, copies, .. } => Learner(node.0, *copies),
+            Change::SetCopies { node, copies, .. } => Fewer(node.0, *copies),
+            Change::RemoveReplica { node, .. } => Gone(node.0),
+            other => panic!("{other:?} is no step of the leader's"),
+        }
+    }
+
+    impl Bench {
+        /// A pool of one group, on @replicas with the first its primary,
+        /// that is to go to @target.
+        fn group(&mut self, copies: u8, replicas: &[(u32, u8)], target: &[(u32, u8)]) -> GroupId {
+            let name = alloc::format!("pool{}", self.map.pools().len());
+            let policy = Policy { copies, min: 1, apart: Apart::Disk };
+            let stores = |of: &[(u32, u8)]| of.iter().map(|(id, copies)| (NodeId(*id), *copies)).collect::<Target>();
+            let groups = alloc::vec![(stores(replicas), NodeId(replicas[0].0))];
+            self.change(Change::CreatePool { name, policy, groups });
+            let group = *self.map.groups().keys().next_back().unwrap();
+            self.change(Change::Target { group, target: stores(target) });
+            group
+        }
+
+        /// The leader's step for @group, taken.
+        fn step(&mut self, group: GroupId) -> Option<Step> {
+            let step = step(&self.map, group, |_| true)?;
+            self.change(step.clone());
+            Some(brief(&step))
+        }
+
+        fn promote(&mut self, group: GroupId, node: u32) {
+            let epoch = self.map.groups()[&group].epoch;
+            self.change(Change::Promote { group, epoch, node: NodeId(node) });
+        }
+    }
+
+    #[test]
+    fn a_group_goes_to_its_target_by_steps_that_keep_its_copies() {
+        let mut b = Bench::new(&[("", 1, 3); 4]);
+        let group = b.group(3, &[(1, 3)], &[(1, 1), (2, 1), (3, 1)]);
+        let look = |b: &Bench, fills: fn(NodeId) -> bool| step(&b.map, group, fills).as_ref().map(brief);
+
+        // A store that fills what it is to, or that is down, gets no learner
+        assert_eq!(look(&b, |_| false), None);
+        assert_eq!(look(&b, |store| store != NodeId(2)), Some(Learner(3, 1)));
+        b.change(Change::Down { node: NodeId(2), primaries: BTreeMap::new() });
+        assert_eq!(look(&b, |_| true), Some(Learner(3, 1)));
+        b.change(Change::Up { node: NodeId(2) });
+        // Nor does a group that nobody leads: there is nobody to fill one
+        b.change(Change::Down { node: NodeId(1), primaries: BTreeMap::new() });
+        assert_eq!(look(&b, |_| true), None);
+        b.change(Change::Up { node: NodeId(1) });
+
+        assert_eq!(b.step(group), Some(Learner(2, 1)));
+        assert_eq!(b.step(group), Some(Learner(3, 1)));
+        // The copies that the first store is to give are in sync elsewhere
+        // before it gives them
+        assert_eq!(b.step(group), None);
+        b.promote(group, 2);
+        assert_eq!(b.step(group), None);
+        b.promote(group, 3);
+        assert!(!b.map.groups()[&group].placed());
+        assert_eq!(b.step(group), Some(Fewer(1, 1)));
+        assert_eq!(b.step(group), None);
+        assert!(b.map.groups()[&group].placed());
+
+        // A learner has no copy that counts: it can keep fewer at once
+        let group = b.group(2, &[(1, 1), (2, 2)], &[(1, 1), (2, 1)]);
+        b.change(Change::Down { node: NodeId(2), primaries: BTreeMap::new() });
+        assert_eq!(b.step(group), Some(Fewer(2, 1)));
+        assert_eq!(b.step(group), None);
+        assert!(!b.map.groups()[&group].placed());
+    }
+
+    #[test]
+    fn what_the_target_does_not_name_goes_when_the_group_can_spare_it() {
+        let mut b = Bench::new(&[("", 1, 1); 4]);
+        let group = b.group(2, &[(1, 1), (2, 1)], &[(3, 1), (4, 1)]);
+        let epoch = |b: &Bench| b.map.groups()[&group].epoch;
+
+        // A group has one replica more than its pool wants, and no more
+        assert_eq!(b.step(group), Some(Learner(3, 1)));
+        assert_eq!(b.step(group), None);
+        b.promote(group, 3);
+        assert_eq!(b.step(group), Some(Gone(2)));
+        assert_eq!(b.step(group), Some(Learner(4, 1)));
+        b.promote(group, 4);
+        // The primary goes when it has let go
+        assert_eq!(b.step(group), None);
+        b.change(Change::Release { group, epoch: epoch(&b) });
+        assert_eq!(b.step(group), Some(Gone(1)));
+        b.change(Change::Name { group, epoch: epoch(&b), node: NodeId(3) });
+        assert_eq!(b.step(group), None);
+        assert!(b.map.groups()[&group].placed());
+
+        // A learner that the target does not name goes first: it holds a
+        // place
+        let group = b.group(2, &[(1, 1), (2, 1)], &[(1, 1), (3, 1)]);
+        b.change(Change::Down { node: NodeId(2), primaries: BTreeMap::new() });
+        assert_eq!(b.step(group), Some(Gone(2)));
+        assert_eq!(b.step(group), Some(Learner(3, 1)));
+        b.change(Change::Up { node: NodeId(2) });
+
+        // I11: where the target has fewer copies than the pool wants, the
+        // group keeps what it has beyond the target
+        let group = b.group(3, &[(1, 1), (2, 1), (3, 1)], &[(1, 1), (2, 1)]);
+        assert_eq!(b.step(group), None);
+        assert!(!b.map.groups()[&group].placed());
     }
 
     #[test]

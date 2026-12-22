@@ -202,6 +202,14 @@ impl Group {
         self.replicas.values().filter(|r| r.role == Role::InSync).map(|r| r.copies as u32).sum()
     }
 
+    /// Whether the group is where placement is taking it.
+    pub fn placed(&self) -> bool {
+        let there = |(n, copies): (&NodeId, &u8)| {
+            self.replicas.get(n) == Some(&Replica { role: Role::InSync, copies: *copies })
+        };
+        self.replicas.len() == self.target.len() && self.target.iter().all(there)
+    }
+
     /// @want as the primary, if it is in sync.
     fn pick(&self, nodes: &BTreeMap<NodeId, Node>, want: Option<&NodeId>) -> Option<Named> {
         let node = *want.filter(|n| self.is_in_sync(**n))?;
