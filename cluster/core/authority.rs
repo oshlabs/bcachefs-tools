@@ -1254,11 +1254,21 @@ mod tests {
 
         let me = &b.map(1).nodes()[&n(1)];
         assert!(b.a(1).raft.is_leader());
+        assert_eq!((b.a(1).id(), b.a(1).incarnation()), (n(1), me.incarnation));
         assert_eq!((me.incarnation, me.nonce, me.up, me.state), (Incarnation(1), b.a(1).nonce, true, StoreState::In));
         assert!(b.lease(1));
         // The lease runs for D from the heartbeat that was last acknowledged
         let lease = b.a(1).lease;
         assert!(lease > b.now + ms(2800) && lease <= b.now + ms(4000));
+        assert!(b.a(1).holds_lease(before(lease, Duration::from_nanos(1))) && !b.a(1).holds_lease(lease));
+    }
+
+    #[test]
+    fn a_leader_hears_itself_without_the_network() {
+        let mut b = Bench::with(Settings::default(), 16);
+        b.cut.insert(n(1));
+        b.run(12_000);
+        assert!(b.lease(1) && b.map(1).nodes()[&n(1)].up);
     }
 
     #[test]
@@ -1357,6 +1367,29 @@ mod tests {
     }
 
     #[test]
+    fn the_heartbeats_that_wait_for_a_round_are_the_last_few() {
+        let mut b = Bench::new(3);
+        let ago = |nanos: u64| before(b.now, Duration::from_nanos(nanos));
+        let sent: Vec<Instant> = (1..=BEATS as u64 + 2).rev().map(ago).collect();
+        for at in &sent {
+            let beat = b.beat(2, *at);
+            b.inject(2, 1, beat);
+        }
+        let waiting: Vec<Instant> = b.lead().nodes[&n(2)].beats.iter().map(|beat| beat.sent).collect();
+        assert_eq!(waiting, sent[2..]);
+    }
+
+    #[test]
+    fn a_new_leader_acknowledges_once_its_first_entry_is_applied() {
+        let mut b = Bench::new(3);
+        b.crash(1);
+        b.run(4500);
+        // Nothing has followed the entry that the leader began with
+        assert_eq!(b.a(b.leader()).raft.snap().index, b.lead().from);
+        assert!(b.lease(2) && b.lease(3));
+    }
+
+    #[test]
     fn a_lease_is_held_once_the_epoch_of_its_acknowledgement_is_applied() {
         let mut b = Bench::new(3);
         b.park = Some(from(2));
@@ -1372,6 +1405,26 @@ mod tests {
         assert_eq!(b.ask(1, vec![Change::Describe { node: n(1), about: about("renamed") }]), [Ok(())]);
         assert!(b.map(2).epoch() >= epoch);
         assert_eq!(b.a(2).lease, sent + ms(4000));
+    }
+
+    #[test]
+    fn the_lease_that_waits_for_an_epoch_is_the_longest_that_came_with_one() {
+        let mut b = Bench::new(3);
+        b.park = Some(from(2));
+        b.run(4100);
+        assert!(!b.lease(2) && b.led().nodes()[&n(2)].up);
+
+        let (incarnation, nonce, now) = (b.a(2).own.incarnation, b.a(2).nonce, b.now);
+        let next = Epoch(b.map(2).epoch().0 + 1);
+        let ack = |ago: u64, epoch: Epoch| Message::Ack { incarnation, nonce, epoch, sent: before(now, ms(ago)) };
+        // The last is as long as the one before it, and waits for more
+        for m in [ack(300, next), ack(500, next), ack(100, next), ack(100, Epoch(next.0 + 1))] {
+            b.inject(1, 2, m);
+        }
+        assert!(!b.lease(2));
+
+        b.request(1, vec![Change::Describe { node: n(1), about: about("renamed") }]);
+        assert_eq!((b.map(2).epoch(), b.a(2).lease), (next, before(now, ms(100)) + ms(4000)));
     }
 
     #[test]
