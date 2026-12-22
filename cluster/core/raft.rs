@@ -21,6 +21,9 @@
 //!   from electing one.
 //! - A leader starts no change of the voters before an entry of its own term
 //!   has committed: the fix to single-server changes.
+//! - A node whose log holds a change of the voters that has not committed
+//!   stands for election, voter or not: it may be the only node that holds
+//!   the change (may_stand()).
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
@@ -121,6 +124,32 @@ struct Peer {
     snapshot_at: Option<Instant>,
 }
 
+struct Lead {
+    peers:     BTreeMap<NodeId, Peer>,
+    /// The first entry of this term: once it has committed, so has all
+    /// that this leader inherited.
+    first:     Index,
+    round:     u64,
+    confirmed: u64,
+}
+
+impl Lead {
+    /// How far most of @voters have come: this node as far as @own, and a
+    /// peer as far as @of says of it.
+    fn reached<T: Ord + Copy + Default>(
+        &self,
+        voters: &BTreeSet<NodeId>,
+        id: NodeId,
+        own: T,
+        of: impl Fn(&Peer) -> T,
+    ) -> T {
+        let peer = |n: &NodeId| if *n == id { own } else { self.peers.get(n).map_or(T::default(), &of) };
+        let mut all: Vec<T> = voters.iter().map(peer).collect();
+        all.sort_by(|a, b| b.cmp(a));
+        all.get(voters.len() / 2).copied().unwrap_or_default()
+    }
+}
+
 enum Role {
     Follower,
     PreCandidate(BTreeSet<NodeId>),
@@ -129,14 +158,7 @@ enum Role {
     /// that led, crashed and forgot the term would vote for another leader of
     /// it.
     Candidate { votes: BTreeSet<NodeId>, persist: Option<u64> },
-    Leader {
-        peers:     BTreeMap<NodeId, Peer>,
-        /// The first entry of this term: once it has committed, so has all
-        /// that this leader inherited.
-        first:     Index,
-        round:     u64,
-        confirmed: u64,
-    },
+    Leader(Lead),
 }
 
 /// A snapshot for the caller to install.
@@ -262,7 +284,7 @@ impl Raft {
     }
 
     pub fn is_leader(&self) -> bool {
-        matches!(self.role, Role::Leader { .. })
+        self.leading().is_some()
     }
 
     /// The leader of this term, if this node knows it.
@@ -303,34 +325,32 @@ impl Raft {
     /// A leader's first entry of its term. When that is applied, so is all
     /// that the leader inherited.
     pub fn led_from(&self) -> Option<Index> {
-        match &self.role {
-            Role::Leader { first, .. } => Some(*first),
-            _ => None,
-        }
+        self.leading().map(|l| l.first)
     }
 
     /// A leader's last round, and the last one a quorum answered.
     pub fn rounds(&self) -> Option<(u64, u64)> {
-        match &self.role {
-            Role::Leader { round, confirmed, .. } => Some((*round, *confirmed)),
-            _ => None,
-        }
+        self.leading().map(|l| (l.round, l.confirmed))
     }
 
     /// As a leader knows a peer: how far its log matches, and when it last
     /// answered.
     pub fn peer(&self, n: NodeId) -> Option<(Index, Instant)> {
-        match &self.role {
-            Role::Leader { peers, .. } => peers.get(&n).map(|p| (p.matched, p.heard)),
-            _ => None,
-        }
+        self.leading()?.peers.get(&n).map(|p| (p.matched, p.heard))
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        match self.role {
-            Role::Leader { .. }      => Some(self.heartbeat_at),
-            _ if self.may_stand()    => Some(self.election_at),
-            _                        => None,
+        if self.is_leader() {
+            Some(self.heartbeat_at)
+        } else {
+            self.may_stand().then_some(self.election_at)
+        }
+    }
+
+    fn leading(&self) -> Option<&Lead> {
+        match &self.role {
+            Role::Leader(l) => Some(l),
+            _               => None,
         }
     }
 
@@ -487,8 +507,8 @@ impl Raft {
                     return self.follow(now, term, io);
                 }
                 let last = self.last();
-                let Role::Leader { peers, .. } = &mut self.role else { return };
-                let Some(p) = peers.get_mut(&from) else { return };
+                let Role::Leader(l) = &mut self.role else { return };
+                let Some(p) = l.peers.get_mut(&from) else { return };
                 if term != self.hard.term {
                     return;
                 }
@@ -531,15 +551,12 @@ impl Raft {
     }
 
     pub fn tick(&mut self, now: Instant, io: &mut Io, out: &mut Out) {
-        if let Role::Leader { peers, .. } = &self.role {
+        if let Role::Leader(l) = &self.role {
             if now < self.heartbeat_at {
                 return;
             }
-            let mut heard: Vec<Instant> = self.voters.iter()
-                .map(|v| if *v == self.cfg.id { now } else { peers.get(v).map_or(Instant::default(), |p| p.heard) })
-                .collect();
-            heard.sort_by(|a, b| b.cmp(a));
-            if heard.get(self.quorum() - 1).is_none_or(|at| now - *at >= self.cfg.election) {
+            let heard = l.reached(&self.voters, self.cfg.id, now, |p| p.heard);
+            if now - heard >= self.cfg.election {
                 self.role = Role::Follower;
                 self.leader = None;
                 self.reset_election(now);
@@ -575,7 +592,8 @@ impl Raft {
     }
 
     fn lead(&mut self, now: Instant, io: &mut Io, out: &mut Out) {
-        self.role = Role::Leader { peers: BTreeMap::new(), first: Index(self.last().0 + 1), round: 0, confirmed: 0 };
+        let first = Index(self.last().0 + 1);
+        self.role = Role::Leader(Lead { peers: BTreeMap::new(), first, round: 0, confirmed: 0 });
         self.leader = Some(self.cfg.id);
         self.sync_peers(now);
         self.append_own(Body::Noop, io);
@@ -585,11 +603,11 @@ impl Raft {
     /// A leader's peers are the voters and the learners, as they now are.
     fn sync_peers(&mut self, now: Instant) {
         let next = Index(self.last().0 + 1);
-        let Role::Leader { peers, .. } = &mut self.role else { return };
+        let Role::Leader(l) = &mut self.role else { return };
         let want: BTreeSet<NodeId> = self.voters.union(&self.learners).copied().filter(|n| *n != self.cfg.id).collect();
-        peers.retain(|n, _| want.contains(n));
+        l.peers.retain(|n, _| want.contains(n));
         for n in want {
-            peers.entry(n).or_insert(Peer { next, matched: Index(0), round: 0, heard: now, snapshot_at: None });
+            l.peers.entry(n).or_insert(Peer { next, matched: Index(0), round: 0, heard: now, snapshot_at: None });
         }
     }
 
@@ -631,8 +649,8 @@ impl Raft {
         io: &mut Io,
         out: &mut Out,
     ) -> Option<Index> {
-        let Role::Leader { first, .. } = &self.role else { return None };
-        if self.commit < *first || !self.voters_settled() {
+        let l = self.leading()?;
+        if self.commit < l.first || !self.voters_settled() {
             return None;
         }
         if voters.is_empty() || voters.symmetric_difference(&self.voters).count() != 1 {
@@ -647,34 +665,33 @@ impl Raft {
     /// A new round, to every peer. A quorum's answers to it show that this
     /// node still led when it began (protocol.md, L2).
     pub fn start_round(&mut self, now: Instant, io: &mut Io, out: &mut Out) -> Option<u64> {
-        let Role::Leader { round, .. } = &mut self.role else { return None };
-        *round += 1;
-        let round = *round;
+        let Role::Leader(l) = &mut self.role else { return None };
+        l.round += 1;
+        let round = l.round;
         self.heartbeat_at = now + self.cfg.heartbeat;
         self.replicate_all(now, io, out);
         self.advance(now, io, out);
         Some(round)
     }
 
-    fn replicate_all(&mut self, now: Instant, io: &mut Io, out: &mut Out) {
-        let Role::Leader { peers, .. } = &self.role else { return };
-        for to in peers.keys().copied().collect::<Vec<_>>() {
-            self.replicate(now, to, io, out);
+    fn replicate_all(&self, now: Instant, io: &mut Io, out: &mut Out) {
+        let Some(l) = self.leading() else { return };
+        for to in l.peers.keys() {
+            self.replicate(now, *to, io, out);
         }
     }
 
     /// True if the log still holds what @to is to be sent next.
     fn serves(&self, to: NodeId) -> bool {
-        let Role::Leader { peers, .. } = &self.role else { return false };
-        peers.get(&to).is_some_and(|p| p.next >= self.first && self.term_of(Index(p.next.0 - 1)).is_some())
+        let Some(p) = self.leading().and_then(|l| l.peers.get(&to)) else { return false };
+        p.next >= self.first && self.term_of(Index(p.next.0 - 1)).is_some()
     }
 
-    fn replicate(&mut self, now: Instant, to: NodeId, io: &mut Io, out: &mut Out) {
-        let serves = self.serves(to);
-        let Role::Leader { peers, round, .. } = &self.role else { return };
-        let Some(p) = peers.get(&to) else { return };
-        let (term, commit, round) = (self.hard.term, self.commit, *round);
-        let m = if serves {
+    fn replicate(&self, now: Instant, to: NodeId, io: &mut Io, out: &mut Out) {
+        let Some(l) = self.leading() else { return };
+        let Some(p) = l.peers.get(&to) else { return };
+        let (term, commit, round) = (self.hard.term, self.commit, l.round);
+        let m = if self.serves(to) {
             let prev = Index(p.next.0 - 1);
             let prev_term = self.term_of(prev).expect("serves() saw it");
             let from = (p.next.0 - self.first.0) as usize;
@@ -694,12 +711,12 @@ impl Raft {
     /// The caller's snapshot of what it has applied, for a peer that
     /// want_snapshot named.
     pub fn send_snapshot(&mut self, now: Instant, to: NodeId, data: Bytes, io: &mut Io) {
-        let Role::Leader { peers, round, .. } = &mut self.role else { return };
-        let Some(p) = peers.get_mut(&to) else { return };
+        let Role::Leader(l) = &mut self.role else { return };
+        let Some(p) = l.peers.get_mut(&to) else { return };
         p.snapshot_at = Some(now);
         let m = Message::Snapshot {
             term: self.hard.term, index: self.snap.index, snap_term: self.snap.term,
-            voters: self.snap.voters.clone(), data, round: *round,
+            voters: self.snap.voters.clone(), data, round: l.round,
         };
         self.send(io, to, m);
     }
@@ -707,31 +724,22 @@ impl Raft {
     /// What a leader can conclude from its peers: how far the log is
     /// committed, and which round a quorum has answered.
     fn advance(&mut self, now: Instant, io: &mut Io, out: &mut Out) {
-        let quorum = self.quorum();
-        let Role::Leader { peers, round, confirmed, .. } = &mut self.role else { return };
-        let of = |own: u64, f: &dyn Fn(&Peer) -> u64| {
-            let mut v: Vec<u64> = self.voters.iter()
-                .map(|n| if *n == self.cfg.id { own } else { peers.get(n).map_or(0, f) })
-                .collect();
-            v.sort_by(|a, b| b.cmp(a));
-            v.get(quorum - 1).copied().unwrap_or(0)
-        };
-        let matched = Index(of(self.durable.0, &|p| p.matched.0));
-        *confirmed = (*confirmed).max(of(*round, &|p| p.round));
+        let Role::Leader(l) = &mut self.role else { return };
+        let matched = Index(l.reached(&self.voters, self.cfg.id, self.durable.0, |p| p.matched.0));
+        let confirmed = l.reached(&self.voters, self.cfg.id, l.round, |p| p.round);
+        l.confirmed = l.confirmed.max(confirmed);
 
         if matched <= self.commit || self.term_of(matched) != Some(self.hard.term) {
             return;
         }
         self.commit_to(matched, out);
+        self.replicate_all(now, io, out);
         if !self.is_voter() && self.voters_settled() {
             // The change that removed this node has committed: its last act
             // as leader
-            self.replicate_all(now, io, out);
             self.role = Role::Follower;
             self.leader = None;
-            return;
         }
-        self.replicate_all(now, io, out);
     }
 
     fn commit_to(&mut self, to: Index, out: &mut Out) {
@@ -828,6 +836,8 @@ impl Raft {
         }
         ops.push(record::put(SNAP, &self.snap));
 
+        // The log is trimmed by a quarter of what it retains at a time, in
+        // one delete, and not by an entry with every one that is applied
         let keep = Index(index.0.saturating_sub(self.cfg.retain) + 1);
         if keep.0 >= self.first.0 + (self.cfg.retain / 4).max(1) {
             ops.push(RecordOp::DeleteRange(log_key(self.first), log_key(Index(keep.0 - 1))));
@@ -865,7 +875,7 @@ impl core::fmt::Debug for Raft {
             Role::Follower         => "follower",
             Role::PreCandidate(_)  => "pre-candidate",
             Role::Candidate { .. } => "candidate",
-            Role::Leader { .. }    => "leader",
+            Role::Leader(_)        => "leader",
         };
         let (voted, leader) = (self.hard.voted_for.map(|n| n.0), self.leader.map(|n| n.0));
         let voters: Vec<_> = self.voters.iter().map(|n| n.0).collect();
