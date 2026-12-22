@@ -11,12 +11,17 @@
 //! the map does not know of (doc/cluster/protocol.md, Claim A), and no group
 //! has two nodes that would act as its primary (P1).
 //!
+//! The groups have no cores yet. The driver stands in for them as far as the
+//! map shows what they do, and as if it took no time: a learner that is up is
+//! in sync as soon as its primary asks, and a store has the copies that it
+//! is to keep as soon as it says so.
+//!
 //! Then the faults end and the cluster has to settle: one leader, every node
-//! up, each group led, and whoever asks answered. Fewer than half of the
-//! voters then go for good, and the nodes that are left have to settle
-//! again, without them. So a run shows that the cluster is safe throughout,
-//! and that it is live at its quiet ends: not what stops while the faults
-//! last and goes on after them.
+//! up, each group led and where placement has it, and whoever asks answered.
+//! Fewer than half of the voters then go for good, and the nodes that are
+//! left have to settle again, without them. So a run shows that the cluster
+//! is safe throughout, and that it is live at its quiet ends: not what stops
+//! while the faults last and goes on after them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hasher};
@@ -24,12 +29,14 @@ use std::hash::{DefaultHasher, Hasher};
 use bcachefs_cluster_core::authority::{Authority, Config, Event, Fault, Results};
 use bcachefs_cluster_core::ids::{Epoch, GroupId, NodeId, Uuid};
 use bcachefs_cluster_core::io::Io;
-use bcachefs_cluster_core::map::{Apart, Change, Kind, Map, Named, Policy, Refused, Role, Settings, StoreState};
+use bcachefs_cluster_core::map::{
+    Apart, Change, Group, Kind, Map, Named, Policy, Refused, Role, Settings, StoreState,
+};
 use bcachefs_cluster_core::msg::Message;
 use bcachefs_cluster_core::raft::Term;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::time::{Duration, Instant};
-use bcachefs_cluster_core::{record, voters, wire};
+use bcachefs_cluster_core::{placement, record, voters, wire};
 
 use crate::map::{uuid, Gen};
 use crate::{map, Delay, Machine, Records, World, MS, SEC};
@@ -355,8 +362,8 @@ impl Checker {
 
     /// What holds once the faults are over: every node of the map but the
     /// @dead is up and holds its lease, under one leader and the voters that
-    /// the map asks for, and every group is led that has a node in sync
-    /// which is not dead.
+    /// the map asks for, and every group that has a node in sync which is
+    /// not dead is led, and is as near to its target as the map lets it be.
     fn settled(&self, w: &World<Node>, gone: &BTreeSet<NodeId>, dead: &BTreeSet<NodeId>) {
         let nodes: Vec<(NodeId, &Node)> = w.machines().filter(|(id, _)| !gone.contains(id)).collect();
         let leaders: Vec<NodeId> = nodes.iter().filter(|(_, n)| n.a.raft().is_leader()).map(|(id, _)| *id).collect();
@@ -385,27 +392,154 @@ impl Checker {
             };
             assert!(led, "{id:?} is not led, once it is quiet: {g:?}");
         }
+
+        let targets = placement::targets(&self.model);
+        for (id, g) in self.model.groups() {
+            let placed = targets.get(id) == Some(&g.target);
+            assert!(placed, "{id:?} is to be at {:?}, where placement has it elsewhere, once it is quiet", g.target);
+            if g.primary().is_some_and(|p| !dead.contains(&p))
+                && let Some(step) = undone(&self.model, *id, dead)
+            {
+                panic!("{id:?} is left where {step:?} would take it on, once it is quiet: {g:?}");
+            }
+        }
     }
 }
 
-/// The driver as the shells: a node that the map has and the world does
-/// not is started, from the snapshot of a member that has applied its Join.
-/// One that the map has no more is left as it is, running or not: nobody
-/// tells it, and nothing more is asked of it.
-fn grow(w: &mut World<Node>, model: &Map, drift: &mut impl FnMut() -> i64, gone: &mut BTreeSet<NodeId>) {
-    gone.extend(w.ids().filter(|id| !model.nodes().contains_key(id)));
-    for (id, n) in model.nodes() {
-        if w.ids().any(|have| have == *id) {
-            continue;
+/// A change that takes @id nearer to its target, and that the map would
+/// make: so one that the leader, the group's primary or a store has not
+/// asked for.
+fn undone(model: &Map, id: GroupId, dead: &BTreeSet<NodeId>) -> Option<Change> {
+    let g = &model.groups()[&id];
+    let (group, epoch) = (id, g.epoch);
+    let kept = |n: &NodeId| g.target.contains_key(n) && !dead.contains(n);
+
+    let mut steps = Vec::new();
+    for (node, copies) in g.target.iter().filter(|(n, _)| kept(n)) {
+        let (node, copies) = (*node, *copies);
+        match g.replicas.get(&node) {
+            None => steps.push(Change::AddLearner { group, epoch, node, copies }),
+            Some(r) => {
+                if r.role == Role::Learner {
+                    steps.push(Change::Promote { group, epoch, node });
+                }
+                if r.copies != copies {
+                    steps.push(Change::SetCopies { group, epoch, node, copies });
+                }
+            }
         }
-        let knows = |(_, m): &(NodeId, &Node)| m.a.fault().is_none() && m.a.map().nodes().contains_key(id);
-        let Some((_, member)) = w.machines().find(knows) else { continue };
-        let (snap, map) = member.a.snapshot();
-        let ops = Authority::joined(n.uuid, &snap, &map).expect("a member's snapshot, with the node that joins");
-        let mut records = Records::new();
-        record::apply(&mut records, &ops);
-        w.add(*id, records, drift());
-        w.start(*id);
+    }
+    let strays = g.replicas.keys().filter(|n| !g.target.contains_key(n));
+    steps.extend(strays.map(|node| Change::RemoveReplica { group, epoch, node: *node }));
+    if g.primary().is_some_and(|p| !kept(&p)) && g.in_sync().any(|n| kept(&n)) {
+        steps.push(Change::Release { group, epoch });
+    }
+
+    let mut map = model.clone();
+    steps.into_iter().find(|step| {
+        let next = Epoch(map.epoch().0 + 1);
+        map.apply(next, std::slice::from_ref(step)).results[0].is_ok()
+    })
+}
+
+/// The driver as the shells of the nodes, and as their stores.
+struct Shells {
+    /// Clocks within five percent of true, as rho allows, or all at the ends
+    /// of that.
+    clocks: Rng,
+    ends:   bool,
+    /// The nodes that the map has no more.
+    gone:   BTreeSet<NodeId>,
+    /// What a store has asked for its groups and has no answer to yet: the
+    /// start that asked, and the request.
+    busy:   BTreeMap<NodeId, (u64, u64)>,
+}
+
+impl Shells {
+    fn new(rng: &mut Rng) -> Shells {
+        Shells { clocks: Rng::new(rng.u64()), ends: rng.chance(1, 2), gone: BTreeSet::new(), busy: BTreeMap::new() }
+    }
+
+    fn drift(&mut self) -> i64 {
+        match self.ends {
+            true => [-50_000, 50_000][self.clocks.below(2) as usize],
+            false => self.clocks.range(0, 100_000) as i64 - 50_000,
+        }
+    }
+
+    fn alive(&self, w: &World<Node>) -> Vec<NodeId> {
+        w.ids().filter(|id| !self.gone.contains(id)).collect()
+    }
+
+    /// A node that the map has and the world does not is started, from the
+    /// snapshot of a member that has applied its Join. One that the map has
+    /// no more is left as it is, running or not: nobody tells it, and
+    /// nothing more is asked of it.
+    fn grow(&mut self, w: &mut World<Node>, model: &Map) {
+        self.gone.extend(w.ids().filter(|id| !model.nodes().contains_key(id)));
+        for (id, n) in model.nodes() {
+            if w.ids().any(|have| have == *id) {
+                continue;
+            }
+            let knows = |(_, m): &(NodeId, &Node)| m.a.fault().is_none() && m.a.map().nodes().contains_key(id);
+            let Some((_, member)) = w.machines().find(knows) else { continue };
+            let (snap, map) = member.a.snapshot();
+            let ops = Authority::joined(n.uuid, &snap, &map).expect("a member's snapshot, with the node that joins");
+            let mut records = Records::new();
+            record::apply(&mut records, &ops);
+            w.add(*id, records, self.drift());
+            w.start(*id);
+        }
+    }
+
+    /// What the stores do for their groups, one change for a group at a
+    /// time: a node that leads a group asks for a learner to be in sync
+    /// that is up and that the group is to keep, and lets go of a group
+    /// that another member is to lead; and a store says that it keeps the
+    /// copies that it is to.
+    fn serve(&mut self, w: &mut World<Node>, check: &mut Checker) {
+        for id in self.alive(w) {
+            let Some(n) = w.machine(id).filter(|n| n.a.fault().is_none()) else { continue };
+            let asked = |(born, request): &(u64, u64)| *born == n.born && check.asked.contains_key(&(id, *request));
+            let (map, now) = (n.a.map(), w.local(id));
+            if self.busy.get(&id).is_some_and(asked) || !n.a.holds_lease(now) {
+                continue;
+            }
+            let up = |n: &NodeId| map.nodes().get(n).is_some_and(|n| n.up);
+            let wish = |(group, g): (&GroupId, &Group)| {
+                let (group, epoch, leads) = (*group, g.epoch, n.a.leads(*group, now));
+                let kept = |m: &NodeId| g.target.contains_key(m) && up(m);
+                let learner = g.replicas.iter().find(|(m, r)| r.role == Role::Learner && kept(m));
+                // ... as far as it has disks for them
+                let disks = map.nodes()[&id].about.max_copies;
+                let short = |to: &&u8| **to <= disks && g.replicas.get(&id).is_some_and(|r| r.copies < **to);
+                let more = g.target.get(&id).filter(short);
+                match (learner, more) {
+                    (Some((node, _)), _) if leads => Some(Change::Promote { group, epoch, node: *node }),
+                    (_, Some(copies)) => Some(Change::SetCopies { group, epoch, node: id, copies: *copies }),
+                    _ if leads && !g.target.contains_key(&id) && g.in_sync().any(|m| kept(&m)) => {
+                        Some(Change::Release { group, epoch })
+                    }
+                    _ => None,
+                }
+            };
+            let (born, changes) = (n.born, map.groups().iter().filter_map(wish).collect::<Vec<Change>>());
+            if !changes.is_empty() {
+                self.busy.insert(id, (born, ask_for(w, check, id, changes)));
+            }
+        }
+    }
+
+    /// The cluster is left to itself for @nanos: every node runs but the
+    /// @dead.
+    fn rest(&mut self, w: &mut World<Node>, check: &mut Checker, dead: &BTreeSet<NodeId>, nanos: u64) {
+        let end = w.now() + nanos;
+        while w.now() < end {
+            self.grow(w, &check.model);
+            self.alive(w).into_iter().filter(|id| !dead.contains(id)).for_each(|id| w.start(id));
+            self.serve(w, check);
+            w.run_until(w.now() + 100 * MS, |w| check.check(w));
+        }
     }
 }
 
@@ -502,25 +636,16 @@ pub fn run(seed: u64) -> Outcome {
     w.disk = Delay { from: MS / 10, to: [1, 5, 30][rng.below(3) as usize] * MS, slow: 30 };
     w.bounce = [0, 0, 4000, 800][rng.below(4) as usize];
 
-    // Clocks within five percent of true, as rho allows, or all at the ends
-    // of that
-    let (mut clocks, ends) = (Rng::new(rng.u64()), rng.chance(1, 2));
-    let mut drift = move || match ends {
-        true => [-50_000, 50_000][clocks.below(2) as usize],
-        false => clocks.range(0, 100_000) as i64 - 50_000,
-    };
-
+    let mut shells = Shells::new(&mut rng);
     let mut generator = Gen { rng: Rng::new(rng.u64()), joined: 1, room: rng.range(1, 6) as usize };
     let about = generator.about(1);
     let ops = Authority::bootstrap(Uuid([0xc1; 16]), seed, settings(), uuid(1), about).expect("settings for leases");
     let mut records = Records::new();
     record::apply(&mut records, &ops);
-    w.add(NodeId(1), records, drift());
+    w.add(NodeId(1), records, shells.drift());
     w.start(NodeId(1));
 
     let mut check = Checker::new(w.machine(NodeId(1)).expect("it has started").a.map());
-    let mut gone = BTreeSet::new();
-    let alive = |w: &World<Node>, gone: &BTreeSet<NodeId>| w.ids().filter(|id| !gone.contains(id)).collect::<Vec<_>>();
 
     let mut ends: BTreeMap<u64, Vec<End>> = BTreeMap::new();
     while w.now() < 45 * SEC {
@@ -537,9 +662,10 @@ pub fn run(seed: u64) -> Outcome {
             }
         }
         w.run_until(until, |w| check.check(w));
-        grow(&mut w, &check.model, &mut drift, &mut gone);
+        shells.grow(&mut w, &check.model);
+        shells.serve(&mut w, &mut check);
 
-        let ids = alive(&w, &gone);
+        let ids = shells.alive(&w);
         let any = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
         let leader = w.machines().find(|(id, n)| ids.contains(id) && n.a.raft().is_leader()).map(|(id, _)| id);
         match rng.below(100) {
@@ -592,30 +718,27 @@ pub fn run(seed: u64) -> Outcome {
     w.bounce = 0;
     let mut dead = BTreeSet::new();
     loop {
-        for _ in 0..25 {
-            grow(&mut w, &check.model, &mut drift, &mut gone);
-            alive(&w, &(&gone | &dead)).into_iter().for_each(|id| w.start(id));
-            w.run_until(w.now() + SEC, |w| check.check(w));
-        }
-        check.settled(&w, &gone, &dead);
+        shells.rest(&mut w, &mut check, &dead, 25 * SEC);
+        check.settled(&w, &shells.gone, &dead);
 
         // ... and whoever asks is answered. What is asked here moves nodes to
-        // other racks and the votes with them, and a leader that gives its
+        // other racks and the votes with them, and gives the stores other
+        // sizes and the groups other targets; and a leader that gives its
         // vote away leaves the answers to the next
         let mut last = Vec::new();
-        for id in alive(&w, &(&gone | &dead)) {
+        for id in shells.alive(&w).into_iter().filter(|id| !dead.contains(id)) {
             let about = generator.about(id.0 + 100);
             last.push((id, ask_for(&mut w, &mut check, id, vec![Change::Describe { node: id, about }])));
         }
         let waits = |check: &Checker| last.iter().any(|request| check.asked.contains_key(request));
         for _ in 0..15 {
             if waits(&check) {
-                w.run_until(w.now() + SEC, |w| check.check(w));
+                shells.rest(&mut w, &mut check, &dead, SEC);
             }
         }
         assert!(!waits(&check), "a request is not answered, once it is quiet");
-        w.run_until(w.now() + 8 * SEC, |w| check.check(w));
-        check.settled(&w, &gone, &dead);
+        shells.rest(&mut w, &mut check, &dead, 8 * SEC);
+        check.settled(&w, &shells.gone, &dead);
 
         // Then nodes go for good, and it is quiet once more: the nodes that
         // are left go on as the cluster
