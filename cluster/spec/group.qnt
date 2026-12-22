@@ -57,6 +57,11 @@ module group {
 
   type Replica = {
     log: List[Entry],
+    // The entries up to here are not held: they were trimmed (4.3), or a
+    // backfill started the log here (4.4). The list keeps them, since the
+    // invariants are about the whole log, but no rule reads them. The
+    // epoch of the last one is the exception: a replica keeps that.
+    base: int,
     // The entries, by seq, that came without their payload (4.3).
     nopay: Set[int],
     // How much of the log is durable.
@@ -66,6 +71,8 @@ module group {
     // one that replaced it. A -1 in front marks data that was damaged.
     data: Obj -> List[int],
     missing: Set[Obj],
+    // The objects a backfill has not reached: those ahead of its cursor.
+    unscanned: Set[Obj],
     // What follows is lost in a crash.
     commit: int,
     // How far the log is known to equal that of the primary of this epoch.
@@ -82,16 +89,27 @@ module group {
   }
   type Ack = { group: Group, epoch: int, from: Node, end: int }
   type Promote = { group: Group, epoch: int, learner: Node }
-  type Net = { appends: Set[Append], acks: Set[Ack], promotes: Set[Promote] }
+  /// The offer of a backfill. prefix is not in the message: it is what the
+  /// list of a replica that starts at base keeps of the entries before.
+  type Start = {
+    group: Group, epoch: int, to: Node,
+    base: int, baseEpoch: int, prefix: List[Entry],
+  }
+  type Net = {
+    appends: Set[Append], acks: Set[Ack], promotes: Set[Promote], starts: Set[Start],
+  }
 
   /// What no node knows: the longest log prefix any primary committed, the
   /// fewest nodes that held an entry with its data when it was committed,
-  /// and the requests answered.
+  /// the requests answered, the requests whose client has given up, and
+  /// the replicas that were backfilled.
   type Ghost = {
     committed: Group -> List[Entry],
     forked: bool,
     fewest: int,
     replied: Set[(Group, Req)],
+    expired: Set[(Group, Req)],
+    adopted: Set[(Node, Group)],
   }
 
   var maps: List[ClusterMap]
@@ -133,9 +151,10 @@ module group {
 
   pure def version(d: List[int]): int = if (d.length() == 0) 0 else d[d.length() - 1]
 
-  /// The seq of the last of the first k entries that writes o.
-  pure def versionAt(log: List[Entry], k: int, o: Obj): int =
-    range(0, k).foldl(0, (v, i) => if (ObjOf.get(log[i].req) == o) i + 1 else v)
+  /// The seq of the last entry that writes o, among those after lo and up
+  /// to k.
+  pure def versionAt(log: List[Entry], lo: int, k: int, o: Obj): int =
+    range(lo, k).foldl(0, (v, i) => if (ObjOf.get(log[i].req) == o) i + 1 else v)
 
   /// The data of o once the first k entries are applied.
   pure def contentAt(log: List[Entry], k: int, o: Obj): List[int] =
@@ -147,18 +166,25 @@ module group {
   /// G5, for the next entry. An entry is applied to an object only if it is
   /// newer than the data held, which a fetch may have brought ahead of the
   /// log. Without its payload it leaves the object missing (4.3). A change to
-  /// part of an object that is missing leaves it missing (4.5).
+  /// part of an object that is missing, or that a backfill has not reached,
+  /// changes nothing (4.5, 4.4).
   pure def applyNext(r: Replica): Replica = {
     val s = r.applied + 1
     val q = r.log[r.applied].req
     val o = ObjOf.get(q)
-    val gone = r.missing.contains(o)
+    val gone = r.missing.contains(o) or r.unscanned.contains(o)
     if (not(gone) and version(r.data.get(o)) >= s and not(flaw("apply-old")))
       { ...r, applied: s }
     else if (r.nopay.contains(s))
       { ...r, applied: s, missing: r.missing.union(Set(o)) }
     else if (not(Partial.contains(q)))
-      { ...r, applied: s, data: r.data.set(o, [s]), missing: r.missing.exclude(Set(o)) }
+      {
+        ...r,
+        applied: s,
+        data: r.data.set(o, [s]),
+        missing: r.missing.exclude(Set(o)),
+        unscanned: r.unscanned.exclude(Set(o)),
+      }
     else if (gone)
       { ...r, applied: s }
     else
@@ -425,14 +451,18 @@ module group {
     nodes.get(n).lease or not(LeaseForWrites),
   }
 
-  /// 3.3, step 2: G1, with the checks of 3.7, 3.5 and G9.
+  /// 3.3, step 2: G1, with the checks of 3.7, 3.5 and G9. The primary knows
+  /// the requests of the entries it holds. A client has given up on a
+  /// request by the time any replica trims its entry (3.7).
   action write(p: Node, g: Group, r: Req): bool = {
     val me = replicas.get((p, g))
     val c = cfgOf(p, g)
+    val held = me.log.slice(me.base, me.log.length())
     all {
       acting(p, g),
       me.phase == "serving",
-      me.log.select(x => x.req == r).length() == 0 or flaw("retry"),
+      held.select(x => x.req == r).length() == 0 or flaw("retry"),
+      not(ghost.expired.contains((g, r))),
       c.insync.size() >= MinInSync,
       Partial.contains(r) implies
         c.insync.forall(m => not(replicas.get((m, g)).missing.contains(ObjOf.get(r)))),
@@ -463,6 +493,7 @@ module group {
       acting(p, g),
       m != p,
       c.insync.union(c.learners).contains(m),
+      k >= me.base,
       k <= me.log.length(),
       becomes(maps, seen, nodes, replicas,
               { ...net, appends: net.appends.union(Set({
@@ -477,13 +508,14 @@ module group {
   }
 
   action send(p: Node, g: Group, m: Node): bool = {
-    nondet k = 0.to(replicas.get((p, g)).log.length()).oneOf()
+    nondet k = replicas.get((p, g)).base.to(replicas.get((p, g)).log.length()).oneOf()
     nondet strip = Set(false, true).oneOf()
     sendFrom(p, g, m, k, strip)
   }
 
   /// What a replica makes of an append. It takes it only from the primary
-  /// of the epoch it is in and only if it holds the entry before (G2, G7).
+  /// of the epoch it is in and only if it holds the entry before (G2, G7),
+  /// which for the last entry it does not hold means: knows its epoch.
   /// cut is the number of entries it keeps when it has to drop a tail.
   def taken(a: Append): { ok: bool, cut: int, rep: Replica } = {
     val me = replicas.get((a.to, a.group))
@@ -491,7 +523,7 @@ module group {
     val n = a.entries.length()
     val len = me.log.length()
     val holdsPrev =
-      if (k > len) false
+      if (k > len or k < me.base) false
       else if (k == 0) true
       else me.log[k - 1].epoch == a.prevEpoch
     // the first appended entry that is not in the log already
@@ -596,7 +628,8 @@ module group {
 
   /// 3.5. Only a primary that serves knows the commit point of the group.
   /// One that is still starting may have less committed than the primary
-  /// before it had, so the learner has to hold its whole log.
+  /// before it had, so the learner has to hold its whole log. A learner
+  /// that is being backfilled is not proposed (4.1).
   action propose(p: Node, g: Group, l: Node): bool = {
     val me = replicas.get((p, g))
     val c = cfgOf(p, g)
@@ -607,11 +640,45 @@ module group {
       c.learners.contains(l),
       not(me.proposed.contains(l)),
       me.acked.get(l) >= upTo or flaw("propose-behind"),
+      replicas.get((l, g)).unscanned == Set() or flaw("promote-scanning"),
       becomes(maps, seen, nodes,
               replicas.set((p, g), { ...me, proposed: me.proposed.union(Set(l)) }),
               { ...net, promotes: net.promotes.union(Set(ask)) },
               ghost),
     }
+  }
+
+  /// 4.4: a backfilled log starts where the primary's does, so that the
+  /// learner knows the same requests as the primary (3.7).
+  def latestBase(r: Replica): int =
+    if (flaw("base-uncommitted")) r.log.length()
+    else if (flaw("base-late")) r.commit
+    else r.base
+
+  /// 4.4: the primary offers a learner a backfill.
+  action offerAt(p: Node, g: Group, l: Node, b: int): bool = {
+    val me = replicas.get((p, g))
+    val c = cfgOf(p, g)
+    all {
+      acting(p, g),
+      c.learners.contains(l),
+      b > 0,
+      b >= me.base,
+      b <= latestBase(me),
+      becomes(maps, seen, nodes, replicas,
+              { ...net, starts: net.starts.union(Set({
+                  group: g, epoch: c.epoch, to: l,
+                  base: b, baseEpoch: if (b == 0) -1 else me.log[b - 1].epoch,
+                  prefix: me.log.slice(0, b),
+                })) },
+              ghost),
+    }
+  }
+
+  action offer(p: Node, g: Group, l: Node): bool = {
+    val me = replicas.get((p, g))
+    nondet b = me.base.to(latestBase(me)).oneOf()
+    offerAt(p, g, l, b)
   }
 
   pure def seqOf(log: List[Entry], r: Req): int =
@@ -624,7 +691,7 @@ module group {
     all {
       acting(p, g),
       me.phase == "serving",
-      s > 0,
+      s > me.base,
       s <= me.commit or flaw("reply-early"),
       not(ghost.replied.contains((g, r))),
       becomes(maps, seen, nodes, replicas, net,
@@ -644,6 +711,58 @@ module group {
     }
   }
 
+  /// 4.3: a replica may drop the oldest entries it has applied.
+  def trimmable(r: Replica): int = if (flaw("trim-unapplied")) r.commit else r.applied
+
+  /// The clients that sent the entries have given up by then (3.7).
+  action trimTo(n: Node, g: Group, t: int): bool = {
+    val me = replicas.get((n, g))
+    val gone = (me.base + 1).to(t).map(s => (g, me.log[s - 1].req))
+    all {
+      nodes.get(n).alive,
+      t > me.base,
+      t <= trimmable(me),
+      becomes(maps, seen, nodes,
+              replicas.set((n, g), { ...me, base: t, applied: most(me.applied, t) }),
+              net,
+              { ...ghost,
+                expired: if (flaw("trim-early")) ghost.expired else ghost.expired.union(gone) }),
+    }
+  }
+
+  action trim(n: Node, g: Group): bool = {
+    val me = replicas.get((n, g))
+    nondet t = (me.base + 1).to(trimmable(me)).oneOf()
+    trimTo(n, g, t)
+  }
+
+  /// 4.4. A learner starts its log again only where the log it has cannot
+  /// be joined to the primary's: beyond its end, or where it holds another
+  /// entry. Any other offer is stale, or was not needed. What the learner
+  /// holds is unscanned from then on.
+  action adopt(s: Start): bool = {
+    val me = replicas.get((s.to, s.group))
+    val joins =
+      if (s.base > me.log.length()) false
+      else me.log[s.base - 1].epoch == s.baseEpoch
+    all {
+      nodes.get(s.to).alive,
+      cfgOf(s.to, s.group).epoch == s.epoch,
+      flaw("adopt-any") or (s.base > me.base and not(joins)),
+      becomes(maps, seen, nodes,
+              replicas.set((s.to, s.group), {
+                ...me,
+                log: s.prefix, base: s.base, nopay: Set(), flushed: s.base,
+                applied: s.base, commit: s.base, matched: s.base,
+                unscanned: Objs,
+              }),
+              { ...net, acks: net.acks.union(Set({
+                  group: s.group, epoch: s.epoch, from: s.to, end: s.base,
+                })) },
+              { ...ghost, adopted: ghost.adopted.union(Set((s.to, s.group))) }),
+    }
+  }
+
   /// 4.5: the store knows exactly what it lost.
   action damage(n: Node, g: Group, o: Obj): bool = {
     val me = replicas.get((n, g))
@@ -659,8 +778,16 @@ module group {
     }
   }
 
-  /// 4.1 and 4.3: from a replica that is complete for the object, and at a
-  /// version that is not older than the one the log here has reached.
+  /// Whether the copy of o that it holds will do for me (4.1, 4.3, 4.4): it
+  /// is complete for o, it has applied all that my log no longer holds, and
+  /// its copy is not older than the last write to o that my log has
+  /// applied.
+  def upToDate(it: Replica, me: Replica, o: Obj): bool = and {
+    not(it.missing.contains(o) or it.unscanned.contains(o)) or flaw("fetch-missing"),
+    it.applied >= me.base or flaw("scan-behind"),
+    version(it.data.get(o)) >= versionAt(me.log, me.base, me.applied, o) or flaw("fetch-old"),
+  }
+
   action fetch(n: Node, g: Group, o: Obj, from: Node): bool = {
     val me = replicas.get((n, g))
     val it = replicas.get((from, g))
@@ -668,22 +795,48 @@ module group {
       nodes.get(n).alive,
       nodes.get(from).alive,
       n != from,
-      me.missing.contains(o),
-      not(it.missing.contains(o)) or flaw("fetch-missing"),
-      version(it.data.get(o)) >= versionAt(me.log, me.applied, o) or flaw("fetch-old"),
+      me.missing.contains(o) or me.unscanned.contains(o),
+      upToDate(it, me, o),
       stores(n, g, {
         ...me,
         data: me.data.set(o, it.data.get(o)),
         missing: me.missing.exclude(Set(o)),
+        unscanned: me.unscanned.exclude(Set(o)),
       }),
     }
   }
 
-  /// For the tests: the append that m can take, and m's acknowledgement in
-  /// the epoch the group is in.
+  /// 4.4: the scan finds the same version here as there, and nothing is
+  /// fetched. That says nothing about data that is known to be lost.
+  action confirm(n: Node, g: Group, o: Obj, from: Node): bool = {
+    val me = replicas.get((n, g))
+    val it = replicas.get((from, g))
+    all {
+      nodes.get(n).alive,
+      nodes.get(from).alive,
+      n != from,
+      me.unscanned.contains(o),
+      not(me.missing.contains(o)) or flaw("confirm-missing"),
+      upToDate(it, me, o),
+      version(me.data.get(o)) == version(it.data.get(o)) or flaw("confirm-any"),
+      stores(n, g, {
+        ...me,
+        missing: me.missing.exclude(Set(o)),
+        unscanned: me.unscanned.exclude(Set(o)),
+      }),
+    }
+  }
+
+  /// For the tests: the append that m can take, the backfill it is offered,
+  /// and m's acknowledgement in the epoch the group is in.
   action deliver(m: Node, g: Group): bool = {
     nondet a = net.appends.filter(a => a.to == m and a.group == g and taken(a).ok).oneOf()
     receive(a)
+  }
+
+  action begin(l: Node, g: Group): bool = {
+    nondet s = net.starts.filter(s => s.to == l and s.group == g).oneOf()
+    adopt(s)
   }
 
   action hear(m: Node, g: Group): bool = {
@@ -709,15 +862,16 @@ module group {
       seen' = Nodes.mapBy(n => 0),
       nodes' = Nodes.mapBy(n => { alive: true, inc: 1, applied: 0, lease: false }),
       replicas' = tuples(Nodes, Groups).mapBy(k => {
-        log: [], nopay: Set(), flushed: 0, applied: 0,
-        data: Objs.mapBy(o => []), missing: Set(),
+        log: [], base: 0, nopay: Set(), flushed: 0, applied: 0,
+        data: Objs.mapBy(o => []), missing: Set(), unscanned: Set(),
         commit: 0, matched: 0,
         phase: if (k._1 == InitPrimary) "starting" else "none",
         acked: Nodes.mapBy(m => 0), proposed: Set(),
       }),
-      net' = { appends: Set(), acks: Set(), promotes: Set() },
+      net' = { appends: Set(), acks: Set(), promotes: Set(), starts: Set() },
       ghost' = {
-        committed: Groups.mapBy(g => []), forked: false, fewest: Nodes.size(), replied: Set(),
+        committed: Groups.mapBy(g => []), forked: false, fewest: Nodes.size(),
+        replied: Set(), expired: Set(), adopted: Set(),
       },
     }
   }
@@ -751,20 +905,29 @@ module group {
       nondet r = Reqs.oneOf()
       any {
         write(p, g, r), reply(p, g, r), send(p, g, m),
-        commit(p, g), serve(p, g), propose(p, g, m),
+        commit(p, g), serve(p, g), propose(p, g, m), offer(p, g, m),
       } },
     { nondet a = net.appends.filter(a => nodes.get(a.to).alive and taken(a).ok).oneOf()
       receive(a) },
     { nondet k = net.acks.oneOf()
       acknowledged(k) },
+    { nondet s = net.starts.oneOf()
+      adopt(s) },
     { nondet g = Groups.oneOf()
       nondet n = Nodes.filter(n => nodes.get(n).alive).oneOf()
       nondet m = Nodes.oneOf()
       nondet o = Objs.oneOf()
-      any { apply(n, g), flush(n, g), fetch(n, g, o, m) } },
+      any { apply(n, g), flush(n, g), fetch(n, g, o, m), confirm(n, g, o, m) } },
   }
 
-  action step = any { trouble, change, work }
+  /// What time does to a log.
+  action age = {
+    nondet g = Groups.oneOf()
+    nondet n = Nodes.oneOf()
+    trim(n, g)
+  }
+
+  action step = any { trouble, change, work, age }
 
   /// The same steps, for the simulator: with trouble as likely as work it
   /// seldom gets far.
@@ -773,6 +936,7 @@ module group {
     any {
       all { dice == 0, trouble },
       all { dice <= 2, change },
+      all { dice == 3, age },
       work,
     }
   }
@@ -824,6 +988,7 @@ module group {
       val r = replicas.get(k)
       val c = ghost.committed.get(k._2)
       and {
+        r.base <= r.applied,
         r.applied <= r.commit,
         r.commit <= r.flushed,
         r.commit <= c.length(),
@@ -865,14 +1030,16 @@ module group {
     }))
 
   /// I8, and I9 for what a fetch takes: the data a replica holds for an
-  /// object that is not in its missing set is what the committed log gives
-  /// the object, where the replica's log has come or later.
+  /// object that is not in its missing set, and that no backfill has still
+  /// to reach, is what the committed log gives the object, where the
+  /// replica's log has come or later.
   invariant objectsRight =
     tuples(Nodes, Groups).forall(k => {
       val r = replicas.get(k)
       val c = ghost.committed.get(k._2)
       Objs.forall(o => or {
         r.missing.contains(o),
+        r.unscanned.contains(o),
         r.applied.to(c.length()).exists(j => r.data.get(o) == contentAt(c, j, o)),
       })
     })
@@ -911,6 +1078,10 @@ module group {
       c.insync.size() == 1 or c.insync.forall(m => cur.nodes.get(m).up)
     })
 
+  /// I14: a replica that is being backfilled is not in sync (4.1).
+  invariant inSyncAreFilled =
+    Groups.forall(g => cfgNow(g).insync.forall(m => replicas.get((m, g)).unscanned == Set()))
+
   // ----------------------------------------------------------- observations
 
   observation twoCommitted = Groups.exists(g => ghost.committed.get(g).length() >= 2)
@@ -927,6 +1098,13 @@ module group {
       val r = replicas.get(k)
       not(r.missing.contains(o)) and version(r.data.get(o)) > r.applied
     }))
+  observation trimmed = tuples(Nodes, Groups).exists(k => replicas.get(k).base > 0)
+  observation backfilled = ghost.adopted.size() > 0
+  observation backfilledInSync =
+    ghost.adopted.exists(k => cfgNow(k._2).insync.contains(k._1))
+  observation backfilledLeads =
+    ghost.adopted.exists(k =>
+      cfgNow(k._2).primary == k._1 and replicas.get(k).phase == "serving")
   observation unfound =
     Groups.exists(g => Objs.exists(o =>
       cfgNow(g).insync.forall(m => replicas.get((m, g)).missing.contains(o))))

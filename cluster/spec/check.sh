@@ -59,19 +59,22 @@ breaks() {
 }
 
 expect "types" "$quint" typecheck models.qnt
-expect "three: the scenarios" \
-    "$quint" test models.qnt --main=three --max-samples=20
+for module in three fill; do
+    expect "$module: the scenarios" \
+        "$quint" test models.qnt --main=$module --max-samples=20
+done
 
 holds three calm 120
 holds two calm 120
 holds grow calm 120
+holds fill calm 120
 holds groups calm 120
 # A primary that writes without a lease can be marked down while it works,
 # so inSyncAreUp is not expected of it.
 holds clockless calm 120 --invariants oneServes logsMatch committedStays \
     keepsCommitted appliedIsCommitted servesAllCommitted requestOnce \
     inSyncSets objectsRight epochsGrow placementKeepsCopies \
-    committedIsDurable repliedIsCommitted
+    committedIsDurable repliedIsCommitted inSyncAreFilled
 
 holds leases step 60
 breaks leasesShortWait none step 60
@@ -92,6 +95,11 @@ if [ "${1:-}" = all ]; then
     done
     for flaw in apply-old fetch-old fetch-missing; do
         breaks grow $flaw calm 120
+    done
+    for flaw in trim-unapplied trim-early base-late base-uncommitted \
+            adopt-any scan-behind confirm-any confirm-missing \
+            promote-scanning; do
+        breaks fill $flaw calm 120
     done
 
     # Apalache. The java on the path has to be Java 17 or later.

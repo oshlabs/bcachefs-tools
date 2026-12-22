@@ -125,6 +125,88 @@ module grow {
   ).* from "./group"
 }
 
+/// One node, and a second that is added when the first has trimmed its
+/// log, and so has to be backfilled.
+module fill {
+  import group(
+    Nodes = Set("a", "b"),
+    Groups = Set("g"),
+    Reqs = Set("w1", "w2", "p1"),
+    ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
+    Partial = Set("p1"),
+    InitInSync = Set("a"),
+    InitPrimary = "a",
+    Replicas = 2,
+    MinInSync = 1,
+    MaxEpoch = 10,
+    LeaseForWrites = true,
+    Flaws = Set()
+  ).* from "./group"
+
+  def at(n: str): Replica = replicas.get((n, "g"))
+
+  /// 4.4: b's log starts where a's does.
+  run offered =
+    init
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .then(flush("a", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(trimTo("a", "g", 1))
+      .expect(at("a").base == 1 and ghost.expired == Set(("g", "w1")))
+      .then(addLearner("g", "b"))
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(heartbeat("b"))
+      .then(offer("a", "g", "b"))
+      .then(begin("b", "g"))
+      .expect(at("b").base == 1 and at("b").unscanned == Set("x", "y"))
+      .then(hear("b", "g"))
+
+  /// 4.1: b is not promoted while the scan has objects to reach.
+  run scanningTest = offered.then(propose("a", "g", "b")).fail()
+
+  /// The scan finds y the same and fetches x. Then b is promoted.
+  run joined =
+    offered
+      .then(confirm("b", "g", "y", "a"))
+      .then(fetch("b", "g", "x", "a"))
+      .expect(at("b").unscanned == Set() and at("b").data == at("a").data)
+      .then(propose("a", "g", "b"))
+      .then(promote)
+      .expect(cfgNow("g").insync == Set("a", "b"))
+
+  run backfillTest = joined
+
+  run leads =
+    joined
+      .then(release("g"))
+      .then(heartbeat("a"))
+      .then(heartbeat("a"))
+      .then(name("g", "b"))
+      .then(heartbeat("b"))
+      .then(serve("b", "g"))
+
+  /// 3.7: b leads with the requests a held. It writes what is new,
+  run leadsTest =
+    leads
+      .then(write("b", "g", "w2"))
+      .then(flush("b", "g"))
+      .then(heartbeat("a"))
+      .then(sendFrom("b", "g", "a", 1, false))
+      .then(deliver("a", "g"))
+      .then(hear("a", "g"))
+      .then(commit("b", "g"))
+      .then(apply("b", "g"))
+      .then(reply("b", "g", "w2"))
+      .expect(ghost.replied == Set(("g", "w2")) and at("b").data.get("y") == [2])
+
+  /// and it is not asked again for what a's log no longer held.
+  run expiredTest = leads.then(write("b", "g", "w1")).fail()
+}
+
 /// Two groups on the same three nodes: they share incarnations, leases and
 /// the epochs of the map.
 module groups {

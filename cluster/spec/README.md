@@ -6,9 +6,9 @@ here first. Rule and invariant numbers are the protocol's.
 
 | File | What |
 |---|---|
-| `group.qnt` | The group protocol: the map and its epochs, primaries, in-sync sets and learners, the log and its commit point, recovery from the log, missing sets. |
+| `group.qnt` | The group protocol: the map and its epochs, primaries, in-sync sets and learners, the log and its commit point, its trimming, recovery from the log, backfill, missing sets. |
 | `lease.qnt` | Leases with their clocks, under a leader that changes. |
-| `models.qnt` | The bounds both are checked in, and three scenarios as tests. |
+| `models.qnt` | The bounds both are checked in, and scenarios as tests. |
 | `check.sh` | Runs the checks. |
 
 ## What is modelled
@@ -31,18 +31,26 @@ here first. Rule and invariant numbers are the protocol's.
   replaces the object or changes part of it. A replica can lose an object
   (4.5), receive an entry without its payload (4.3), and fetch an object
   from another replica.
+- **A log** loses its oldest entries when a replica trims what it has
+  applied (4.3). A learner whose log cannot be joined to the primary's is
+  backfilled (4.4): its log starts again where the primary's does, and
+  each object it holds is unscanned until the scan has found it the same
+  or fetched it. The list that stands for a log keeps the entries a
+  replica no longer holds, since the invariants are about whole logs, but
+  no rule reads them.
 - **Clients** are not modelled. Any request may reach a primary at any
-  time, again and again, and the primary knows the requests in its whole
-  log.
+  time, again and again, until some replica trims its entry: by then its
+  client has given up (3.7). A primary knows the requests of the entries
+  it holds.
 - **What no node knows** is kept beside the state: the longest log prefix
   any primary committed, how many nodes held each entry when it was
-  committed, and the requests that were answered. The invariants compare
-  the nodes with it.
+  committed, the requests that were answered, and those whose clients
+  have given up. The invariants compare the nodes with it.
 
-Not modelled yet: backfill and the trimming of the log (4.4), the
-operator's overrides (3.5, 2.5), splitting a group (6), the voters of the
-authority (2.5), and anything about progress. The models check safety
-only. The lease model follows a node until it is marked down, not beyond.
+Not modelled: the operator's overrides (3.5, 2.5), splitting a group (6),
+the voters of the authority (2.5), deleting an object, and anything about
+progress. The models check safety only. The lease model follows a node
+until it is marked down, not beyond.
 
 ## Invariants
 
@@ -60,6 +68,7 @@ only. The lease model follows a node until it is marked down, not beyond.
 | I11 | `placementKeepsCopies` | A placement step does not lower the in-sync copies. |
 | I12 | `committedIsDurable` | When an entry was committed, at least the minimum number of nodes held it with its data. |
 | I13 | `inSyncAreUp` | An in-sync set of more than one member holds no node the map says is down. |
+| I14 | `inSyncAreFilled` | No in-sync member is being backfilled. |
 | G6 | `repliedIsCommitted` | An answered request is committed. |
 | Claim A | `downHasNoLease`, in `lease.qnt` | A node the map says is down holds no lease. |
 
@@ -74,13 +83,14 @@ A model that holds proves little if its invariants could not fail. Each
 name below, put in `Flaws`, switches one rule off, and `check.sh all`
 expects the simulator to find a run that breaks an invariant. The last
 column says which it finds. Most flaws are tried in the bound `three`;
-`unflushed` and `resume` in `two`, and the three about fetching in
-`grow`, where the simulator reaches them far sooner.
+`unflushed` and `resume` in `two`, the three about fetching in `grow`,
+and those about trimming and backfill in `fill`, where the simulator
+reaches them far sooner.
 
 | Flaw | The rule it switches off | Breaks |
 |---|---|---|
 | `ack-log-end` | G3: an acknowledgement says how far the log equals the primary's, not where it ends | I3, I12 |
-| `old-epoch` | G2, G7: a replica takes appends only in the epoch it is in | I3, I12 |
+| `old-epoch` | G2, G7: a replica takes appends only in the epoch it is in | I2, I3, I12 |
 | `unflushed` | G4: the commit point is durable on the primary | I3, I4, I12 |
 | `uncounted` | 3.5: a learner counts in G4 once its promotion is proposed | I3 |
 | `commit-below` | 3.5: nothing is committed below the minimum | I12 |
@@ -101,6 +111,15 @@ column says which it finds. Most flaws are tried in the bound `three`;
 | `fetch-old` | 4.1: a fetched copy is not older than the log here | I8 |
 | `fetch-missing` | I9 | I8 |
 | `remove-needed` | 5: an in-sync replica is removed once it is replaced | I11 |
+| `trim-unapplied` | 4.3: a replica trims only entries it has applied | I8 |
+| `trim-early` | 3.7: an entry stays while its request can be repeated | I6 |
+| `base-late` | G10: a backfilled log starts where the primary's does | I6 |
+| `base-uncommitted` | G10, with a start beyond the commit point | I4 |
+| `adopt-any` | G11: a learner starts its log again only where it cannot be joined | I3, I14 |
+| `scan-behind` | G12: the other replica has applied up to the start of the log here | I8 |
+| `confirm-any` | G12: the scan keeps an object only at the same version | I8 |
+| `confirm-missing` | G12: equal versions say nothing for data recorded as lost | I8 |
+| `promote-scanning` | 4.1: a replica that is being backfilled is not promoted | I14 |
 
 In `lease.qnt`: `unconfirmed` (L2: a leader that was replaced
 acknowledges a heartbeat that reached it afterwards), `acks-while-pending`
@@ -113,7 +132,7 @@ Each breaks claim A.
 
     npm ci
     ./check.sh          # about two minutes on 32 cores
-    ./check.sh all      # every flaw, and Apalache: about twenty minutes
+    ./check.sh all      # every flaw, and Apalache: about half an hour
 
 Apalache needs the `java` on the path to be Java 17 or later; `JAVA_HOME`
 is not looked at. Quint fetches Apalache and its own simulator into
