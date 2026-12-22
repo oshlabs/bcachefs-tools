@@ -12,7 +12,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::wire::{self, DecodeError, Reader, Wire, Writer};
+use crate::wire::{self, Wire};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RecordKey {
@@ -56,16 +56,11 @@ pub struct Persist {
 
 /// A record holds the version it was written at, then the value.
 pub fn put<T: Wire>(key: RecordKey, v: &T) -> RecordOp {
-    let mut w = Writer::new(wire::VERSION);
-    wire::VERSION.enc(&mut w);
-    v.enc(&mut w);
-    RecordOp::Put(key, w.finish())
+    RecordOp::Put(key, wire::pack(v))
 }
 
 pub fn get<T: Wire>(value: &[u8]) -> wire::Result<T> {
-    let (version, rest) = value.split_at_checked(2).ok_or(DecodeError::Truncated)?;
-    let version = u16::dec(&mut Reader::new(version, wire::VERSION))?;
-    wire::decode(rest, version)
+    wire::unpack(value)
 }
 
 /// What a persist does to the records: the store, as a model of it.

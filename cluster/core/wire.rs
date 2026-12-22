@@ -57,6 +57,20 @@ pub fn decode<T: Wire>(buf: &[u8], version: u16) -> Result<T> {
     Ok(v)
 }
 
+/// @v behind the version it is written at: for bytes that are kept, in a
+/// record or in the log, and read by a release that came later.
+pub fn pack<T: Wire>(v: &T) -> Vec<u8> {
+    let mut w = Writer::new(VERSION);
+    VERSION.enc(&mut w);
+    v.enc(&mut w);
+    w.finish()
+}
+
+pub fn unpack<T: Wire>(buf: &[u8]) -> Result<T> {
+    let (version, rest) = buf.split_at_checked(2).ok_or(DecodeError::Truncated)?;
+    decode(rest, u16::dec(&mut Reader::new(version, VERSION))?)
+}
+
 pub struct Writer {
     buf:     Vec<u8>,
     version: u16,
@@ -170,6 +184,28 @@ impl<T: Wire> Wire for Option<T> {
 
     fn dec(r: &mut Reader<'_>) -> Result<Self> {
         Ok(if bool::dec(r)? { Some(T::dec(r)?) } else { None })
+    }
+}
+
+impl<T: Wire, E: Wire> Wire for core::result::Result<T, E> {
+    fn enc(&self, w: &mut Writer) {
+        self.is_ok().enc(w);
+        match self {
+            Ok(v)  => v.enc(w),
+            Err(e) => e.enc(w),
+        }
+    }
+
+    fn dec(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(if bool::dec(r)? { Ok(T::dec(r)?) } else { Err(E::dec(r)?) })
+    }
+}
+
+impl Wire for () {
+    fn enc(&self, _: &mut Writer) {}
+
+    fn dec(_: &mut Reader<'_>) -> Result<Self> {
+        Ok(())
     }
 }
 
@@ -360,9 +396,10 @@ mod tests {
         uuid: [u8; 16],
         set:  BTreeSet<u32>,
         map:  BTreeMap<u32, Vec<String>>,
+        fate: core::result::Result<(), Kind>,
     }
 
-    wire_struct!(Sample { a, b, c, d, flag, opt, list, blob, name, uuid, set, map });
+    wire_struct!(Sample { a, b, c, d, flag, opt, list, blob, name, uuid, set, map, fate });
 
     fn sample(r: &mut Rng) -> Sample {
         let n = |r: &mut Rng| r.below(4) as usize;
@@ -380,6 +417,7 @@ mod tests {
             uuid: core::array::from_fn(|_| r.u64() as u8),
             set:  (0..n(r)).map(|_| r.u64() as u32).collect(),
             map:  (0..n(r)).map(|_| (r.u64() as u32, (0..n(r)).map(|i| i.to_string()).collect())).collect(),
+            fate: if r.chance(1, 2) { Ok(()) } else { Err(kind(r)) },
         }
     }
 
@@ -387,6 +425,18 @@ mod tests {
     fn layout() {
         let v = (0x0102u16, Some(Bytes(vec![9, 8])));
         assert_eq!(encode(&v, VERSION), [2, 1, 1, 2, 0, 0, 0, 9, 8]);
+        assert_eq!(encode(&Ok::<(), u8>(()), VERSION), [1]);
+        assert_eq!(encode(&Err::<(), u8>(7), VERSION), [0, 7]);
+    }
+
+    #[test]
+    fn what_is_kept_says_its_version() {
+        let v = (7u8, Bytes(vec![1]));
+        let kept = pack(&v);
+        assert_eq!(kept, [VERSION.to_le_bytes().as_slice(), &encode(&v, VERSION)].concat());
+        assert_eq!(unpack(&kept), Ok(v));
+        assert_eq!(unpack::<u8>(&[VERSION as u8 + 1, 0, 7]), Err(DecodeError::Invalid("version")));
+        assert_eq!(unpack::<u8>(&[1]), Err(DecodeError::Truncated));
     }
 
     #[test]

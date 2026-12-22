@@ -88,6 +88,16 @@ impl Mul<u64> for Duration {
     }
 }
 
+impl Wire for Instant {
+    fn enc(&self, w: &mut Writer) {
+        self.0.enc(w);
+    }
+
+    fn dec(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Instant(Wire::dec(r)?))
+    }
+}
+
 impl Wire for Duration {
     fn enc(&self, w: &mut Writer) {
         self.0.enc(w);
