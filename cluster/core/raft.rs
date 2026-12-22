@@ -997,7 +997,7 @@ mod tests {
                 if self.cut.contains(&from) || self.cut.contains(&to) {
                     continue;
                 }
-                let msg::Message::Raft(m) = m;
+                let msg::Message::Raft(m) = m else { unreachable!("Raft sends its own") };
                 let n = self.nodes.get_mut(&to).unwrap();
                 let mut out = Out::default();
                 n.raft.step(self.now, from, m, &mut n.io, &mut out);
@@ -1123,7 +1123,11 @@ mod tests {
     }
 
     fn sent(n: &mut Node) -> Vec<(NodeId, Message)> {
-        n.io.send.drain(..).map(|(to, msg::Message::Raft(m))| (to, m)).collect()
+        let raft = |m| match m {
+            msg::Message::Raft(m) => m,
+            other => unreachable!("Raft sends its own, and this is {other:?}"),
+        };
+        n.io.send.drain(..).map(|(to, m)| (to, raft(m))).collect()
     }
 
     #[test]

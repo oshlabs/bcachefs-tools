@@ -73,7 +73,7 @@ impl Machine for Node {
     }
 
     fn message(&mut self, now: Instant, from: NodeId, m: Message) {
-        let Message::Raft(m) = m;
+        let Message::Raft(m) = m else { return };
         let round = match &m {
             raft::Message::Append { term, round, .. } | raft::Message::Snapshot { term, round, .. } => {
                 Some((*term, *round))

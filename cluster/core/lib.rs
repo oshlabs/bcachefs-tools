@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod authority;
 pub mod ids;
 pub mod io;
 pub mod map;

@@ -38,6 +38,9 @@ pub mod kind {
     pub const MAP_NODE:  u8 = 11;
     pub const MAP_POOL:  u8 = 12;
     pub const MAP_GROUP: u8 = 13;
+
+    /// What a node is to its cluster, and how often it has started.
+    pub const OWN:       u8 = 20;
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
