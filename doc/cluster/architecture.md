@@ -46,18 +46,21 @@ cited.
 
 ## Data model
 
-A **pool** holds objects under one redundancy policy. An **object** is
-named by a short byte string, unique in its pool, and is one of two kinds:
+A **pool** holds objects under one redundancy policy. An **object** is one
+of two kinds:
 
 - a **blob**: a byte array, read and written by range;
 - a **map**: an ordered map from byte-string keys to small values, with
   point reads, range scans and atomic batches of updates.
 
-The S3 index, block image metadata and, later, POSIX metadata are maps.
-Object data and block image contents are blobs.
+It is named by a short byte string, unique in its pool among the objects
+of its kind: blobs and maps are two name spaces. The S3 index, block image
+metadata and, later, POSIX metadata are maps. Object data and block image
+contents are blobs.
 
 Every object belongs to one **group** of its pool, chosen by a hash of its
-name: the group is the top bits of the hash. A pool has a power-of-two
+kind and name under a key of the pool's: the group is the top bits of the
+hash. A pool has a power-of-two
 number of groups, fixed when the pool is created in the first version.
 Because objects are stored in hash order, a group is a key range in the
 store, and splitting a group later moves no data.
@@ -77,9 +80,10 @@ The map is small and every node and client holds a copy. It contains:
 - **nodes**: id, addresses, labels (host, rack), kind (store or witness),
   incarnation, whether the node is up or down, and whether its store is in,
   draining or out; for stores, capacity and use;
-- **pools**: id, name, number of groups, policy (copies, the least number of
-  in-sync copies that still accepts writes, what copies are kept apart by),
-  and the IO options of its data (compression, checksum, target);
+- **pools**: id, name, number of groups, the key of its placement hash,
+  policy (copies, the least number of in-sync copies that still accepts
+  writes, what copies are kept apart by), and the IO options of its data
+  (compression, checksum, target);
 - **groups**: for each, its configuration epoch, its replicas with their
   role (in-sync or learner) and local copy count, its primary, and the
   replica list placement is steering towards.

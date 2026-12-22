@@ -23,9 +23,12 @@ commit: [what it found](#what-the-first-spike-found).
 ## Identities
 
 - **Pool id**: 15 bits.
-- **Object**: named by a byte string of up to 255 bytes, unique in its pool.
-- **Placement hash**: 48 bits of a keyed hash of the name; the key is the
-  pool's. Its top bits are the group.
+- **Object**: a blob or a map, named by a byte string of up to 255 bytes.
+  A name is unique in its pool among the objects of its kind: a blob and a
+  map may have the same name, and are two objects.
+- **Placement hash**: the top 48 bits of SipHash-2-4 of the kind and the
+  name, under a key that the pool was given when it was made and that the
+  cluster map holds. Its top bits are the group.
 - **Slot**: the hash plus a 16-bit number that tells apart names with the
   same hash. An object's header is at its slot. An object is found by
   scanning the few keys of its hash and comparing names; there are no probe
