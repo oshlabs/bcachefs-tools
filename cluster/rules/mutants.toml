@@ -23,4 +23,11 @@ exclude_re = [
 
     # At the longest wait there is, both sides of the comparison give it.
     'replace > with >= in Duration::scale_up',
+
+    # The length goes where the last block of the hash has zeroes: or
+    # and xor put it there alike.
+    'replace \| with \^ in siphash24',
+
+    # What a panic of the store in memory says of its log.
+    'replace Group::span -> String',
 ]

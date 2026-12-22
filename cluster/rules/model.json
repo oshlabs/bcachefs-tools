@@ -1,0 +1,375 @@
+{
+  "test": "cargo test -p bcachefs-cluster-core model",
+  "rules": [
+    {
+      "name": "an entry is applied to an object that is at a later version",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        if self.held.get(&name).is_some_and(|(at, _)| at.seq >= seq) {",
+          "        if false {"
+        ]
+      ]
+    },
+    {
+      "name": "what is listed and ahead of an entry is missing as of an earlier one",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "            if let Some(x) = self.missing.get_mut(&name) {\n                *x = seq;\n            }\n            return;",
+          "            return;"
+        ]
+      ]
+    },
+    {
+      "name": "an entry without its bytes leaves its object whole",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "            _ => self.lost(id, name, seq, events),",
+          "            _ => {}"
+        ]
+      ]
+    },
+    {
+      "name": "a write changes a blob that is not whole",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "            (Action::Write { at }, Some(bytes)) if whole => {",
+          "            (Action::Write { at }, Some(bytes)) => {"
+        ]
+      ]
+    },
+    {
+      "name": "a write that changes nothing is not the last entry its blob did not get",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        if self.missing.insert(name.clone(), x).is_none() {",
+          "        if !self.missing.contains_key(&name) && self.missing.insert(name.clone(), x).is_none() {"
+        ]
+      ]
+    },
+    {
+      "name": "a batch leaves a map whole that was not",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                if !whole {",
+          "                if false {"
+        ]
+      ]
+    },
+    {
+      "name": "a map that is not whole does not take the keys of a batch",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "            (Action::Batch, Some(bytes)) => {",
+          "            (Action::Batch, Some(bytes)) if whole => {"
+        ]
+      ]
+    },
+    {
+      "name": "a whole put leaves what was missing listed",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                self.held.insert(name.clone(), (version, Data::Blob(bytes)));\n                self.found(id, name, events);",
+          "                self.held.insert(name.clone(), (version, Data::Blob(bytes)));"
+        ]
+      ]
+    },
+    {
+      "name": "a delete leaves what was missing listed",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                self.held.remove(&name);\n                self.found(id, name, events);",
+          "                self.held.remove(&name);"
+        ]
+      ]
+    },
+    {
+      "name": "a write does not give its blob its version",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                blob.0 = version;",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a batch does not give its map its version",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                map.0 = version;",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "an entry keeps its bytes when it is applied",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "entry.action, payload.take());",
+          "entry.action, payload.clone());"
+        ]
+      ]
+    },
+    {
+      "name": "an install is taken for what is not listed",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        if self.missing.get(&name).is_none_or(|x| as_of < *x) {",
+          "        if self.missing.get(&name).is_some_and(|x| as_of < *x) {"
+        ]
+      ]
+    },
+    {
+      "name": "an install is taken as of any entry",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        if self.missing.get(&name).is_none_or(|x| as_of < *x) {",
+          "        if self.missing.get(&name).is_none() {"
+        ]
+      ]
+    },
+    {
+      "name": "an install leaves its object listed",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        self.found(id, name, events);\n        true",
+          "        true"
+        ]
+      ]
+    },
+    {
+      "name": "a log that begins again is filled from a source that has applied less",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                self.missing.values_mut().for_each(|x| *x = base);",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a log that begins again leaves what the replica holds whole",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                self.cursor = Some(NameHash(0));",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "what a backfill has not reached is whole",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        !self.missing.contains_key(name) && self.cursor.is_none_or(|cursor| name.0 < cursor)",
+          "        !self.missing.contains_key(name)"
+        ]
+      ]
+    },
+    {
+      "name": "what differs is missing as of nothing",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                self.lost(id, name, self.applied, events);",
+          "                self.lost(id, name, 0, events);"
+        ]
+      ]
+    },
+    {
+      "name": "the head that is trimmed does not leave its epoch",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                    (self.base, self.base_epoch) = (upto, last.epoch);",
+          "                    self.base = upto;"
+        ]
+      ]
+    },
+    {
+      "name": "an object is fetched as of the end of the log",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                (self.applied, content)",
+          "                (self.end(), content)"
+        ]
+      ]
+    },
+    {
+      "name": "a scan is as of the end of the log",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                Answer::Scan { as_of: self.applied, objects, next }",
+          "                Answer::Scan { as_of: self.end(), objects, next }"
+        ]
+      ]
+    },
+    {
+      "name": "a scan does not show what is listed and not held",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                names.extend(self.missing.range(first(from)..).map(|(name, _)| (name, Err(Missing))));",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a page of names ends between two of one hash",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        if page.len() >= limit as usize && last != Some(hash) {",
+          "        if page.len() >= limit as usize {"
+        ]
+      ]
+    },
+    {
+      "name": "an install that is taken is not durable when it is answered",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        let durably = answer == Answer::Installed(true) || matches!(request, Request::Scanned { .. } | Request::Drop);",
+          "        let durably = matches!(request, Request::Scanned { .. } | Request::Drop);"
+        ]
+      ]
+    },
+    {
+      "name": "a move of the cursor is not durable when it is answered",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "matches!(request, Request::Scanned { .. } | Request::Drop);",
+          "matches!(request, Request::Drop);"
+        ]
+      ]
+    },
+    {
+      "name": "a drop is not durable when it is answered",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "matches!(request, Request::Scanned { .. } | Request::Drop);",
+          "matches!(request, Request::Scanned { .. });"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that was dropped is told of",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        if dropped {",
+          "        if false {"
+        ]
+      ]
+    },
+    {
+      "name": "bytes staged for a replica outlive it",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                self.staged.retain(|_, (of, ..)| *of != group);",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a replica that is made again counts on",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                self.counted.remove(&group);",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a flush is told as the first persist it covers",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                    persisted = Some(persist.seq);",
+          "                    persisted = persisted.or(Some(persist.seq));"
+        ]
+      ]
+    },
+    {
+      "name": "what was asked last is durable first",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        for asked in self.asked.drain(..upto) {",
+          "        for asked in self.asked.drain(self.asked.len() - upto..) {"
+        ]
+      ]
+    },
+    {
+      "name": "a crash keeps what was not durable",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        self.now = self.durable.clone();",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a crash keeps what was asked and is not durable",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        self.asked.clear();",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "staged bytes outlive a crash",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        self.staged.clear();",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a group counts on after a crash",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        self.counted.clear();",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "what was to tell is told after a crash",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        self.events.clear();",
+          ""
+        ]
+      ]
+    }
+  ]
+}

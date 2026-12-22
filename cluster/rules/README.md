@@ -10,7 +10,7 @@ changes that were written by hand, one for a rule.
 
 [cargo-mutants](https://mutants.rs) changes what can be changed without
 knowing the code: one operator for another, the body of a function for a
-value, a field or a match arm left out. Of the core that is some 930
+value, a field or a match arm left out. Of the core that is some 1100
 changes, and four minutes:
 
     cargo mutants --config cluster/rules/mutants.toml \
@@ -53,18 +53,21 @@ in the tree that is worked in.
 |---|---|
 | authority.json | 76 |
 | map.json | 53 |
+| model.json | 37 |
 | placement.json | 28 |
 | raft.json | 23 |
 | voters.json | 19 |
 
-As of 2026-12-22. The unit tests catch every rule, and that is kept: a
-rule comes with a test that catches it. What a simulator notices is not
-kept, since it measures the simulator rather than sets a bar: of 236
-rules that the simulators were run against before the tables were cut,
-they noticed 140. The voters and the targets are chosen by functions
-that the simulator of the authority asks too, so its runs notice a wrong
-choice only when the cluster then fails to settle; the scenarios, which
-say where the votes and the copies are to be, notice some more.
+As of 2026-12-23. model.json has the rules of the store in memory, which
+no simulator runs on yet. The unit tests catch every rule, and that is
+kept: a rule comes with a test that catches it. What a simulator notices
+is not kept, since it measures the simulator rather than sets a bar: of
+236 rules that the simulators were run against before the tables were
+cut, they noticed 140. The voters and the targets are chosen by
+functions that the simulator of the authority asks too, so its runs
+notice a wrong choice only when the cluster then fails to settle; the
+scenarios, which say where the votes and the copies are to be, notice
+some more.
 
 ## What is left to the tool
 
