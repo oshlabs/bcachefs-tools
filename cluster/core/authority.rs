@@ -185,6 +185,8 @@ struct Lead {
     /// committed then.
     looked:  Instant,
     held:    Index,
+    /// The entry before the next took the voters a step.
+    stepped: bool,
 }
 
 /// A change that stands on what the leader knows of the leases (L4, P2):
@@ -675,8 +677,10 @@ impl Authority {
 
     /// The leader's next entry, if it is time for one: what it has to change
     /// itself; or else a step of the voters towards what the map asks for
-    /// (voters.rs); or else what others ask for, which so cannot keep the
-    /// voters as they are.
+    /// (voters.rs); or else what others ask for. Those two take turns.
+    /// Requests that keep coming so do not keep the voters as they are; and
+    /// the steps, of which the last may take the lead from this node and
+    /// what waits with it, do not keep the answers back.
     fn propose(&mut self, now: Instant, io: &mut Io) {
         let Some(lead) = &mut self.lead else { return };
         if !lead.dirty || lead.flight.is_some() || self.raft.snap().index < lead.from {
@@ -687,7 +691,8 @@ impl Authority {
         let mut out = Out::default();
         let mut changes = lead.duties(&self.map, now);
         let mut voters = None;
-        if changes.is_empty() && now >= lead.looked + self.cfg.round && self.raft.voters_settled() {
+        let turn = !lead.stepped || lead.queue.is_empty();
+        if changes.is_empty() && turn && now >= lead.looked + self.cfg.round && self.raft.voters_settled() {
             // A node follows when it has answered since the look before,
             // and has what was committed then. One that the leader only
             // takes to be there would hold a vote that the quorum may need
@@ -701,6 +706,7 @@ impl Authority {
             let next = voters::step(self.raft.voters(), &goal, me, ready);
             voters = next.and_then(|next| self.raft.propose_voters(now, next, io, &mut out));
         }
+        lead.stepped = voters.is_some();
         lead.flight = match voters {
             Some(index) => Some(Flight { index, ..Flight::default() }),
             None => {
@@ -1653,6 +1659,32 @@ mod tests {
         b.release();
         b.run(500);
         assert_eq!((b.led().nodes()[&n(3)].nonce, b.voters()), (5, vec![1, 2, 4]));
+    }
+
+    #[test]
+    fn what_others_ask_goes_between_the_steps_of_the_voters() {
+        // Node 4 gets the vote of node 3, in two steps that each take
+        // longer than a round
+        let mut b = Bench::new(4);
+        b.park = Some(|from, _, m| from == n(1) && matches!(m, msg::Message::Raft(raft::Message::Append { .. })));
+        b.request(1, vec![Change::State { node: n(3), state: StoreState::Draining }]);
+        b.run(150);
+        b.pass();
+        assert_eq!(b.voters(), [1, 2, 3, 4]);
+
+        b.inject(2, 1, Message::Propose { id: 7, changes: vec![Change::Remove { node: n(9) }] });
+        b.run(150);
+        b.pass();
+        let next = b.lead().flight.as_ref().expect("on its way").index;
+        assert!(matches!(b.a(1).raft.entry(next).unwrap().body, Body::Command(_)));
+        assert_eq!(b.voters(), [1, 2, 3, 4]);
+
+        b.run(150);
+        b.pass();
+        assert_eq!(b.voters(), [1, 2, 4]);
+        b.release();
+        b.run(500);
+        assert_eq!(b.voters(), [1, 2, 4]);
     }
 
     #[test]
