@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bcachefs_cluster_core::authority::Authority;
 use bcachefs_cluster_core::ids::{NodeId, Uuid};
 use bcachefs_cluster_core::map::{About, Apart, Change, Kind, Map, Policy, StoreState};
+use bcachefs_cluster_core::object::HashKey;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::record;
 
@@ -138,7 +139,8 @@ impl Cluster {
     fn pool(&mut self, copies: u8) {
         let policy = Policy { copies, min: 1, apart: Apart::Host };
         let groups = vec![(BTreeMap::from([(NodeId(1), copies)]), NodeId(1)); GROUPS];
-        self.step(&[Change::CreatePool { name: "pool".into(), policy, groups }], |map| !map.pools().is_empty());
+        let pool = Change::CreatePool { name: "pool".into(), key: HashKey([0; 16]), policy, groups };
+        self.step(&[pool], |map| !map.pools().is_empty());
     }
 
     fn voters(&self) -> Vec<u32> {

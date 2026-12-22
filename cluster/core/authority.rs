@@ -920,6 +920,7 @@ impl Authority {
 mod tests {
     use super::*;
     use crate::map::{Apart, Kind, Policy};
+    use crate::object::HashKey;
     use crate::record::Persist;
 
     type Records = BTreeMap<RecordKey, Vec<u8>>;
@@ -1199,7 +1200,8 @@ mod tests {
         fn pool_named(&mut self, name: &str, stores: &[u32]) {
             let policy = Policy { copies: stores.len() as u8, min: 1, apart: Apart::Host };
             let replicas = stores.iter().map(|id| (n(*id), 1)).collect();
-            let pool = Change::CreatePool { name: name.into(), policy, groups: vec![(replicas, n(stores[0]))] };
+            let groups = vec![(replicas, n(stores[0]))];
+            let pool = Change::CreatePool { name: name.into(), key: HashKey([0; 16]), policy, groups };
             assert_eq!(self.ask(1, vec![pool]), [Ok(())]);
         }
 
@@ -1791,7 +1793,8 @@ mod tests {
     fn stacked(b: &mut Bench, on: &[u32]) {
         let policy = Policy { copies: 2, min: 1, apart: Apart::Host };
         let groups = on.iter().map(|store| (BTreeMap::from([(n(*store), 2)]), n(*store))).collect();
-        assert_eq!(b.ask(1, vec![Change::CreatePool { name: "stacked".into(), policy, groups }]), [Ok(())]);
+        let pool = Change::CreatePool { name: "stacked".into(), key: HashKey([0; 16]), policy, groups };
+        assert_eq!(b.ask(1, vec![pool]), [Ok(())]);
     }
 
     fn stores(of: &[(u32, u8)]) -> placement::Target {

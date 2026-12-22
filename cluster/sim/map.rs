@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bcachefs_cluster_core::ids::{Epoch, GroupId, Incarnation, NodeId, PoolId, Uuid};
 use bcachefs_cluster_core::map::{About, Apart, Applied, Change, Kind, Map, Policy, Refused, Role, Settings, StoreState};
+use bcachefs_cluster_core::object::HashKey;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::{record, wire};
 
@@ -352,7 +353,8 @@ impl Gen {
                         (replicas, primary)
                     })
                     .collect();
-                Change::CreatePool { name: format!("pool{}", self.rng.below(3)), policy, groups }
+                let name = format!("pool{}", self.rng.below(3));
+                Change::CreatePool { name, key: HashKey([0; 16]), policy, groups }
             }
             54..61 => Change::Shrink { group, epoch, node: self.member(map, group, Some(Role::InSync)) },
             61..70 => Change::Promote { group, epoch, node: self.member(map, group, Some(Role::Learner)) },

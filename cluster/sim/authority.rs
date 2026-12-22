@@ -33,6 +33,7 @@ use bcachefs_cluster_core::map::{
     Apart, Change, Group, Kind, Map, Named, Policy, Refused, Role, Settings, StoreState,
 };
 use bcachefs_cluster_core::msg::Message;
+use bcachefs_cluster_core::object::HashKey;
 use bcachefs_cluster_core::raft::Term;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::time::{Duration, Instant};
@@ -688,7 +689,7 @@ fn pool(rng: &mut Rng, map: &Map) -> Option<Change> {
         })
         .collect();
     let policy = Policy { copies: copies as u8, min: 1, apart: Apart::Host };
-    Some(Change::CreatePool { name: format!("pool{}", map.pools().len()), policy, groups })
+    Some(Change::CreatePool { name: format!("pool{}", map.pools().len()), key: HashKey([0; 16]), policy, groups })
 }
 
 /// What a group's primary would ask for, or whoever moves the group: a

@@ -24,6 +24,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ids::{Epoch, GroupId, Incarnation, NodeId, PoolId, Uuid};
+use crate::object::HashKey;
 use crate::record::{self, kind, RecordKey, RecordOp};
 use crate::time::Duration;
 use crate::wire::{self, DecodeError, Wire};
@@ -148,6 +149,8 @@ pub struct Pool {
     pub name:   String,
     /// A power of two.
     pub groups: u32,
+    /// Of the hash that places its objects.
+    pub key:    HashKey,
     pub policy: Policy,
 }
 
@@ -256,7 +259,8 @@ pub enum Change {
 
     /// A pool, and for each of its groups the replicas with the copies each
     /// keeps, and the primary. All are in sync: there is nothing to fill.
-    CreatePool { name: String, policy: Policy, groups: Vec<(BTreeMap<NodeId, u8>, NodeId)> },
+    /// Whoever proposes the pool draws its key.
+    CreatePool { name: String, key: HashKey, policy: Policy, groups: Vec<(BTreeMap<NodeId, u8>, NodeId)> },
 
     // A change to a group names the epoch of the group that it was computed
     // against, and is refused if the group has changed since (2.2), also by
@@ -622,7 +626,7 @@ impl Map {
                 touched.nodes.insert(*node);
             }
 
-            Change::CreatePool { name, policy, groups } => {
+            Change::CreatePool { name, key, policy, groups } => {
                 if self.pools.values().any(|p| p.name == *name) {
                     return Err(Refused::PoolName);
                 }
@@ -650,7 +654,8 @@ impl Map {
 
                 let pool = PoolId(self.next_pool);
                 self.next_pool = pool.0.checked_add(1).ok_or(Refused::PoolIds)?;
-                self.pools.insert(pool, Pool { name: name.clone(), groups: groups.len() as u32, policy: *policy });
+                let made = Pool { name: name.clone(), groups: groups.len() as u32, key: *key, policy: *policy };
+                self.pools.insert(pool, made);
                 touched.header = true;
                 touched.pools.insert(pool);
 
@@ -955,7 +960,7 @@ wire_struct!(Settings { heartbeat, lease, rho, down_out });
 wire_struct!(About { name, rack, addrs, capacity, max_copies });
 wire_struct!(Node { uuid, kind, about, incarnation, nonce, up, state, votes });
 wire_struct!(Policy { copies, min, apart });
-wire_struct!(Pool { name, groups, policy });
+wire_struct!(Pool { name, groups, key, policy });
 wire_struct!(Replica { role, copies });
 wire_struct!(Named { node, incarnation });
 wire_struct!(Group { epoch, replicas, named, released, target });
@@ -970,7 +975,7 @@ wire_sum!(Change {
     State         = 5 { node, state },
     Describe      = 6 { node, about },
     Remove        = 7 { node },
-    CreatePool    = 10 { name, policy, groups },
+    CreatePool    = 10 { name, key, policy, groups },
     Shrink        = 20 { group, epoch, node },
     Promote       = 21 { group, epoch, node },
     Release       = 22 { group, epoch },
@@ -985,6 +990,8 @@ wire_sum!(Change {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KEY: HashKey = HashKey([7; 16]);
 
     fn n(id: u32) -> NodeId {
         NodeId(id)
@@ -1069,7 +1076,7 @@ mod tests {
                 .map(|(replicas, primary)| (replicas.iter().map(|(id, c)| (n(*id), *c)).collect(), n(*primary)))
                 .collect();
             let policy = Policy { copies, min: 1, apart: Apart::Host };
-            self.one(Change::CreatePool { name: "data".into(), policy, groups }).unwrap();
+            self.one(Change::CreatePool { name: "data".into(), key: KEY, policy, groups }).unwrap();
         }
 
         fn group(&self, index: u32) -> &Group {
@@ -1290,7 +1297,8 @@ mod tests {
         let mut b = Bench::new(2);
         let policy = Policy { copies: 4, min: 1, apart: Apart::Host };
         let groups = vec![(BTreeMap::from([(n(1), 4)]), n(1))];
-        assert_eq!(b.one(Change::CreatePool { name: "data".into(), policy, groups }), Err(Refused::TooManyCopies));
+        let pool = Change::CreatePool { name: "data".into(), key: KEY, policy, groups };
+        assert_eq!(b.one(pool), Err(Refused::TooManyCopies));
 
         b.pool(4, &[(&[(1, 3)], 1)]);
         let learner = Change::AddLearner { group: g(0), epoch: b.at(0), node: n(2), copies: 4 };
@@ -1358,6 +1366,7 @@ mod tests {
         let both: BTreeMap<NodeId, u8> = [(n(1), 1), (n(2), 1)].into();
         let pool = |name: &str, min: u8, groups: Vec<(BTreeMap<NodeId, u8>, NodeId)>| Change::CreatePool {
             name: name.into(),
+            key: KEY,
             policy: Policy { copies: 2, min, apart: Apart::Host },
             groups,
         };
@@ -1383,7 +1392,7 @@ mod tests {
 
         assert_eq!(b.one(pool("data", 1, two.clone())), Ok(()));
         let made = b.map.epoch();
-        assert_eq!(b.map.pools()[&PoolId(1)].groups, 2);
+        assert_eq!((b.map.pools()[&PoolId(1)].groups, b.map.pools()[&PoolId(1)].key), (2, KEY));
         for (index, primary) in [(0, 1), (1, 2)] {
             let group = b.group(index);
             assert_eq!((group.epoch, group.primary(), group.copies()), (made, Some(n(primary)), 2));

@@ -107,6 +107,7 @@ mod tests {
     use super::*;
     use crate::ids::{Epoch, GroupId, PoolId, Uuid};
     use crate::map::{About, Apart, Change, Policy, Settings};
+    use crate::object::HashKey;
 
     fn n(id: u32) -> NodeId {
         NodeId(id)
@@ -154,7 +155,8 @@ mod tests {
         fn pool(&mut self, stores: &[u32]) {
             let policy = Policy { copies: stores.len() as u8, min: 1, apart: Apart::Host };
             let replicas = stores.iter().map(|id| (n(*id), 1)).collect();
-            self.change(Change::CreatePool { name: "pool".into(), policy, groups: [(replicas, n(stores[0]))].into() });
+            let groups = [(replicas, n(stores[0]))].into();
+            self.change(Change::CreatePool { name: "pool".into(), key: HashKey([0; 16]), policy, groups });
         }
 
         fn down(&mut self, id: u32) {

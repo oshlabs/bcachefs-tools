@@ -220,6 +220,7 @@ mod tests {
     use super::*;
     use crate::ids::{Epoch, PoolId, Uuid};
     use crate::map::{About, Settings};
+    use crate::object::HashKey;
     use crate::rand::Rng;
 
     /// A store: its rack, its capacity and the copies it has disks for.
@@ -264,7 +265,8 @@ mod tests {
             let (name, policy) = (alloc::format!("pool{}", self.map.pools().len()), Policy { copies, min: 1, apart });
             let disks = self.map.nodes()[&NodeId(1)].about.max_copies.max(1);
             let group = (BTreeMap::from([(NodeId(1), copies.min(disks))]), NodeId(1));
-            self.change(Change::CreatePool { name, policy, groups: alloc::vec![group; groups] });
+            let groups = alloc::vec![group; groups];
+            self.change(Change::CreatePool { name, key: HashKey([0; 16]), policy, groups });
             self.place();
             *self.map.pools().keys().next_back().unwrap()
         }
@@ -354,7 +356,7 @@ mod tests {
         let mut b = Bench::new(&[("", 1, 2), ("", 4, 2), ("", 1, 1)]);
         let policy = Policy { copies: 2, min: 1, apart: Apart::Disk };
         let groups = alloc::vec![(BTreeMap::from([(NodeId(1), 1), (NodeId(2), 1)]), NodeId(1))];
-        b.change(Change::CreatePool { name: "pool".into(), policy, groups });
+        b.change(Change::CreatePool { name: "pool".into(), key: HashKey([0; 16]), policy, groups });
         assert_eq!(b.place(), 0);
         b.change(Change::Down { node: NodeId(3), primaries: BTreeMap::new() });
         b.change(Change::Remove { node: NodeId(3) });
@@ -472,7 +474,7 @@ mod tests {
             let policy = Policy { copies, min: 1, apart: Apart::Disk };
             let stores = |of: &[(u32, u8)]| of.iter().map(|(id, copies)| (NodeId(*id), *copies)).collect::<Target>();
             let groups = alloc::vec![(stores(replicas), NodeId(replicas[0].0))];
-            self.change(Change::CreatePool { name, policy, groups });
+            self.change(Change::CreatePool { name, key: HashKey([0; 16]), policy, groups });
             let group = *self.map.groups().keys().next_back().unwrap();
             self.change(Change::Target { group, target: stores(target) });
             group
