@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! The cluster's logic as cores: state machines that are handed events and the
+//! time, and hand back what to send and what to persist. They have no clocks,
+//! threads, sockets or disks, so the simulator, the node daemon and later the
+//! kernel run the same code. doc/cluster/architecture.md has the design.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod ids;
+pub mod rand;
+pub mod time;
+pub mod wire;

@@ -126,6 +126,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcachefs-cluster-core"
+version = "0.1.0"
+
+[[package]]
 name = "bcachefs-cstruct-macros"
 version = "0.1.0"
 dependencies = [
