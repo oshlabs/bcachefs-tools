@@ -519,11 +519,11 @@ module group {
     }
   }
 
-  /// 4.2 and 4.3: the primary sends m its log from entry k on. A learner may
-  /// get the entries the primary has applied without their payload. What is
-  /// not committed yet always travels with it, or a commit would count a
-  /// replica that does not hold the data.
-  action sendFrom(p: Node, g: Group, m: Node, k: int, strip: bool): bool = {
+  /// 4.2 and 4.3: the primary sends m the entries of its log after k, as far
+  /// as j. A learner may get the entries the primary has applied without
+  /// their payload. What is not committed yet always travels with it, or a
+  /// commit would count a replica that does not hold the data.
+  action sendPart(p: Node, g: Group, m: Node, k: int, j: int, strip: bool): bool = {
     val me = replicas.get((p, g))
     val c = cfgOf(p, g)
     val bare =
@@ -534,23 +534,29 @@ module group {
       m != p,
       c.insync.union(c.learners).contains(m),
       k >= me.base,
-      k <= me.log.length(),
+      k <= j,
+      j <= me.log.length(),
       becomes(maps, seen, nodes, replicas,
               { ...net, appends: net.appends.union(Set({
                   group: g, epoch: c.epoch, to: m,
                   prev: k, prevEpoch: if (k == 0) -1 else me.log[k - 1].epoch,
-                  entries: me.log.slice(k, me.log.length()),
-                  nopay: me.nopay.union(bare).filter(s => s > k),
+                  entries: me.log.slice(k, j),
+                  nopay: me.nopay.union(bare).filter(s => s > k and s <= j),
                   commit: me.commit,
                 })) },
               ghost),
     }
   }
 
+  action sendFrom(p: Node, g: Group, m: Node, k: int, strip: bool): bool =
+    sendPart(p, g, m, k, replicas.get((p, g)).log.length(), strip)
+
   action send(p: Node, g: Group, m: Node): bool = {
-    nondet k = replicas.get((p, g)).base.to(replicas.get((p, g)).log.length()).oneOf()
+    val len = replicas.get((p, g)).log.length()
+    nondet k = replicas.get((p, g)).base.to(len).oneOf()
+    nondet j = k.to(len).oneOf()
     nondet strip = Set(false, true).oneOf()
-    sendFrom(p, g, m, k, strip)
+    sendPart(p, g, m, k, j, strip)
   }
 
   /// What a replica makes of an append. It takes it only from the primary

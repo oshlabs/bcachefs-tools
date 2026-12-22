@@ -23,7 +23,8 @@ here first. Rule and invariant numbers are the protocol's.
   clocks that run at different rates, and a command to mark the node down
   that is proposed by one leader and may be committed by the next.
 - **Messages** are a set that only grows. Any message may be delivered at
-  any time, and more than once; none has to be.
+  any time, and more than once; none has to be. An append carries any
+  number of entries that follow one another in the primary's log.
 - **A crash** loses what a node had not flushed, and everything it kept in
   memory: its role, what its replicas acknowledged, the commit point beyond
   what it applied.
