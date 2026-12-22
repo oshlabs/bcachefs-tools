@@ -757,9 +757,6 @@ impl Map {
                 let g = at(&mut self.groups, group, epoch, now)?;
                 let in_sync = g.copies();
                 let r = g.replicas.get_mut(node).ok_or(Refused::NoReplica)?;
-                if *copies == r.copies {
-                    return Err(Refused::Done);
-                }
                 if *copies == 0 {
                     return Err(Refused::NoCopy);
                 }
@@ -767,6 +764,8 @@ impl Map {
                     if *copies > self.nodes[node].about.max_copies {
                         return Err(Refused::TooManyCopies);
                     }
+                } else if *copies == r.copies {
+                    return Err(Refused::Done);
                 } else if r.role == Role::InSync {
                     let left = in_sync - (r.copies - *copies) as u32;
                     if left < self.pools[&group.pool].policy.copies as u32 {
