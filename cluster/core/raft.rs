@@ -120,7 +120,11 @@ struct Peer {
 enum Role {
     Follower,
     PreCandidate(BTreeSet<NodeId>),
-    Candidate(BTreeSet<NodeId>),
+    /// The votes so far. The term and this node's own vote are not durable
+    /// while @persist is set, and nothing is won before they are: a node
+    /// that led, crashed and forgot the term would vote for another leader of
+    /// it.
+    Candidate { votes: BTreeSet<NodeId>, persist: Option<u64> },
     Leader {
         peers:     BTreeMap<NodeId, Peer>,
         /// The first entry of this term: once it has committed, so has all
@@ -370,8 +374,8 @@ impl Raft {
         io.send(to, msg::Message::Raft(m));
     }
 
-    fn persist_hard(&self, io: &mut Io) {
-        io.persist(vec![record::put(HARD, &self.hard)]);
+    fn persist_hard(&self, io: &mut Io) -> u64 {
+        io.persist(vec![record::put(HARD, &self.hard)])
     }
 
     fn follow(&mut self, now: Instant, term: Term, io: &mut Io) {
@@ -413,7 +417,7 @@ impl Raft {
                 if let Role::PreCandidate(grants) = &mut self.role && term == asked && voter {
                     grants.insert(from);
                     if grants.len() >= quorum {
-                        self.stand(now, io, out);
+                        self.stand(now, io);
                     }
                 }
             }
@@ -439,9 +443,9 @@ impl Raft {
                     return self.follow(now, term, io);
                 }
                 let (voter, quorum) = (self.voters.contains(&from), self.quorum());
-                if let Role::Candidate(votes) = &mut self.role && granted && term == self.hard.term && voter {
+                if let Role::Candidate { votes, persist } = &mut self.role && granted && term == self.hard.term && voter {
                     votes.insert(from);
-                    if votes.len() >= quorum {
+                    if votes.len() >= quorum && persist.is_none() {
                         self.lead(now, io, out);
                     }
                 }
@@ -523,7 +527,7 @@ impl Raft {
             let elected = own.len() >= self.quorum();
             self.role = Role::PreCandidate(own);
             if elected {
-                return self.stand(now, io, out);
+                return self.stand(now, io);
             }
             let m = Message::PreVote { term: Term(self.hard.term.0 + 1), last: self.last(), last_term: self.last_term() };
             for v in self.voters.iter().filter(|v| **v != self.cfg.id) {
@@ -532,16 +536,11 @@ impl Raft {
         }
     }
 
-    fn stand(&mut self, now: Instant, io: &mut Io, out: &mut Out) {
+    fn stand(&mut self, now: Instant, io: &mut Io) {
         self.hard = Hard { term: Term(self.hard.term.0 + 1), voted_for: Some(self.cfg.id) };
-        self.persist_hard(io);
+        let persist = Some(self.persist_hard(io));
         self.reset_election(now);
-        let own = self.own_vote();
-        let elected = own.len() >= self.quorum();
-        self.role = Role::Candidate(own);
-        if elected {
-            return self.lead(now, io, out);
-        }
+        self.role = Role::Candidate { votes: BTreeSet::new(), persist };
         let m = Message::Vote { term: self.hard.term, last: self.last(), last_term: self.last_term() };
         for v in self.voters.iter().filter(|v| **v != self.cfg.id) {
             self.send(io, *v, m.clone());
@@ -763,6 +762,14 @@ impl Raft {
         while self.pending.front().is_some_and(|p| p.0 <= seq) {
             let (_, index) = self.pending.pop_front().expect("a front");
             self.durable = self.durable.max(index);
+        }
+        let (own, quorum) = (self.own_vote(), self.quorum());
+        if let Role::Candidate { votes, persist } = &mut self.role && persist.is_some_and(|p| p <= seq) {
+            *persist = None;
+            votes.extend(own);
+            if votes.len() >= quorum {
+                self.lead(now, io, out);
+            }
         }
         self.advance(now, io, out);
     }
@@ -1053,6 +1060,17 @@ mod tests {
         c.pass(2000);
         c.propose(b"c");
         assert_eq!(c.applied(1), [b"a", b"b", b"c"]);
+    }
+
+    #[test]
+    fn a_lone_voter_leads_once_its_vote_is_durable() {
+        let mut c = Cluster::new(1);
+        let now = c.now + Duration::from_millis(2000);
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        n.raft.tick(now, &mut n.io, &mut Out::default());
+        assert!(!n.raft.is_leader());
+        n.flush(now);
+        assert!(n.raft.is_leader());
     }
 
     #[test]
