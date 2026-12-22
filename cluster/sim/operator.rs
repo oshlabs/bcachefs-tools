@@ -8,7 +8,8 @@
 //! In failover() two stores have a witness, and one of the stores goes for
 //! good: the other and the witness are still most of the voters, so the
 //! store that is left leads every group by itself, and nobody has to say
-//! so (doc/cluster/protocol.md, 2.5).
+//! so (doc/cluster/protocol.md, 2.5). In pair() two stores have none, and
+//! the one that has no vote waits for the other.
 //!
 //! After every step the faults pause and the cluster has to settle, as at
 //! the quiet ends of authority.rs. Every group then has its copies where
@@ -234,6 +235,41 @@ pub fn failover(seed: u64) -> Outcome {
     c.check.outcome(&c.w, 1)
 }
 
+/// One run: two stores with a pool of two copies, and no witness, which is
+/// what a cluster is left as when its witness is lost
+/// (doc/cluster/protocol.md, 2.5). One of the two votes. While it is away
+/// the other changes nothing and serves nothing, and nobody promotes it;
+/// when it is back the cluster is as it was. Then the other goes for good,
+/// and the one that votes keeps every group by itself.
+pub fn pair(seed: u64) -> Outcome {
+    let mut c = Cluster::new(seed);
+    c.pool(2);
+    c.join(2, Kind::Store);
+    c.placed(&[1, 1]);
+    let [voter] = c.voters()[..] else { panic!("two stores without a witness vote as {:?}", c.voters()) };
+    let (voter, other) = (NodeId(voter), NodeId(3 - voter));
+
+    c.w.crash(voter);
+    let epoch = c.check.model.epoch();
+    c.shells.rest(&mut c.w, &mut c.check, &BTreeSet::from([voter]), 30 * SEC);
+    let n = c.w.machine(other).expect("it runs");
+    let waits = !n.a.raft().is_leader() && !n.a.holds_lease(c.w.local(other));
+    assert!(waits, "{other:?} leads or holds a lease, and the voter is away");
+    assert_eq!(c.check.model.epoch(), epoch, "the map has changed without its voter");
+
+    c.settle(&[], |_| true);
+    c.placed(&[1, 1]);
+    assert_eq!(c.voters(), [voter.0]);
+
+    c.w.crash(other);
+    c.dead.insert(other);
+    c.settle(&[], |map| map.nodes()[&other].state == StoreState::Out);
+    c.placed(&[2]);
+    assert!(c.check.model.groups().values().all(|g| g.primary() == Some(voter)));
+    assert_eq!(c.voters(), [voter.0]);
+    c.check.outcome(&c.w, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,9 +285,15 @@ mod tests {
     }
 
     #[test]
+    fn of_two_stores_without_a_witness_one_waits_for_the_other() {
+        crate::seeds(40, pair);
+    }
+
+    #[test]
     fn a_seed_is_a_run() {
         assert_eq!(resize(3), resize(3));
         assert_ne!(resize(3), resize(4));
         assert_eq!(failover(3), failover(3));
+        assert_eq!(pair(3), pair(3));
     }
 }
