@@ -80,3 +80,16 @@ pub fn apply(records: &mut BTreeMap<RecordKey, Vec<u8>>, ops: &[RecordOp]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_goes_with_both_its_ends() {
+        let key = |a| RecordKey::new(kind::RAFT_LOG, a, 0);
+        let mut records: BTreeMap<RecordKey, Vec<u8>> = (1..=5).map(|a| (key(a), Vec::new())).collect();
+        apply(&mut records, &[RecordOp::DeleteRange(key(2), key(4))]);
+        assert_eq!(records.into_keys().collect::<Vec<_>>(), [key(1), key(5)]);
+    }
+}

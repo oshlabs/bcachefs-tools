@@ -83,6 +83,20 @@ mod tests {
         assert!(seen.iter().all(|s| *s));
         assert_eq!(r.range(5, 5), 5);
         r.range(0, u64::MAX);
-        assert!(!r.chance(0, 10) && r.chance(10, 10));
+        assert!((0..1000).all(|_| !r.chance(0, 10) && r.chance(10, 10)));
+    }
+
+    #[test]
+    fn a_seed_gives_the_numbers_it_always_gave() {
+        // As the reference code of both has them: splitmix64 from 0, and
+        // xoshiro256** from the state 1, 2, 3, 4
+        let seeded = [0xe220_a839_7b1d_cdaf, 0x6e78_9e6a_a1b9_65f4, 0x06c4_5d18_8009_454f, 0xf88b_b8a8_724c_81ec];
+        assert_eq!(Rng::new(0).0, seeded);
+        let mut r = Rng([1, 2, 3, 4]);
+        let first = [
+            11520, 0, 1509978240, 1215971899390074240, 1216172134540287360, 607988272756665600,
+            16172922978634559625, 8476171486693032832, 10595114339597558777, 2904607092377533576,
+        ];
+        assert_eq!(core::array::from_fn::<u64, 10, _>(|_| r.u64()), first);
     }
 }

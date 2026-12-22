@@ -439,6 +439,35 @@ mod tests {
         assert_eq!(unpack::<u8>(&[1]), Err(DecodeError::Truncated));
     }
 
+    /// A value that has a field more from version 2 on.
+    #[derive(PartialEq, Eq, Debug)]
+    struct Grown {
+        first: u8,
+        later: u8,
+    }
+
+    impl Wire for Grown {
+        fn enc(&self, w: &mut Writer) {
+            self.first.enc(w);
+            if w.version() >= 2 {
+                self.later.enc(w);
+            }
+        }
+
+        fn dec(r: &mut Reader<'_>) -> Result<Self> {
+            let first = u8::dec(r)?;
+            Ok(Grown { first, later: if r.version() >= 2 { u8::dec(r)? } else { 0 } })
+        }
+    }
+
+    #[test]
+    fn a_field_that_came_later_is_written_and_read_from_its_version_on() {
+        let v = Grown { first: 1, later: 2 };
+        assert_eq!((encode(&v, 1), encode(&v, 2)), (vec![1], vec![1, 2]));
+        assert_eq!(Grown::dec(&mut Reader::new(&[1], 1)), Ok(Grown { first: 1, later: 0 }));
+        assert_eq!(Grown::dec(&mut Reader::new(&[1, 2], 2)), Ok(v));
+    }
+
     #[test]
     fn round_trip_and_every_prefix_fails() {
         let mut r = Rng::new(1);

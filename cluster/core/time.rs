@@ -107,3 +107,14 @@ impl Wire for Duration {
         Ok(Duration(Wire::dec(r)?))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_too_long_to_tell_is_the_longest_there_is() {
+        assert_eq!(Duration(u64::MAX).scale_up(3, 2), Duration(u64::MAX));
+        assert_eq!((Duration(3) * 2, Duration(u64::MAX) * 2), (Duration(6), Duration(u64::MAX)));
+    }
+}
