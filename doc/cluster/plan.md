@@ -68,13 +68,12 @@ whose maintainer does not know it exists.
   request.
 - **Three spikes**, on throwaway branches, each written up in the notes
   with a verdict on the assumptions it tested:
-  1. *A third data btree, end to end.* Declare `object_data`, write extents
-     through a minimal index update, read them back, let copygc and
-     reconcile move them, run fsck, pull a disk. Every site that had to
-     change is checked against the table in store.md. Also: the write
-     path's batches under a caller's index update, a wait for a journal
-     sequence number from outside the journal code, nonces under
-     encryption, and `snapshot_field` on a transactional btree.
+  1. *A third data btree, end to end.* Done: the store's design holds
+     ([store.md](store.md#what-the-first-spike-found)). The generic code
+     writes, reads, moves, checks and loses object data once the places
+     in store.md's table have learned the btree, in about 250 lines. Six
+     things the table did not have turned up, one of them a fsck repair
+     that fails on object data.
   2. *Sockets on the executors.* Accept, receive and send exist on the ring
      already. Add connect, shutdown, timeouts and cancellation; exchange
      framed messages between two processes; measure. Settle the shape of

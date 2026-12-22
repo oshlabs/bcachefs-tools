@@ -1,10 +1,10 @@
 # The native store
 
 Status: *agreed as the basis for the work in `fs/`*. This is kernel-grade
-code: the first spike in [plan.md](plan.md) tests the design, and what it
-changes comes back here before anything is built on it. Statements about
-existing code were read at upstream commit 3be67b523 (December 2026) and
-name functions, not lines, because the tree moves fast. Read, not run.
+code. Statements about existing code were read at upstream commit
+3be67b523 (December 2026) and name functions, not lines, because the tree
+moves fast. The first spike in [plan.md](plan.md) ran the design on that
+commit: [what it found](#what-the-first-spike-found).
 
 ## Principles
 
@@ -117,7 +117,9 @@ step below moves ownership in one transaction.
    records; the group's new end of log. One journal flush then covers all of
    them, and the waiting entries of every other group on the host. A flush
    reaches every disk with unflushed writes, so the staged data is durable
-   with it.
+   with it. Nothing waits for the flush with its transaction still locked:
+   the leaf it wrote stays locked, and the journal then writes an entry a
+   commit.
 3. *Apply.* One transaction: the header takes the new version, size and
    data id; a deletion record takes the old data; the group's applied point
    advances. The old extents are deleted in the background, and the record
@@ -193,8 +195,9 @@ header and returns "missing". The group layer fetches it from a peer
 
 ## Dead disks and media errors
 
-Read in the code; not yet run. A pulled-disk test is part of the first
-spike.
+Run in the first spike on image files: a device that fails its IO, a
+device taken offline, a device removed, and copies corrupted. Not yet run
+with a real disk pulled.
 
 - **The instance survives.** When the kernel reports a disk dead
   (`mark_dead()`), the device goes offline if `dev_may_offline()` allows it.
@@ -203,27 +206,36 @@ spike.
   (`no_sb_user_data_replicas`, 1.36). In userspace the path is IO errors:
   after `write_error_timeout` of failing writes the device is set read-only
   (`io_error_work()`). So with metadata on two devices, a dead data disk
-  leaves the instance running.
+  leaves the instance running. Nothing sets the device read-write again;
+  that is for whoever replaces the disk.
 - **Reads fail one by one.** `pick_read_device()` returns
   `no_device_to_read_from` for an extent whose only copy is on the missing
-  device.
+  device. The read succeeds again when the device is back.
 - **Writes in flight fail.** A write whose only replica failed is an error
-  (`write_io_error_keys()`). The store retries it; the allocator no longer
-  offers that device.
+  (`write_io_error_keys()`) and leaves nothing behind. The store retries
+  it. The allocator goes on offering the device until it is read-only, so
+  one retry is not enough: the store retries until then, or names the
+  failed device to the allocator.
 - **Dropping the device turns its extents into error keys** with reason
   `device_removed` (`drop_ptrs()`). They are found by walking the btrees
   (`dev_data_drop()`) or through backpointers; both are metadata and
-  survive the disk.
+  survive the disk. Without force, a removal that would lose data is
+  refused and leaves the device evacuating: reconcile moves its data off,
+  and the removal then succeeds.
+- **A bad copy heals itself** where there is another: the read is retried
+  on the other copy, and promote rewrites the bad one.
 - **Reopening** with the device missing needs `degraded=very`, which the
   daemon passes.
 
 What the store adds:
 
 - A hook where data loss is recorded. Today `damage::record_key()` records
-  loss for the extents btree only, by inode. For `object_data` the same
-  transaction marks the object's header missing for that range. If the
-  data is staged rather than live, the error key travels with it, and the
-  transaction that applies the entry marks the header.
+  loss for the extents btree only, by inode: after a forced removal,
+  object data has its error keys and no other record. For `object_data`
+  the transaction that makes an error key marks the object's header
+  missing for that range. If the data is staged rather than live, the
+  error key travels with it, and the transaction that applies the entry
+  marks the header.
 - The header's trigger keeps `objects_missing` in step, so the group layer
   can list what to fetch without scanning headers.
 - `drop_ptrs()` judges durability by the instance's `data_replicas`, and
@@ -240,28 +252,33 @@ applied, and the transaction that applies them clears the mark.
 A third data btree mostly works: device removal, gc of bucket generations,
 backpointer checks and data moves go by the btree's flags or by
 backpointers. These places name the data btrees and need a change. The
-first group are small and stand on their own.
+first spike made all but the last three, in about 250 lines. The first
+group are small and stand on their own.
 
 | Where | Today | Change |
 |---|---|---|
 | `promote_alloc()` | Takes the btree from the key type: reflink or extents | Take it from the read. As it is, a promote or self-heal of an object extent would run against the wrong btree. |
-| `commit_has_extents()`, `verify_disk_res()` | List extents, reflink, stripes | Go by the data flag. |
-| Reconcile scan, backpointer check | Leaves of extents and reflink only | Go by the data flag. |
+| `commit_has_extents()`, `verify_disk_res()` | List extents, reflink, stripes | Go by the data flag. The first decides whether a commit's open buckets wait for the journal: correctness, not an assertion. |
+| Reconcile scan, backpointer check, the lists of data btrees in reconcile's fsck | Leaves of extents and reflink only | Go by the data flag. |
 | `lost_data_passes()` | Per btree | An entry for `object_data`. |
+| `check_reconcile_work` | Walks every work btree to `SPOS_MAX` | To `POS_MAX` where the btree has no snapshots. As it is, fsck panics. |
+| `check_bp_dup()` | Two keys that claim one space are two versions of one extent, or are made indirect through reflink | Object data gives the space up: see [fsck](#fsck). As it is, the repair deletes one of two objects' keys, or writes a reflink pointer into `object_data` and the instance goes read-only. |
 | `data_to_rb_work_pos()` and back | Stripes at inode 0, reflink below 4096, extents above, unbounded | Bound extents below 2^63; an arm for bit 63. |
-| Reconcile scan cookies | fs, metadata, devices, inodes | A cookie for a pool or a group: a range of `object_data`. |
-| `get_io_opts()` | Mode from the key type; a user data key with snapshot 0 logs an error and gets filesystem options | Take the btree; a pool mode that reads the options from the pool and group the key's position names. About thirty callers. |
+| Reconcile scan cookies | fs, metadata, devices, inodes | No new kind. An inode cookie at the first position of a pool or a group is that range's. `new_needs_rb_allowed()` has to look it up, and not through its cache of one inode. |
+| `get_io_opts()` | Mode from the key type; a user data key with snapshot 0 logs an error and gets filesystem options | A pool mode, chosen by the key itself: an extent with snapshot 0 and bit 63 set. It reads the options from the pool and group the key's position names. No caller changes. |
 | `extent_update()` | Always reads and updates the inode | The inode step optional; options from the caller. |
 | `write()`, `WriteFor` | Index update is POSIX's, or a data move's | A variant carrying the btree and the caller's index update. |
 | `read()`, `Locate`, `extent_of()` | By subvolume and inode; the retry path looks up by inode | A walk and a lookup by btree and position, with no subvolume. |
-| Extent trigger | Counts every leaf extent under `Inum` by its inode field | Count object data under a pool type instead: one accounting key per pool, not per object. |
+| Extent trigger | Counts every leaf extent under `Inum` by its inode field: an accounting key an object | Count object data under a pool type instead: one accounting key per pool. |
 | `damage::record_key()` | Extents btree only | The hook described above. |
 | `drop_ptrs()` | Durability against `data_replicas`; losing the last copy needs force | Against the key's options; object data may be lost without force. |
-| Range delete | `fpunch_snapshot()` on extents | The same shape on `object_data`. |
+| Messages | A read error names an inode and an offset; a pool's scan cookie prints an empty path | Name the pool and the hash. |
 
 Not needed: nocow, inline data keys, and snapshots stay off for object
-data. Reflink is deeply tied to inodes and subvolumes
-(`remap_range()`); object clones through it are a later project.
+data. A range delete is `btree_delete_range()` as it is: with no snapshots
+there is nothing of `fpunch_snapshot()` to copy. Reflink is deeply tied to
+inodes and subvolumes (`remap_range()`); object clones through it are a
+later project.
 
 ## Options, local copies and reconcile
 
@@ -345,8 +362,11 @@ level; the spike found that too few.
 | First design | pool, hash | node number (24 bits), segment | 5 |
 | Chosen | pool, top 24 bits of the hash, node number (24 bits) | segment | 8 |
 
-The snapshot field would add four key bytes, if it can serve as such (see
-[Open](#open)).
+The snapshot field can add four key bytes: the first spike found it an
+ordinary key field on a transactional btree, through journal replay and
+fsck. Twelve bytes a level matter where keys arrive sorted, as a
+backfill's do: 5.1 lookups become 3.5 in the table above. Proposed: the
+segment is twelve bytes, its last four in the snapshot field.
 
 What it costs:
 
@@ -379,10 +399,18 @@ Repair never invents data. Where a local repair cannot be exact, the object
 is marked missing and fetched from a peer. On a one-node cluster it is
 reported damaged.
 
+Two keys that claim one space are such a case: the keys do not say which
+of them was written last. Object data gives the space up. Both keys become
+error keys and both objects are marked missing; if the other key is a
+file's, the file keeps the space.
+
 ## Accounting and capacity
 
 One new accounting type, per pool: objects, bytes, sectors on disk. Headers
-feed the first two through their trigger, extents the third.
+feed the first two through their trigger, extents the third. The spike
+counted extents under `Inum` at the pool's first position instead, which
+needs no new type and agrees with fsck's recount, but has no place for
+objects and bytes.
 
 Both personalities draw on one allocator. A cap on the cluster side is an
 option of the instance; the store reports the smaller of the cap's
@@ -423,9 +451,39 @@ Three implementations: the in-memory model, which is also the specification
 the native store is tested against; the native store called directly; and
 later the native store reached through the kernel.
 
-The shell must be able to wait for a journal sequence number without
-blocking a thread. The pieces are public (`FlushWait`, `Flush::attach()`);
-the first spike confirms that they compose from outside the journal code.
+The shell waits for the journal after a commit: the transaction's
+`journal_res_seq()`, then `flush_seq()`, with the transaction unlocked.
+The first spike did so from outside the journal code. That blocks a
+kthread, which costs 4 KiB while it waits. The form that blocks nothing
+is a `FlushWait` attached to the flush (`Flush::attach()`): read, not run.
+
+## What the first spike found
+
+The spike declared `object_data` and ran the design on image files: three
+devices, metadata twice (branch `spike/object-data`). The generic code
+writes, reads, compresses and encrypts object data, copygc and reconcile
+move it, fsck checks it and it is lost with a device, once the places in
+[the table](#what-the-generic-code-has-to-learn) have learned the btree.
+
+- A staged write of 512 MiB is 35 batches and 2048 transactions. The
+  staging record is in the first of them, every time. After a kill in the
+  middle, the record owns a run of extents with no hole in it.
+- Extent nonces are unique under encryption, also after a crash, where
+  key versions go on 65536 higher.
+- A pool's scan cookie makes reconcile rewrite that pool and no other.
+- The snapshot field is an ordinary key field on a transactional btree.
+- One journal flush covers many commits without help from the store. With
+  every commit waiting for its flush, on a file on an NVMe disk:
+
+  | Committers | Commits a second | Commits a journal write |
+  |---|---|---|
+  | 1 | 703 | 1 |
+  | 8 | 2 858 | 4.4 |
+  | 64 | 18 479 | 33 |
+  | 256 | 68 043 | 129 |
+  | 64, waiting with the transaction locked | 632 | 1 |
+
+Not run: a raw device, a real disk pulled, erasure-coded object data.
 
 ## Open
 
@@ -434,8 +492,10 @@ the first spike confirms that they compose from outside the journal code.
 - The default threshold for writes that ride the journal.
 - Whether one apply transaction may carry several entries.
 - How a group is named in keys, so that a split needs no rewriting.
-- Encryption: the data path derives an extent's nonce from its key version.
-  To be checked that object data gets unique ones.
-- Whether `snapshot_field` is usable on a transactional btree, to give map
-  nodes four more key bytes a level. Every btree that sets it today goes
-  through the write buffer.
+- Where exactly loss is recorded: where an error key is made, and in the
+  read path for what never becomes one. The generic code records nothing
+  for object data today.
+- Retries of a failed stage: how many, or the failed device named to the
+  allocator; and who sets a device read-write again.
+- A checksum of an object's data in its header. It would say which of two
+  objects that claim one space is right.
