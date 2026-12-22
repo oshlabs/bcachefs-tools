@@ -565,7 +565,9 @@ enum End {
 /// What goes wrong: links that lose what they carry or are cut, and nodes
 /// that crash, pause and stall.
 pub(crate) struct Faults {
-    ends: BTreeMap<u64, Vec<End>>,
+    loss:   u64,
+    bounce: u64,
+    ends:   BTreeMap<u64, Vec<End>>,
 }
 
 impl Faults {
@@ -577,7 +579,8 @@ impl Faults {
         w.net.twice = [0, 30][rng.below(2) as usize];
         w.disk = Delay { from: MS / 10, to: [1, 5, 30][rng.below(3) as usize] * MS, slow: 30 };
         w.bounce = [0, 0, 4000, 800][rng.below(4) as usize];
-        (w, Faults { ends: BTreeMap::new() })
+        let faults = Faults { loss: w.net.loss, bounce: w.bounce, ends: BTreeMap::new() };
+        (w, faults)
     }
 
     /// The world runs until @until, through the faults that end on the way.
@@ -650,6 +653,11 @@ impl Faults {
         w.net.loss = 0;
         w.bounce = 0;
         self.ends.clear();
+    }
+
+    pub(crate) fn resume(&self, w: &mut World<Node>) {
+        w.net.loss = self.loss;
+        w.bounce = self.bounce;
     }
 }
 

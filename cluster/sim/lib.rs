@@ -25,6 +25,7 @@ use bcachefs_cluster_core::wire;
 
 pub mod authority;
 pub mod map;
+pub mod operator;
 pub mod raft;
 
 /// A test over seeds. SIM_SEED=n runs that seed alone, and says what came of
