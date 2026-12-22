@@ -17,4 +17,5 @@ pub mod raft;
 pub mod rand;
 pub mod record;
 pub mod time;
+pub mod voters;
 pub mod wire;

@@ -73,8 +73,9 @@ pub enum StoreState {
     In,
     /// The operator wants it empty: placement moves its replicas elsewhere.
     Draining,
-    /// Down, and given up on: placement makes its replicas again elsewhere.
-    /// It is in when the node is up again.
+    /// Down, and given up on: placement makes its replicas again elsewhere,
+    /// and the node does not count where the voters are chosen. It is in
+    /// when the node is up again.
     Out,
 }
 
@@ -221,9 +222,9 @@ pub enum Change {
     /// for Register; and every group it holds a replica of gets a new epoch,
     /// so that what was proposed while it was up lapses (3.5).
     Down { node: NodeId, primaries: BTreeMap<GroupId, NodeId> },
-    /// A store that was out is in again.
+    /// A node that was out is in again.
     Up { node: NodeId },
-    /// Out is for a store that is down.
+    /// Out is for a node that is down, and draining for a store.
     State { node: NodeId, state: StoreState },
     Describe { node: NodeId, about: About },
     /// Of a node that is down, holds no replica and is in no target. Its
@@ -431,6 +432,11 @@ impl Map {
         self.nodes.iter().find(|(_, n)| n.uuid == uuid).map(|(id, _)| *id)
     }
 
+    /// Whether @node holds a replica of a group, or placement means it to.
+    pub fn serves(&self, node: NodeId) -> bool {
+        self.groups.values().any(|g| g.replicas.contains_key(&node) || g.target.contains_key(&node))
+    }
+
     /// P2 as far as the map shows it: the node that last had @g cannot act
     /// for it any more, because it is down, has started again, or is gone.
     pub fn fenced(&self, g: &Group) -> bool {
@@ -530,14 +536,17 @@ impl Map {
             }
             Change::State { node, state } => {
                 let n = self.nodes.get_mut(node).ok_or(Refused::NoNode)?;
-                if n.kind != Kind::Store {
+                if n.kind == Kind::Witness && *state == StoreState::Draining {
                     return Err(Refused::Witness);
                 }
                 if n.state == *state {
                     return Err(Refused::Done);
                 }
                 if *state == StoreState::Out && n.up {
-                    return Err(Refused::StoreUp);
+                    return Err(match n.kind {
+                        Kind::Store   => Refused::StoreUp,
+                        Kind::Witness => Refused::NodeUp,
+                    });
                 }
                 n.state = *state;
                 touched.nodes.insert(*node);
@@ -756,6 +765,7 @@ impl Map {
         for (id, n) in &self.nodes {
             ensure!(id.0 < self.next_node, "{id:?} has a number that was not given yet");
             ensure!(!(n.up && n.state == StoreState::Out), "{id:?} is up and out");
+            ensure!(!(n.kind == Kind::Witness && n.state == StoreState::Draining), "{id:?} is a witness and drains");
         }
 
         let names: BTreeSet<&str> = self.pools.values().map(|p| p.name.as_str()).collect();
@@ -1309,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    fn out_is_for_a_store_that_is_down() {
+    fn out_is_for_a_node_that_is_down() {
         let mut b = Bench::new(1);
         let state = |b: &mut Bench, node: u32, state: StoreState| b.one(Change::State { node: n(node), state });
 
@@ -1328,7 +1338,13 @@ mod tests {
 
         b.one(Change::Join { uuid: uuid(2), kind: Kind::Witness, about: about("witness") }).unwrap();
         assert_eq!(state(&mut b, 2, StoreState::Draining), Err(Refused::Witness));
+        b.one(Change::Up { node: n(2) }).unwrap();
+        assert_eq!(state(&mut b, 2, StoreState::Out), Err(Refused::NodeUp));
+        b.down(2);
+        assert_eq!(state(&mut b, 2, StoreState::Out), Ok(()));
+        assert!(!b.map.serves(n(1)) && !b.map.serves(n(2)));
         b.pool(1, &[(&[(1, 1)], 1)]);
+        assert!(b.map.serves(n(1)) && !b.map.serves(n(2)));
         let learner = Change::AddLearner { group: g(0), epoch: b.at(0), node: n(2), copies: 1 };
         assert_eq!(b.one(learner), Err(Refused::Witness));
         assert_eq!(b.one(Change::Target { group: g(0), target: [(n(2), 1)].into() }), Err(Refused::NoNode));
