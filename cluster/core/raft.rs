@@ -68,6 +68,10 @@ pub enum Message {
     AppendReply { term: Term, ok: bool, index: Index, round: u64 },
     /// The state machine as of @index, for a node the log no longer serves.
     Snapshot { term: Term, index: Index, snap_term: Term, voters: BTreeSet<NodeId>, data: Bytes, round: u64 },
+    /// To a leader of an earlier term: the term is now @term. Not an
+    /// AppendReply, since it answers no round of @term, and the node it goes
+    /// to may be leading @term by now.
+    Stale { term: Term },
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +147,8 @@ pub struct Install {
     pub voters: BTreeSet<NodeId>,
     pub data:   Bytes,
     from:       NodeId,
+    /// The sender's term and round, for the answer.
+    at:         Term,
     round:      u64,
 }
 
@@ -452,7 +458,7 @@ impl Raft {
             }
             Message::Append { term, prev, prev_term, entries, commit, round } => {
                 if term < self.hard.term {
-                    return self.send(io, from, Message::AppendReply { term: self.hard.term, ok: false, index: Index(0), round });
+                    return self.send(io, from, Message::Stale { term: self.hard.term });
                 }
                 self.hear_leader(now, from, term, io);
                 let (ok, index) = self.append(prev, prev_term, entries, io);
@@ -489,17 +495,22 @@ impl Raft {
             }
             Message::Snapshot { term, index, snap_term, voters, data, round } => {
                 if term < self.hard.term {
-                    return self.send(io, from, Message::AppendReply { term: self.hard.term, ok: false, index: Index(0), round });
+                    return self.send(io, from, Message::Stale { term: self.hard.term });
                 }
                 self.hear_leader(now, from, term, io);
                 if index > self.commit && self.term_of(index) != Some(snap_term) {
-                    out.install = Some(Install { index, term: snap_term, voters, data, from, round });
+                    out.install = Some(Install { index, term: snap_term, voters, data, from, at: term, round });
                     return;
                 }
                 // The log holds the snapshot's last entry, and so all before
                 // it: they are committed, and applied as any others.
                 self.commit_to(index, out);
                 self.send(io, from, Message::AppendReply { term, ok: true, index, round });
+            }
+            Message::Stale { term } => {
+                if term > self.hard.term {
+                    self.follow(now, term, io);
+                }
             }
         }
     }
@@ -816,7 +827,9 @@ impl Raft {
         self.pending.clear();
         self.pending.push_back((seq, i.index));
 
-        self.send(io, i.from, Message::AppendReply { term: self.hard.term, ok: true, index: i.index, round: i.round });
+        if i.at == self.hard.term {
+            self.send(io, i.from, Message::AppendReply { term: i.at, ok: true, index: i.index, round: i.round });
+        }
     }
 }
 
@@ -876,6 +889,10 @@ impl Wire for Message {
                 7u8.enc(w);
                 enc!(w; term, index, snap_term, voters, data, round);
             }
+            Message::Stale { term } => {
+                8u8.enc(w);
+                term.enc(w);
+            }
         }
     }
 
@@ -894,6 +911,7 @@ impl Wire for Message {
                 term: Wire::dec(r)?, index: Wire::dec(r)?, snap_term: Wire::dec(r)?,
                 voters: Wire::dec(r)?, data: Wire::dec(r)?, round: Wire::dec(r)?,
             },
+            8 => Message::Stale { term: Wire::dec(r)? },
             _ => return Err(DecodeError::Invalid("raft message")),
         })
     }
@@ -1074,6 +1092,27 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_to_an_earlier_term_answers_no_round() {
+        let mut c = Cluster::new(2);
+        c.pass(2000);
+        c.learners(&[2]);
+        c.pass(200);
+        c.voters(&[1, 2]);
+        c.pass(200);
+        let (now, term) = (c.now, c.nodes[&NodeId(1)].raft.term());
+        let rounds = c.nodes[&NodeId(1)].raft.rounds();
+
+        // An append of the leader's earlier term, long on its way
+        let old = Message::Append { term: Term(term.0 - 1), prev: Index(0), prev_term: Term(0), entries: Vec::new(), commit: Index(0), round: 99 };
+        let n = c.nodes.get_mut(&NodeId(2)).unwrap();
+        n.raft.step(now, NodeId(1), old, &mut n.io, &mut Out::default());
+        assert_eq!(n.io.send, [(NodeId(1), msg::Message::Raft(Message::Stale { term }))]);
+        c.settle();
+        assert_eq!(c.nodes[&NodeId(1)].raft.rounds(), rounds);
+        assert_eq!(c.leader(), NodeId(1));
+    }
+
+    #[test]
     fn a_node_that_has_not_joined_waits() {
         let mut c = Cluster::new(2);
         c.pass(5000);
@@ -1238,6 +1277,7 @@ mod tests {
                 term: Term(1), index: Index(2), snap_term: Term(3), voters: BTreeSet::from([NodeId(9)]),
                 data: Bytes(vec![7; 9]), round: 4,
             },
+            Message::Stale { term: Term(6) },
         ];
         for m in all {
             let m = msg::Message::Raft(m);
