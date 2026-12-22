@@ -468,15 +468,34 @@ names and versions over hash ranges, and of data on request.
 
 ## 5. Placement changes
 
-The balancer turns a new target into single steps, each a map command:
+The leader turns a new target into single steps, each a map command. A step
+is made by whoever can tell that it is due:
 
-1. Add the new store as a learner.
-2. The primary fills it (4.3 or 4.4) and proposes its promotion.
-3. Once it is in sync, remove the replica it replaces, or lower a local
-   copy count.
+1. The leader adds a store of the target as a learner, when the store is up,
+   the group has a primary that is up to fill it, and the group has no more
+   than one replica beyond its copies.
+2. The primary fills the learner (4.3 or 4.4) and proposes its promotion.
+3. A store to which the target gives more copies raises its count itself,
+   once it has them on its disks.
+4. The leader removes a replica that the target does not name, and lowers
+   the count of one to which it gives fewer, as soon as the group keeps the
+   copies its pool wants without them. A learner that the target no longer
+   names goes at once.
+5. A primary that the target does not name releases the group (P2) once a
+   member that the target keeps is in sync and up. The leader names that
+   member, as it does when a primary fails.
 
-No step lowers the number of in-sync copies; only a failure does. Steps are
-throttled per store, and recovery traffic yields to client traffic.
+No step lowers the number of in-sync copies below what the pool wants; only
+a failure does. The leader gives a store only a few groups to fill at a
+time, and counts only those that have a primary to fill them. Recovery
+traffic yields to client traffic.
+
+The leader reads the targets again when it begins to lead, and after every
+change that they depend on: a store that comes up, changes state or is
+described anew, a node that is removed, a new pool. A group whose only
+in-sync copy is on a store that is gone gets no learner, since nobody could
+fill it: it stays as it is until the store returns, or an operator forces a
+learner in (3.5).
 
 ## 6. Splitting a group
 
