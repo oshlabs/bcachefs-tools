@@ -990,27 +990,29 @@ mod tests {
             Cluster { now, nodes, cut: BTreeSet::new() }
         }
 
-        fn settle(&mut self) {
-            loop {
-                let mut mail = Vec::new();
-                for (id, n) in &mut self.nodes {
-                    n.flush(self.now);
-                    mail.extend(n.io.send.drain(..).map(|(to, m)| (*id, to, m)));
-                }
-                if mail.is_empty() {
-                    return;
-                }
-                for (from, to, m) in mail {
-                    if self.cut.contains(&from) || self.cut.contains(&to) {
-                        continue;
-                    }
-                    let msg::Message::Raft(m) = m;
-                    let n = self.nodes.get_mut(&to).unwrap();
-                    let mut out = Out::default();
-                    n.raft.step(self.now, from, m, &mut n.io, &mut out);
-                    n.after(self.now, out);
-                }
+        /// Delivers what is waiting. False when nothing was.
+        fn round(&mut self) -> bool {
+            let mut mail = Vec::new();
+            for (id, n) in &mut self.nodes {
+                n.flush(self.now);
+                mail.extend(n.io.send.drain(..).map(|(to, m)| (*id, to, m)));
             }
+            let any = !mail.is_empty();
+            for (from, to, m) in mail {
+                if self.cut.contains(&from) || self.cut.contains(&to) {
+                    continue;
+                }
+                let msg::Message::Raft(m) = m;
+                let n = self.nodes.get_mut(&to).unwrap();
+                let mut out = Out::default();
+                n.raft.step(self.now, from, m, &mut n.io, &mut out);
+                n.after(self.now, out);
+            }
+            any
+        }
+
+        fn settle(&mut self) {
+            while self.round() {}
         }
 
         fn pass(&mut self, millis: u64) {
@@ -1110,6 +1112,188 @@ mod tests {
         c.settle();
         assert_eq!(c.nodes[&NodeId(1)].raft.rounds(), rounds);
         assert_eq!(c.leader(), NodeId(1));
+    }
+
+    fn node_with(id: u32, voters: &[u32], log: &[Entry]) -> Node {
+        let snap = Snap { voters: voters.iter().copied().map(NodeId).collect(), ..Snap::default() };
+        let mut ops = vec![record::put(SNAP, &snap)];
+        ops.extend(log.iter().enumerate().map(|(i, e)| record::put(log_key(Index(i as u64 + 1)), e)));
+        let mut records = BTreeMap::new();
+        record::apply(&mut records, &ops);
+        Node::new(NodeId(id), Instant::default(), records)
+    }
+
+    fn sent(n: &mut Node) -> Vec<(NodeId, Message)> {
+        n.io.send.drain(..).map(|(to, msg::Message::Raft(m))| (to, m)).collect()
+    }
+
+    #[test]
+    fn a_vote_outlives_a_crash() {
+        let now = Instant::default();
+        let mut n = node_with(3, &[1, 2, 3], &[]);
+        let ask = Message::Vote { term: Term(5), last: Index(0), last_term: Term(0) };
+        n.raft.step(now, NodeId(1), ask.clone(), &mut n.io, &mut Out::default());
+        assert_eq!(sent(&mut n), [], "a vote is given once it is durable");
+        n.flush(now);
+        assert_eq!(sent(&mut n), [(NodeId(1), Message::VoteReply { term: Term(5), granted: true })]);
+
+        let mut n = Node::new(NodeId(3), now, n.records);
+        assert_eq!(n.raft.term(), Term(5));
+        n.raft.step(now, NodeId(2), ask.clone(), &mut n.io, &mut Out::default());
+        n.raft.step(now, NodeId(1), ask, &mut n.io, &mut Out::default());
+        n.flush(now);
+        assert_eq!(sent(&mut n), [
+            (NodeId(2), Message::VoteReply { term: Term(5), granted: false }),
+            (NodeId(1), Message::VoteReply { term: Term(5), granted: true }),
+        ]);
+    }
+
+    #[test]
+    fn a_vote_goes_to_no_shorter_log() {
+        let now = Instant::default();
+        let e = |t| Entry { term: Term(t), body: Body::Noop };
+        let mut n = node_with(3, &[1, 2, 3], &[e(1), e(2)]);
+        let asks = [(Index(5), Term(1), false), (Index(1), Term(2), false), (Index(2), Term(2), true), (Index(1), Term(3), true)];
+        for (term, (last, last_term, granted)) in (5..).map(Term).zip(asks) {
+            n.raft.step(now, NodeId(1), Message::PreVote { term, last, last_term }, &mut n.io, &mut Out::default());
+            let reply = sent(&mut n);
+            assert!(matches!(reply[..], [(_, Message::PreVoteReply { granted: g, .. })] if g == granted), "{reply:?}");
+
+            n.raft.step(now, NodeId(1), Message::Vote { term, last, last_term }, &mut n.io, &mut Out::default());
+            n.flush(now);
+            assert_eq!(sent(&mut n), [(NodeId(1), Message::VoteReply { term, granted })]);
+        }
+    }
+
+    #[test]
+    fn a_follower_commits_no_further_than_the_leader_vouched() {
+        let e = |t| Entry { term: Term(t), body: Body::Noop };
+        let mut n = node_with(2, &[1, 2], &[e(1), e(1), e(1), e(1), e(1), e(1)]);
+        // What the node holds after the third entry may be another leader's
+        let m = Message::Append { term: Term(2), prev: Index(2), prev_term: Term(1), entries: vec![e(1)], commit: Index(6), round: 1 };
+        n.raft.step(Instant::default(), NodeId(1), m, &mut n.io, &mut Out::default());
+        assert_eq!(n.raft.commit(), Index(3));
+    }
+
+    #[test]
+    fn a_node_that_hears_its_leader_gives_no_vote() {
+        let mut c = Cluster::new(2);
+        c.pass(2000);
+        c.learners(&[2]);
+        c.pass(200);
+        c.voters(&[1, 2]);
+        c.pass(200);
+        let (now, term) = (c.now, c.nodes[&NodeId(2)].raft.term());
+        let n = c.nodes.get_mut(&NodeId(2)).unwrap();
+        let (next, last) = (Term(term.0 + 1), n.raft.last());
+        n.raft.step(now, NodeId(3), Message::PreVote { term: next, last, last_term: term }, &mut n.io, &mut Out::default());
+        n.raft.step(now, NodeId(3), Message::Vote { term: next, last, last_term: term }, &mut n.io, &mut Out::default());
+        n.flush(now);
+        assert_eq!(sent(n), [(NodeId(3), Message::PreVoteReply { term, granted: false })]);
+        assert_eq!(n.raft.term(), term);
+    }
+
+    #[test]
+    fn a_leader_counts_its_own_log_once_it_is_durable() {
+        let e = |t| Entry { term: Term(t), body: Body::Noop };
+        let mut n = node_with(1, &[1, 2, 3], &[e(1), e(1), e(1), e(1), e(1), e(1)]);
+        let mut now = Instant::default();
+        let out = &mut Out::default();
+
+        // A leader of term 2 replaces the tail, which was durable
+        let m = Message::Append { term: Term(2), prev: Index(3), prev_term: Term(1), entries: vec![e(2)], commit: Index(0), round: 1 };
+        n.raft.step(now, NodeId(2), m, &mut n.io, out);
+        n.flush(now);
+        assert_eq!(n.raft.last(), Index(4));
+
+        // The node comes to lead term 3
+        now = now + Duration::from_millis(3000);
+        n.raft.tick(now, &mut n.io, out);
+        n.raft.step(now, NodeId(2), Message::PreVoteReply { term: Term(3), granted: true }, &mut n.io, out);
+        n.flush(now);
+        n.raft.step(now, NodeId(2), Message::VoteReply { term: Term(3), granted: true }, &mut n.io, out);
+        let (round, _) = n.raft.rounds().expect("it leads");
+
+        // Its first entry is on a peer, and not yet on its own disk
+        n.raft.step(now, NodeId(2), Message::AppendReply { term: Term(3), ok: true, index: Index(5), round }, &mut n.io, out);
+        assert_eq!(n.raft.commit(), Index(0));
+        n.flush(now);
+        assert_eq!(n.raft.commit(), Index(5));
+    }
+
+    #[test]
+    fn a_snapshot_the_log_holds_is_not_installed() {
+        let e = |t| Entry { term: Term(t), body: Body::Noop };
+        let mut n = node_with(2, &[1, 2], &[e(1), e(1), e(1), e(1), e(1), e(1)]);
+        let now = Instant::default();
+        let m = Message::Snapshot {
+            term: Term(2), index: Index(3), snap_term: Term(1), voters: BTreeSet::from([NodeId(1), NodeId(2)]),
+            data: Bytes(Vec::new()), round: 7,
+        };
+        let mut out = Out::default();
+        n.raft.step(now, NodeId(1), m, &mut n.io, &mut out);
+        // Installed, it would cost the node the entries after the third,
+        // which the leader may count on it for
+        assert!(out.install.is_none());
+        assert_eq!((out.committed.len(), n.raft.last()), (3, Index(6)));
+        n.flush(now);
+        assert_eq!(sent(&mut n), [(NodeId(1), Message::AppendReply { term: Term(2), ok: true, index: Index(3), round: 7 })]);
+    }
+
+    /// The figure 8 of the Raft paper, up to where it would go wrong: a
+    /// leader holds entries of the term before, which a quorum then holds
+    /// too, and has no entry of its own on a quorum yet.
+    #[test]
+    fn a_leader_commits_what_it_inherited_with_an_entry_of_its_own() {
+        let mut c = Cluster::new(3);
+        c.pass(2000);
+        c.learners(&[2, 3]);
+        c.pass(200);
+        c.voters(&[1, 2]);
+        c.voters(&[1, 2, 3]);
+        c.pass(200);
+        c.cut.extend([NodeId(2), NodeId(3)]);
+        for cmd in [b"a", b"b", b"c"] {
+            c.propose(cmd);
+        }
+        let inherited = c.nodes[&NodeId(1)].raft.last();
+        let before = Index(inherited.0 - 3);
+        assert_eq!(c.nodes[&NodeId(1)].raft.commit(), before);
+
+        // Everyone starts again, and 1 is first to stand
+        c.cut.clear();
+        for id in 1..=3 {
+            c.restart(id);
+        }
+        c.now = c.now + Duration::from_millis(2000);
+        let now = c.now;
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        n.raft.tick(now, &mut n.io, &mut Out::default());
+        while c.nodes[&NodeId(1)].raft.peer(NodeId(2)).is_none_or(|(matched, _)| matched < inherited) {
+            assert!(c.round(), "1 leads, and its peers come to hold what it inherited");
+        }
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        assert_eq!(n.raft.peer(NodeId(3)).map(|p| p.0), Some(inherited));
+        assert_eq!(n.raft.commit(), before);
+        assert_eq!(n.raft.propose_voters(now, BTreeSet::from([NodeId(1), NodeId(2)]), &mut n.io, &mut Out::default()), None);
+
+        c.settle();
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        assert_eq!(n.raft.commit(), Index(inherited.0 + 1));
+        assert_eq!(c.applied(2), [b"a", b"b", b"c"]);
+    }
+
+    #[test]
+    fn the_voters_change_by_one_node() {
+        let mut c = Cluster::new(3);
+        c.pass(2000);
+        let now = c.now;
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        for refused in [&[][..], &[1], &[2], &[1, 2, 3], &[2, 3]] {
+            let voters = refused.iter().copied().map(NodeId).collect();
+            assert_eq!(n.raft.propose_voters(now, voters, &mut n.io, &mut Out::default()), None, "{refused:?}");
+        }
+        assert!(n.raft.propose_voters(now, BTreeSet::from([NodeId(1), NodeId(2)]), &mut n.io, &mut Out::default()).is_some());
     }
 
     #[test]
