@@ -164,7 +164,9 @@ impl Checker {
                 ensure!(now.epoch == was.epoch, "a target moved the group's epoch");
             }
             Change::Remove { node } => {
-                ensure!(!before.nodes()[node].up, "2.4: a node that was up is gone: it may hold a lease");
+                let was = &before.nodes()[node];
+                ensure!(!was.up, "2.4: a node that was up is gone: it may hold a lease");
+                ensure!(!was.votes, "2.4: a node that had a vote is gone: the voters that are left may be too few");
             }
             Change::Down { node, .. } => {
                 let (was, now) = (&before.nodes()[node], &after.nodes()[node]);
@@ -397,8 +399,16 @@ pub fn run(seed: u64) -> Outcome {
 
     for _ in 0..COMMANDS {
         let changes: Vec<Change> = (0..generator.rng.range(1, 4)).map(|_| generator.change(&map)).collect();
-        // An entry of the log that is no command passes an epoch.
-        let epoch = Epoch(map.epoch().0 + 1 + generator.rng.below(8) / 7);
+        // An entry of the log that is no command passes an epoch,
+        let mut epoch = Epoch(map.epoch().0 + 1 + generator.rng.below(8) / 7);
+        // or gives the votes to nodes, as no leader would: to any
+        let voters: BTreeSet<NodeId> = map.nodes().keys().copied().filter(|_| generator.rng.chance(1, 3)).collect();
+        if generator.rng.chance(1, 6) && !voters.is_empty() {
+            let Applied { results, ops, groups } = map.voted(epoch, &voters);
+            assert!(results.is_empty() && groups.is_empty() && map.voters().eq(voters.iter().copied()));
+            record::apply(&mut records, &ops);
+            epoch = Epoch(epoch.0 + 1);
+        }
 
         let mut before = map.clone();
         let Applied { results, ops, groups } = map.apply_seen(epoch, &changes, |after, change, result| {

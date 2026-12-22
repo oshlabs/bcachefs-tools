@@ -78,8 +78,10 @@ wire_sum!(Message {
 /// For the shell, in the order it happened.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Event {
-    /// The map is at @epoch, by an entry of these changes.
+    /// The map is at @epoch, by an entry of these changes,
     Applied { epoch: Epoch, changes: Vec<Change>, results: Results },
+    /// or by one that gave the votes to @voters.
+    Voted { epoch: Epoch, voters: BTreeSet<NodeId> },
     /// The map is at @epoch, by a snapshot.
     Installed { epoch: Epoch },
     /// The answer to request() @id. It may come before this node has applied
@@ -358,7 +360,7 @@ impl Authority {
     /// The records of a node that joins, from a member's snapshot().
     pub fn joined(uuid: Uuid, snap: &Snap, map: &Bytes) -> wire::Result<Vec<RecordOp>> {
         let map: Map = wire::unpack(&map.0)?;
-        if map.epoch().0 != snap.index.0 || map.check().is_err() {
+        if map.epoch().0 != snap.index.0 || map.check().is_err() || !map.voters().eq(snap.voters.iter().copied()) {
             return Err(DecodeError::Invalid("a snapshot to join from"));
         }
         let node = map.node_of(uuid).ok_or(DecodeError::Invalid("a map without the node that joins"))?;
@@ -726,20 +728,22 @@ impl Authority {
         // leader of a term before, the log may now have another's
         self.follow(now);
         for (index, entry) in out.committed {
-            let changes = match entry.body {
+            let (changes, voters) = match entry.body {
                 Body::Command(command) => match wire::unpack(&command.0) {
-                    Ok(changes) => changes,
+                    Ok(changes) => (changes, None),
                     Err(_) => return self.stop(Fault::Unreadable),
                 },
-                Body::Noop | Body::Voters(_) => Vec::new(),
+                Body::Voters(voters) => (Vec::new(), Some(voters)),
+                Body::Noop => (Vec::new(), None),
             };
-            self.apply(now, index, changes, io);
+            self.apply(now, index, changes, voters, io);
             if self.fault.is_some() {
                 return;
             }
         }
         if let Some(install) = out.install {
-            let read = |map: &Map| map.epoch().0 == install.index.0 && map.check().is_ok();
+            let votes = |map: &Map| map.voters().eq(install.voters.iter().copied());
+            let read = |map: &Map| map.epoch().0 == install.index.0 && map.check().is_ok() && votes(map);
             let Some(map) = wire::unpack::<Map>(&install.data.0).ok().filter(read) else {
                 return self.stop(Fault::Unreadable);
             };
@@ -754,14 +758,25 @@ impl Authority {
         }
     }
 
-    fn apply(&mut self, now: Instant, index: Index, changes: Vec<Change>, io: &mut Io) {
+    /// The entry at @index: a command's @changes, or the @voters.
+    fn apply(
+        &mut self,
+        now: Instant,
+        index: Index,
+        changes: Vec<Change>,
+        voters: Option<BTreeSet<NodeId>>,
+        io: &mut Io,
+    ) {
         let (epoch, me) = (Epoch(index.0), self.own.node);
         let mut released = false;
-        let applied = self.map.apply_seen(epoch, &changes, |map, change, result| {
-            if let (Change::Release { group, .. }, Ok(())) = (change, result) {
-                released |= map.groups()[group].named.node == me;
-            }
-        });
+        let applied = match &voters {
+            Some(voters) => self.map.voted(epoch, voters),
+            None => self.map.apply_seen(epoch, &changes, |map, change, result| {
+                if let (Change::Release { group, .. }, Ok(())) = (change, result) {
+                    released |= map.groups()[group].named.node == me;
+                }
+            }),
+        };
         self.raft.applied(index, applied.ops, io);
         // P2: the leader waits to see this node at the epoch that took a
         // group from it
@@ -806,7 +821,10 @@ impl Authority {
             let learners = self.map.nodes().keys().filter(|n| !self.raft.voters().contains(n)).copied().collect();
             self.raft.set_learners(now, learners);
         }
-        self.events.push(Event::Applied { epoch, changes, results: applied.results });
+        self.events.push(match voters {
+            Some(voters) => Event::Voted { epoch, voters },
+            None => Event::Applied { epoch, changes, results: applied.results },
+        });
         for (id, results) in own {
             self.answered(id, epoch, results);
         }
@@ -1152,11 +1170,12 @@ mod tests {
     }
 
     fn from(id: u32) -> Park {
-        // A fn cannot capture, and three nodes are enough to hold back.
+        // A fn cannot capture, and four nodes are enough to hold back.
         match id {
             1 => |from, _, m| from == n(1) && matches!(m, msg::Message::Authority(_)),
             2 => |from, _, m| from == n(2) && matches!(m, msg::Message::Authority(_)),
-            _ => |from, _, m| from == n(3) && matches!(m, msg::Message::Authority(_)),
+            3 => |from, _, m| from == n(3) && matches!(m, msg::Message::Authority(_)),
+            _ => |from, _, m| from == n(4) && matches!(m, msg::Message::Authority(_)),
         }
     }
 
@@ -1835,14 +1854,32 @@ mod tests {
         assert_eq!(b.a(2).fault(), Some(Fault::Fenced));
 
         // ... and when the map has no such node
-        let mut b = Bench::new(3);
-        b.park = Some(from(3));
+        let mut b = Bench::new(4);
+        b.park = Some(from(4));
         b.run(7000);
-        assert_eq!(b.ask(1, vec![Change::Remove { node: n(3) }]), [Ok(())]);
-        assert_eq!(b.a(3).fault(), Some(Fault::Removed));
-        // A voter that is no node of the map is the first that the leader takes away
-        b.run(3000);
+        assert_eq!(b.ask(1, vec![Change::Remove { node: n(4) }]), [Ok(())]);
+        assert_eq!(b.a(4).fault(), Some(Fault::Removed));
+    }
+
+    #[test]
+    fn a_node_is_removed_when_it_has_no_vote() {
+        // The voters that are left would be too few, once it has stopped
+        let mut b = Bench::new(3);
+        assert!(b.led().voters().eq([n(1), n(2), n(3)]));
+        b.crash(3);
+        b.run(7000);
+        assert!(!b.led().nodes()[&n(3)].up);
+        assert_eq!(b.ask(1, vec![Change::Remove { node: n(3) }]), [Err(Refused::Votes)]);
+
+        // A node that is out has no vote for long. Of the two stores that
+        // are left, the leader is the voter
+        assert_eq!(b.ask(1, vec![Change::State { node: n(3), state: StoreState::Out }]), [Ok(())]);
+        b.run(1000);
         assert_eq!(b.voters(), [1]);
+        assert!(b.led().voters().eq([n(1)]) && b.map(2).voters().eq([n(1)]));
+        let voted = |e: &Event| matches!(e, Event::Voted { voters, .. } if voters.len() == 1);
+        assert!(b.nodes[&n(2)].events.iter().any(voted));
+        assert_eq!(b.ask(1, vec![Change::Remove { node: n(3) }]), [Ok(())]);
     }
 
     #[test]
@@ -2034,6 +2071,21 @@ mod tests {
         b.pump();
         assert_eq!(b.a(3).fault(), Some(Fault::Unreadable));
         assert_eq!(b.a(2).fault(), None);
+
+        // ... or that gives the votes to other nodes than Raft does
+        for (voters, fault) in [(vec![1, 2, 3], None), (vec![1, 2], Some(Fault::Unreadable))] {
+            let mut b = Bench::new(3);
+            let (snap, map) = b.a(1).snapshot();
+            let (term, round) = (b.a(1).raft.term(), b.a(1).raft.rounds().unwrap().0);
+            let index = Index(snap.index.0 + 5);
+            let mut later: Map = wire::unpack(&map.0).unwrap();
+            later.apply(Epoch(index.0), &[]);
+            let (voters, data) = (voters.into_iter().map(n).collect(), Bytes(wire::pack(&later)));
+            let snapshot = raft::Message::Snapshot { term, index, snap_term: term, voters, data, round };
+            b.mail.push_back((n(1), n(3), msg::Message::Raft(snapshot)));
+            b.pump();
+            assert_eq!(b.a(3).fault(), fault);
+        }
     }
 
     #[test]
@@ -2042,13 +2094,16 @@ mod tests {
         let (snap, map) = b.a(1).snapshot();
         let uuid = Uuid([2; 16]);
         assert!(Authority::joined(uuid, &snap, &map).is_ok());
-        // The map at another index; a node the map does not have; one that votes
+        // The map at another index, or with other votes than Raft has; a
+        // node the map does not have; one that votes
         let later = Snap { index: Index(snap.index.0 + 1), ..snap.clone() };
         assert_eq!(Authority::joined(uuid, &later, &map), Err(DecodeError::Invalid("a snapshot to join from")));
+        let other = Snap { voters: [n(1), n(2)].into(), ..snap.clone() };
+        assert_eq!(Authority::joined(uuid, &other, &map), Err(DecodeError::Invalid("a snapshot to join from")));
         let nobody = Authority::joined(Uuid([8; 16]), &snap, &map);
         assert_eq!(nobody, Err(DecodeError::Invalid("a map without the node that joins")));
-        let voter = Snap { voters: [n(1), n(2)].into(), ..snap.clone() };
-        assert_eq!(Authority::joined(uuid, &voter, &map), Err(DecodeError::Invalid("a voter that joins")));
+        let (voting, votes) = Bench::new(3).a(1).snapshot();
+        assert_eq!(Authority::joined(uuid, &voting, &votes), Err(DecodeError::Invalid("a voter that joins")));
 
         // A node that joins again counts its starts on from what the map has
         b.crash(2);

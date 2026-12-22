@@ -116,11 +116,15 @@ pub struct Node {
     /// It may hold a lease (protocol.md, 2.3).
     pub up:          bool,
     pub state:       StoreState,
+    /// It has a vote in the authority (2.5), by an entry of the log that
+    /// the leader made of this map (voters.rs).
+    pub votes:       bool,
 }
 
 impl Node {
     fn new(uuid: Uuid, kind: Kind, about: About) -> Node {
-        Node { uuid, kind, about, incarnation: Incarnation(0), nonce: 0, up: false, state: StoreState::Out }
+        let (incarnation, state) = (Incarnation(0), StoreState::Out);
+        Node { uuid, kind, about, incarnation, nonce: 0, up: false, state, votes: false }
     }
 }
 
@@ -237,7 +241,8 @@ pub enum Change {
     /// Out is for a node that is down, and draining for a store.
     State { node: NodeId, state: StoreState },
     Describe { node: NodeId, about: About },
-    /// Of a node that is down, holds no replica and is in no target. Its
+    /// Of a node that is down, holds no replica, is in no target and has no
+    /// vote (2.4): the voters that are left could not do without it. Its
     /// number is not given again.
     Remove { node: NodeId },
 
@@ -327,6 +332,7 @@ refused! {
     TooManyCopies = 29, "the store cannot keep that many copies apart";
     NoTarget      = 30, "a target names a store";
     Leaders       = 31, "the request has a change that only the leader makes";
+    Votes         = 32, "the node has a vote: the leader takes it once the node is out, or drained";
 }
 
 pub struct Applied {
@@ -406,7 +412,7 @@ impl Map {
             settings,
             next_node: 2,
             next_pool: 1,
-            nodes: BTreeMap::from([(NodeId(1), Node::new(uuid, Kind::Store, about))]),
+            nodes: BTreeMap::from([(NodeId(1), Node { votes: true, ..Node::new(uuid, Kind::Store, about) })]),
             pools: BTreeMap::new(),
             groups: BTreeMap::new(),
         }
@@ -440,6 +446,10 @@ impl Map {
         &self.groups
     }
 
+    pub fn voters(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes.iter().filter(|(_, n)| n.votes).map(|(id, _)| *id)
+    }
+
     pub fn node_of(&self, uuid: Uuid) -> Option<NodeId> {
         self.nodes.iter().find(|(_, n)| n.uuid == uuid).map(|(id, _)| *id)
     }
@@ -459,6 +469,21 @@ impl Map {
     /// that is no command has no changes.
     pub fn apply(&mut self, epoch: Epoch, changes: &[Change]) -> Applied {
         self.apply_seen(epoch, changes, |_, _, _| ())
+    }
+
+    /// The entry at @epoch gives the votes to @voters.
+    pub fn voted(&mut self, epoch: Epoch, voters: &BTreeSet<NodeId>) -> Applied {
+        assert!(epoch > self.epoch, "the map is at {:?} and is handed {epoch:?}", self.epoch);
+        self.epoch = epoch;
+        debug_assert!(voters.iter().all(|v| self.nodes.contains_key(v)), "a vote for a node that the map has not");
+
+        let mut touched = Touched::default();
+        for (id, n) in self.nodes.iter_mut().filter(|(id, n)| n.votes != voters.contains(id)) {
+            n.votes = !n.votes;
+            touched.nodes.insert(*id);
+        }
+        debug_assert_eq!(self.check(), Ok(()));
+        Applied { results: Vec::new(), ops: self.ops(&touched), groups: touched.groups }
     }
 
     /// As apply(), with a look at the map after each change: a checker's.
@@ -572,8 +597,12 @@ impl Map {
                 touched.nodes.insert(*node);
             }
             Change::Remove { node } => {
-                if self.nodes.get(node).ok_or(Refused::NoNode)?.up {
+                let n = self.nodes.get(node).ok_or(Refused::NoNode)?;
+                if n.up {
                     return Err(Refused::NodeUp);
+                }
+                if n.votes {
+                    return Err(Refused::Votes);
                 }
                 if self.groups.values().any(|g| g.replicas.contains_key(node)) {
                     return Err(Refused::HoldsReplica);
@@ -784,6 +813,7 @@ impl Map {
             ensure!(!(n.up && n.state == StoreState::Out), "{id:?} is up and out");
             ensure!(!(n.kind == Kind::Witness && n.state == StoreState::Draining), "{id:?} is a witness and drains");
         }
+        ensure!(self.voters().next().is_some(), "no node has a vote");
 
         let names: BTreeSet<&str> = self.pools.values().map(|p| p.name.as_str()).collect();
         ensure!(names.len() == self.pools.len(), "two pools of one name");
@@ -907,7 +937,7 @@ wire_enum!(Role { InSync = 1, Learner = 2 });
 wire_struct!(Lineage { generation, id });
 wire_struct!(Settings { heartbeat, lease, rho, down_out });
 wire_struct!(About { name, rack, addrs, capacity, max_copies });
-wire_struct!(Node { uuid, kind, about, incarnation, nonce, up, state });
+wire_struct!(Node { uuid, kind, about, incarnation, nonce, up, state, votes });
 wire_struct!(Policy { copies, min, apart });
 wire_struct!(Pool { name, groups, policy });
 wire_struct!(Replica { role, copies });
@@ -1050,6 +1080,21 @@ mod tests {
 
         fn down(&mut self, node: u32) {
             self.one(Change::Down { node: n(node), primaries: none() }).unwrap();
+        }
+
+        /// An entry that gives the votes to @voters, with what apply()
+        /// holds of the records and of a snapshot.
+        fn vote(&mut self, voters: &[u32]) {
+            let epoch = Epoch(self.map.epoch().0 + 1);
+            let voters: BTreeSet<NodeId> = voters.iter().map(|id| n(*id)).collect();
+            let Applied { results, ops, groups } = self.map.voted(epoch, &voters);
+            assert!(results.is_empty() && groups.is_empty());
+            assert!(self.map.voters().eq(voters.iter().copied()));
+
+            record::apply(&mut self.records, &ops);
+            assert_eq!(Map::load(&self.records, epoch).as_ref(), Ok(&Some(self.map.clone())));
+            let snapshot = wire::encode(&self.map, wire::VERSION);
+            assert_eq!(wire::decode::<Map>(&snapshot, wire::VERSION).as_ref(), Ok(&self.map));
         }
     }
 
@@ -1334,6 +1379,33 @@ mod tests {
         assert_eq!(b.one(Change::Remove { node: n(2) }), Ok(()));
         assert!(!b.map.nodes().contains_key(&n(2)));
         assert_eq!(b.one(Change::Remove { node: n(2) }), Err(Refused::NoNode));
+    }
+
+    #[test]
+    fn a_node_that_votes_is_not_removed() {
+        // The first node of a cluster has the vote
+        let mut b = Bench::new(3);
+        assert!(b.map.voters().eq([n(1)]));
+        b.vote(&[1, 2, 3]);
+        b.down(3);
+        assert_eq!(b.one(Change::Remove { node: n(3) }), Err(Refused::Votes));
+
+        // Votes are given and taken with the epoch, and nothing else is
+        let before = b.map.clone();
+        b.vote(&[1, 2]);
+        let votes = |map: &Map| map.nodes().values().map(|n| n.votes).collect::<Vec<_>>();
+        assert_eq!((votes(&before), votes(&b.map)), (vec![true, true, true], vec![true, true, false]));
+        assert_eq!(b.map.epoch(), Epoch(before.epoch().0 + 1));
+        let was = |id: &NodeId| &before.nodes()[id];
+        assert!(b.map.nodes().iter().all(|(id, n)| Node { votes: was(id).votes, ..n.clone() } == *was(id)));
+        assert_eq!((b.map.pools(), b.map.groups()), (before.pools(), before.groups()));
+
+        assert_eq!(b.one(Change::Remove { node: n(3) }), Ok(()));
+
+        // Somebody votes, in a map that is one
+        let mut nobody = b.map.clone();
+        nobody.nodes.values_mut().for_each(|n| n.votes = false);
+        assert!(nobody.check().is_err());
     }
 
     #[test]
