@@ -74,10 +74,12 @@ whose maintainer does not know it exists.
      in store.md's table have learned the btree, in about 250 lines. Six
      things the table did not have turned up, one of them a fsck repair
      that fails on object data.
-  2. *Sockets on the executors.* Accept, receive and send exist on the ring
-     already. Add connect, shutdown, timeouts and cancellation; exchange
-     framed messages between two processes; measure. Settle the shape of
-     the socket port in `os/`.
+  2. *Sockets on the executors.* Done: a transport fits on the executors
+     as they are ([architecture.md](architecture.md#the-socket-port)). A
+     connection is two kthreads of blocking code; an operation takes a
+     deadline; `shutdown()` ends what is blocked. A request that commits
+     and waits for the journal crosses a socket in 1.5 ms on a file on
+     an NVMe disk, 0.1 ms of it network and scheduler.
   3. *The ordered map.* Done: the burst trie on a model of the btree, with
      ten million keys shaped like S3's. It holds, with three changes that
      are now in [store.md](store.md#ordered-maps).
@@ -149,8 +151,13 @@ on.
 
 ## Phase 4: node daemon and CLI
 
+- The runtime: a kthread made on a chosen executor, since today all that
+  a command starts runs on one; and the fixes of risk 12, where upstream
+  has not made them.
 - The socket port in `os/`; connections, framing, the cluster secret.
-- The node shell: timers, store calls, one executor per group shard.
+- The node shell: timers, store calls, one executor per group shard, with
+  a connection of its own to each peer, so that a group's messages stay
+  on one executor.
 - The adapter from `LocalStore` to `fs/cluster/`.
 - `bcachefs cluster`: init, join, node, witness, status, pool, promote.
 - The POSIX side mounted through FUSE from inside the daemon.
@@ -230,6 +237,11 @@ end, multi-site.
 10. **Timing.** Reads at a primary rely on bounded clock rates and on a
     paused node noticing the pause.
 11. **S3 breadth.** Pin the s3-tests subset early.
+12. **The userspace runtime.** Upstream reworked it in December 2026, and
+    the two spikes found two bugs in it under load: an executor that
+    sleeps with work queued, and an allocation that sleeps where it must
+    not. The daemon lives on it, and the fixes are ours to carry until
+    upstream has them.
 
 ## Questions for now
 

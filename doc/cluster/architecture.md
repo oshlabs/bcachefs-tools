@@ -187,6 +187,38 @@ Around them:
   (which is also the specification of the store) and the native store
   behind it.
 
+### The socket port
+
+Proposed, after the second spike in [plan.md](plan.md), which ran it in
+userspace:
+
+| Call | Result |
+|---|---|
+| `Listener::bind(addr, backlog)` | A listener. |
+| `Listener::accept(deadline)` | A stream. |
+| `Stream::connect(addr, deadline)` | A stream. |
+| `Stream::recv(buf, deadline)` | The bytes received; none at the end of the stream. |
+| `Stream::send(buf, deadline)` | The bytes sent. |
+| `shutdown()` on either | Ends what is blocked on it, from any kthread. |
+
+- A call blocks its kthread, not its executor. A connection is two
+  kthreads, one that receives and one that sends. A kthread costs 4 KiB,
+  and 8 microseconds to make.
+- A deadline that passes is a timeout. What was moved before it is the
+  result, and nothing is lost.
+- In userspace the port is the ring each executor has, and a deadline a
+  timeout linked to the operation. In the kernel it is the kernel's
+  socket calls, with the socket's own timeouts. The same kernel code is
+  under both.
+- Framing, authentication and the cluster secret are above the port, and
+  shared by both builds.
+
+One executor serves about 170 000 small requests a second. A wake that
+crosses executors costs 5 microseconds, one that stays 0.1: a group's
+work belongs on one executor, connections included.
+
+### Layout
+
 Proposed layout:
 
 | Path | Content |
