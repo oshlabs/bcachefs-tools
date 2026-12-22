@@ -202,11 +202,10 @@ pub fn resize(seed: u64) -> Outcome {
 /// leads.
 ///
 /// Nothing else goes wrong until the map has put that store out. Were the
-/// other store marked down first, be it in the same command, by a leader
-/// that had heard of neither for a while, it would leave the in-sync sets
-/// and the lost one stay as their last member: the groups would wait for a
-/// store that will not come (doc/cluster/protocol.md, 3.5). Two faults at
-/// a time are more than two copies are for.
+/// other store marked down first, be it in the same command, it would leave
+/// the in-sync sets and the lost one stay as their last member: the groups
+/// would wait for a store that will not come (doc/cluster/protocol.md,
+/// 3.5). Two faults at a time are more than two copies are for.
 pub fn failover(seed: u64) -> Outcome {
     let mut c = Cluster::new(seed);
     c.pool(2);

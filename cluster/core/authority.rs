@@ -174,7 +174,8 @@ struct Flight {
 #[derive(Default)]
 struct Lead {
     term:    Term,
-    /// When this node began to lead, and with which entry.
+    /// When this node began to lead, or last ran again after a pause, and
+    /// the entry that it began to lead with.
     since:   Instant,
     from:    Index,
     nodes:   BTreeMap<NodeId, Known>,
@@ -367,6 +368,8 @@ pub struct Authority {
     /// The leader that the heartbeats go to.
     told:     Option<NodeId>,
     fault:    Option<Fault>,
+    /// When the node last ran.
+    ran:      Instant,
 
     lead: Option<Lead>,
 
@@ -438,6 +441,7 @@ impl Authority {
             beat_at: now,
             told: None,
             fault: None,
+            ran: now,
             lead: None,
             next_request: rng.u64(),
             requests: BTreeMap::new(),
@@ -579,6 +583,14 @@ impl Authority {
         if self.fault.is_some() {
             return;
         }
+        // What reached a leader while it did not run is still unread: it
+        // holds no silence against a node before it has listened again
+        if let Some(lead) = &mut self.lead
+            && now >= self.ran + self.map.settings().heartbeat
+        {
+            lead.since = now;
+        }
+        self.ran = now;
         if let Count::Due = self.count {
             self.count = Count::Pending(io.persist(vec![record::put(OWN, &self.own)]));
         }
@@ -961,6 +973,8 @@ mod tests {
         park:   Option<Park>,
         /// Nodes that nothing reaches and nothing leaves.
         cut:    BTreeSet<NodeId>,
+        /// A node that does not run. What is sent to it is held back.
+        asleep: Option<NodeId>,
         /// Every message sent, in order.
         sent:   Vec<(NodeId, NodeId, Message)>,
         batch:  usize,
@@ -976,6 +990,7 @@ mod tests {
                 parked: Vec::new(),
                 park: None,
                 cut: BTreeSet::new(),
+                asleep: None,
                 sent: Vec::new(),
                 batch,
             };
@@ -1063,7 +1078,7 @@ mod tests {
             loop {
                 let mut any = false;
                 for (id, m) in &mut self.nodes {
-                    let Some(a) = &mut m.a else { continue };
+                    let Some(a) = m.a.as_mut().filter(|_| self.asleep != Some(*id)) else { continue };
                     if a.deadline().is_some_and(|at| at <= self.now) {
                         a.tick(self.now, &mut m.io);
                         any = true;
@@ -1093,7 +1108,7 @@ mod tests {
                     if self.cut.contains(&from) || self.cut.contains(&to) {
                         continue;
                     }
-                    if self.park.is_some_and(|park| park(from, to, &msg)) {
+                    if self.asleep == Some(to) || self.park.is_some_and(|park| park(from, to, &msg)) {
                         self.parked.push((from, to, msg));
                         continue;
                     }
@@ -1117,7 +1132,8 @@ mod tests {
         fn run_to(&mut self, end: Instant) {
             loop {
                 self.pump();
-                let next = self.nodes.values().filter_map(|m| m.a.as_ref()?.deadline()).min();
+                let awake = self.nodes.iter().filter(|(id, _)| self.asleep != Some(**id));
+                let next = awake.filter_map(|(_, m)| m.a.as_ref()?.deadline()).min();
                 match next {
                     Some(at) if at <= end => self.now = at,
                     _ => break,
@@ -1389,6 +1405,41 @@ mod tests {
         b.run(100);
         assert!(!b.led().nodes()[&n(3)].up);
         assert!(b.lease(1) && b.lease(2));
+    }
+
+    #[test]
+    fn a_leader_that_did_not_run_holds_no_silence_against_a_node() {
+        let mut b = Bench::new(2);
+        assert_eq!((b.leader(), b.voters()), (1, vec![1]));
+        let downs = |b: &Bench| {
+            let down = |e: &&Event| matches!(e, Event::Applied { changes, .. } if changes.iter().any(leaders));
+            b.nodes[&n(1)].events.iter().filter(down).count()
+        };
+        let before_it = downs(&b);
+
+        // Node 2 says that it is there all the while, to a leader that is not
+        b.asleep = Some(n(1));
+        b.run(7000);
+        b.asleep = None;
+        b.pump();
+        b.release();
+        b.run(300);
+        assert!(b.led().nodes()[&n(2)].up && b.lease(2));
+        assert_eq!(downs(&b), before_it, "the leader made a change of its own");
+
+        // One that says no more goes down a wait after the leader ran again
+        b.asleep = Some(n(1));
+        b.run(3000);
+        b.crash(2);
+        b.run(4000);
+        b.asleep = None;
+        let woke = b.now;
+        b.pump();
+        b.release();
+        b.run_to(before(woke + b.led().settings().wait(), ms(1)));
+        assert!(b.led().nodes()[&n(2)].up);
+        b.run(100);
+        assert!(!b.led().nodes()[&n(2)].up);
     }
 
     #[test]
