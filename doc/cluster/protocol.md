@@ -129,7 +129,10 @@ map is applied that far.
   of them on a copy of the other's disks, are told apart by it, and the
   one that finds the other registered stops. A node never resumes an epoch
   it led before a restart: it has lost its unflushed log tail and could
-  otherwise give one entry id to two entries.
+  otherwise give one entry id to two entries. And it does nothing for a
+  group, as primary or as replica, before it has applied the map that
+  holds its registration: no map it applied before the restart is newer,
+  and it may not have kept the last of them.
 - **Down and up.** By lease, 2.3. Going down changes the node's groups, 3.5.
 - **Draining and out.** The operator drains a store: placement moves its
   replicas elsewhere, if there is an elsewhere, and the store serves until
@@ -240,7 +243,8 @@ or a reference to payload stored beside it.
 - **G6.** The primary replies to a client only after the entry is
   committed.
 - **G7.** A replica that has learned a newer epoch of a group acknowledges
-  nothing appended in an older one.
+  nothing appended in an older one. A restart does not make it forget
+  (2.4).
 
 Applying after commit means that an entry which never commits is never
 applied anywhere. When a replica's log diverges from the primary's, G2
