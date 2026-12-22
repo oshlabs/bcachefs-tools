@@ -172,7 +172,10 @@ on.
 - The adapter from `LocalStore` to `fs/cluster/`.
 - `bcachefs cluster`: init, join, node, witness, status, pool. A second
   store joins only where there is a witness, unless it is forced; status
-  says so of a cluster that has two stores and none.
+  says so of a cluster that has two stores and none. A request is sent
+  again until it is answered, so a change can meet the map twice: before
+  the command line reports a refusal, such as a pool name that is taken,
+  it looks whether its own first try made it so.
 - The POSIX side mounted through FUSE from inside the daemon.
 - Tests with real daemons on loopback.
 
