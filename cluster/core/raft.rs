@@ -33,7 +33,7 @@ use crate::rand::Rng;
 use crate::record::{self, kind, RecordKey, RecordOp};
 use crate::time::{Duration, Instant};
 use crate::wire::{self, Bytes, DecodeError, Reader, Wire, Writer};
-use crate::{enc, wire_struct};
+use crate::{wire_struct, wire_sum};
 
 id! { Term(u64) }
 id! { Index(u64) }
@@ -886,66 +886,16 @@ impl Wire for Body {
     }
 }
 
-impl Wire for Message {
-    fn enc(&self, w: &mut Writer) {
-        match self {
-            Message::PreVote { term, last, last_term } => {
-                1u8.enc(w);
-                enc!(w; term, last, last_term);
-            }
-            Message::PreVoteReply { term, granted } => {
-                2u8.enc(w);
-                enc!(w; term, granted);
-            }
-            Message::Vote { term, last, last_term } => {
-                3u8.enc(w);
-                enc!(w; term, last, last_term);
-            }
-            Message::VoteReply { term, granted } => {
-                4u8.enc(w);
-                enc!(w; term, granted);
-            }
-            Message::Append { term, prev, prev_term, entries, commit, round } => {
-                5u8.enc(w);
-                enc!(w; term, prev, prev_term, entries, commit, round);
-            }
-            Message::AppendReply { term, ok, index, round } => {
-                6u8.enc(w);
-                enc!(w; term, ok, index, round);
-            }
-            Message::Snapshot { term, index, snap_term, voters, data, round } => {
-                7u8.enc(w);
-                enc!(w; term, index, snap_term, voters, data, round);
-            }
-            Message::Stale { term } => {
-                8u8.enc(w);
-                term.enc(w);
-            }
-        }
-    }
-
-    fn dec(r: &mut Reader<'_>) -> wire::Result<Self> {
-        Ok(match u8::dec(r)? {
-            1 => Message::PreVote { term: Wire::dec(r)?, last: Wire::dec(r)?, last_term: Wire::dec(r)? },
-            2 => Message::PreVoteReply { term: Wire::dec(r)?, granted: Wire::dec(r)? },
-            3 => Message::Vote { term: Wire::dec(r)?, last: Wire::dec(r)?, last_term: Wire::dec(r)? },
-            4 => Message::VoteReply { term: Wire::dec(r)?, granted: Wire::dec(r)? },
-            5 => Message::Append {
-                term: Wire::dec(r)?, prev: Wire::dec(r)?, prev_term: Wire::dec(r)?,
-                entries: Wire::dec(r)?, commit: Wire::dec(r)?, round: Wire::dec(r)?,
-            },
-            6 => Message::AppendReply {
-                term: Wire::dec(r)?, ok: Wire::dec(r)?, index: Wire::dec(r)?, round: Wire::dec(r)?,
-            },
-            7 => Message::Snapshot {
-                term: Wire::dec(r)?, index: Wire::dec(r)?, snap_term: Wire::dec(r)?,
-                voters: Wire::dec(r)?, data: Wire::dec(r)?, round: Wire::dec(r)?,
-            },
-            8 => Message::Stale { term: Wire::dec(r)? },
-            _ => return Err(DecodeError::Invalid("raft message")),
-        })
-    }
-}
+wire_sum!(Message {
+    PreVote      = 1 { term, last, last_term },
+    PreVoteReply = 2 { term, granted },
+    Vote         = 3 { term, last, last_term },
+    VoteReply    = 4 { term, granted },
+    Append       = 5 { term, prev, prev_term, entries, commit, round },
+    AppendReply  = 6 { term, ok, index, round },
+    Snapshot     = 7 { term, index, snap_term, voters, data, round },
+    Stale        = 8 { term },
+});
 
 #[cfg(test)]
 mod tests {

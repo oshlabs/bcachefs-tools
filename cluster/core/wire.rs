@@ -271,14 +271,6 @@ impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
     }
 }
 
-/// Writes each value in turn.
-#[macro_export]
-macro_rules! enc {
-    ($w:expr; $($v:expr),* $(,)?) => {
-        $( $crate::wire::Wire::enc($v, $w); )*
-    };
-}
-
 /// Wire for a struct: its fields, in the order given.
 #[macro_export]
 macro_rules! wire_struct {
@@ -308,6 +300,32 @@ macro_rules! wire_enum {
             fn dec(r: &mut $crate::wire::Reader<'_>) -> $crate::wire::Result<Self> {
                 match <u8 as $crate::wire::Wire>::dec(r)? {
                     $( $tag => Ok($name::$variant), )*
+                    _ => Err($crate::wire::DecodeError::Invalid(stringify!($name))),
+                }
+            }
+        }
+    };
+}
+
+/// Wire for an enum whose variants have named fields: a byte, as numbered
+/// here, and then the fields in the order given.
+#[macro_export]
+macro_rules! wire_sum {
+    ($name:ident { $($variant:ident = $tag:literal { $($field:ident),* $(,)? }),* $(,)? }) => {
+        impl $crate::wire::Wire for $name {
+            fn enc(&self, w: &mut $crate::wire::Writer) {
+                match self {
+                    $( $name::$variant { $($field),* } => {
+                        let tag: u8 = $tag;
+                        $crate::wire::Wire::enc(&tag, w);
+                        $( $crate::wire::Wire::enc($field, w); )*
+                    } )*
+                }
+            }
+
+            fn dec(r: &mut $crate::wire::Reader<'_>) -> $crate::wire::Result<Self> {
+                match <u8 as $crate::wire::Wire>::dec(r)? {
+                    $( $tag => Ok($name::$variant { $( $field: $crate::wire::Wire::dec(r)?, )* }), )*
                     _ => Err($crate::wire::DecodeError::Invalid(stringify!($name))),
                 }
             }
