@@ -1854,12 +1854,14 @@ mod tests {
         b.crash(1);
         b.park = Some(|_, _, m| matches!(m, msg::Message::Raft(raft::Message::AppendReply { .. })));
         let leads = |b: &Bench| [2, 3].iter().any(|id| b.a(*id).raft.is_leader());
-        while !leads(&b) {
-            b.run(100);
+        for _ in 0..100 {
+            if !leads(&b) {
+                b.run(100);
+            }
         }
         // The leader before may have been of a release that places
         // otherwise, or may not have come to it
-        assert!(b.lead().stale && b.lead().moving.len() == 2);
+        assert!(leads(&b) && b.lead().stale && b.lead().moving.len() == 2);
         b.release();
         b.run(1000);
         assert_eq!(b.ask(2, vec![promote(&b, 1, 3)]), [Ok(())]);
