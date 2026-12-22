@@ -25,6 +25,52 @@ use bcachefs_cluster_core::wire;
 
 pub mod raft;
 
+/// A test over seeds. SIM_SEED=n runs that seed alone, and says what came of
+/// it; with SIM_TRACE=1 a run says what happens in it. Otherwise the seeds
+/// below SIM_SEEDS, @default if that is not given, run on every core, and
+/// what came of them is added up. A seed that panics fails the test, which
+/// says how to run it again.
+#[cfg(test)]
+pub(crate) fn seeds<T>(default: u64, run: impl Fn(u64) -> T + Sync)
+where
+    T: Default + std::ops::AddAssign + std::fmt::Debug + Send,
+{
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    if let Some(seed) = env("SIM_SEED") {
+        return eprintln!("seed {seed}: {:?}", run(seed));
+    }
+
+    let n = env("SIM_SEEDS").unwrap_or(default);
+    let next = AtomicU64::new(0);
+    let worker = || {
+        let mut sum = T::default();
+        loop {
+            let seed = next.fetch_add(1, Ordering::Relaxed);
+            if seed >= n {
+                return sum;
+            }
+            let Ok(o) = catch_unwind(AssertUnwindSafe(|| run(seed))) else {
+                next.store(n, Ordering::Relaxed);
+                panic!("seed {seed} failed: SIM_SEED={seed} SIM_TRACE=1 runs it again");
+            };
+            sum += o;
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+    let sums: Vec<T> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads).map(|_| s.spawn(worker)).collect();
+        workers.into_iter().filter_map(|w| w.join().ok()).collect()
+    });
+    assert_eq!(sums.len(), threads, "a seed failed");
+
+    let mut sum = T::default();
+    sums.into_iter().for_each(|s| sum += s);
+    eprintln!("{n} seeds: {sum:?}");
+}
+
 pub type Records = BTreeMap<RecordKey, Vec<u8>>;
 
 pub const MS: u64 = 1_000_000;

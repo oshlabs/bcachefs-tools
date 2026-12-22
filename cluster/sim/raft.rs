@@ -221,6 +221,18 @@ pub struct Outcome {
     pub installs: usize,
 }
 
+impl std::ops::AddAssign for Outcome {
+    fn add_assign(&mut self, o: Outcome) {
+        self.nodes += o.nodes;
+        self.events += o.events;
+        self.applied += o.applied;
+        self.leaders += o.leaders;
+        self.changes += o.changes;
+        self.crashes += o.crashes;
+        self.installs += o.installs;
+    }
+}
+
 fn leaders(w: &World<Node>) -> Vec<NodeId> {
     let mut l: Vec<_> = w.machines().filter(|(id, n)| n.raft.is_leader() && !w.is_paused(*id)).collect();
     l.sort_by_key(|(_, n)| n.raft.term());
@@ -369,60 +381,11 @@ pub fn run(seed: u64) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
 
-    fn env(name: &str) -> Option<u64> {
-        std::env::var(name).ok().and_then(|v| v.parse().ok())
-    }
-
-    /// SIM_SEED=n runs that seed alone, and with SIM_TRACE=1 says what
-    /// happens in it. SIM_SEEDS=n runs the seeds below n, 200 if not given,
-    /// on every core.
     #[test]
     fn seeds() {
-        if let Some(seed) = env("SIM_SEED") {
-            return eprintln!("seed {seed}: {:?}", run(seed));
-        }
-        let n = env("SIM_SEEDS").unwrap_or(200);
-        let next = AtomicU64::new(0);
-        let worker = || {
-            let mut sum = Outcome::default();
-            loop {
-                let seed = next.fetch_add(1, Ordering::Relaxed);
-                if seed >= n {
-                    return sum;
-                }
-                let Ok(o) = std::panic::catch_unwind(|| run(seed)) else {
-                    next.store(n, Ordering::Relaxed);
-                    panic!("seed {seed} failed: SIM_SEED={seed} SIM_TRACE=1 runs it again");
-                };
-                sum.nodes += o.nodes;
-                sum.events += o.events;
-                sum.applied += o.applied;
-                sum.leaders += o.leaders;
-                sum.changes += o.changes;
-                sum.crashes += o.crashes;
-                sum.installs += o.installs;
-            }
-        };
-        let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
-        let sums: Vec<_> = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..threads).map(|_| s.spawn(worker)).collect();
-            workers.into_iter().filter_map(|w| w.join().ok()).collect()
-        });
-        assert_eq!(sums.len(), threads, "a seed failed");
-        let sum = sums.iter().fold(Outcome::default(), |a, o| Outcome {
-            nodes:    a.nodes + o.nodes,
-            events:   a.events + o.events,
-            applied:  a.applied + o.applied,
-            leaders:  a.leaders + o.leaders,
-            changes:  a.changes + o.changes,
-            crashes:  a.crashes + o.crashes,
-            installs: a.installs + o.installs,
-        });
-        eprintln!("{n} seeds: {sum:?}");
+        crate::seeds(200, run);
     }
 
     #[test]
