@@ -101,11 +101,11 @@ runs thousands of seeds; longer runs go nightly.
   it could not fail. For each rule of a core there is a change to the code
   that breaks it, and a unit test has to fail for each: over a hundred for
   the authority, some sixty for the map, some thirty for placement,
-  twenty-five for the voters. Of Raft's twenty-five a unit test catches
-  twenty-two and its simulator the other three. The simulators are run
-  against the same changes, which shows what they can see: within five
-  thousand seeds they notice about half of them, and the map's most. The
-  authority's does not see stores that are copied or records that are
+  twenty-five for the voters. Of Raft's, about as many, a unit test
+  catches all but three and its simulator those three. The simulators are
+  run against the same changes, which shows what they can see: within
+  five thousand seeds they notice about half of them, and the map's most.
+  The authority's does not see stores that are copied or records that are
   damaged, which it does not make; rules that only cost time; or a wrong
   choice of voters or of targets, where it asks the code which choice is
   right. The scenarios see some of those choices, since they say where
