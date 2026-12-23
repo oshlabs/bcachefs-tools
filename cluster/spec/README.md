@@ -29,9 +29,11 @@ here first. Rule and invariant numbers are the protocol's.
   memory: its role, what its replicas acknowledged, the commit point beyond
   what it applied.
 - **An object** is the list of the writes its data reflects. A write
-  replaces the object or changes part of it. A replica can lose an object
-  (4.5), receive an entry without its payload (4.3), and fetch an object
-  from another replica.
+  replaces the object, changes part of it, or deletes it. A replica can
+  lose an object (4.5), receive an entry without its payload (4.3), and
+  fetch an object from another replica. What the other gives is a message
+  as any other, and says how far its sender had applied its log: the
+  replica takes it only when its own log is there (G5).
 - **A log** loses its oldest entries when a replica trims what it has
   applied (4.3). A learner whose log cannot be joined to the primary's is
   backfilled (4.4): its log starts again where the primary's does, and
@@ -55,10 +57,10 @@ here first. Rule and invariant numbers are the protocol's.
   nodes with it.
 
 Not modelled: the operator's overrides (3.5, 2.5), splitting a group (6),
-the voters of the authority (2.5), deleting an object, preconditions and
-the entries of refused operations (3.3), and anything about progress. The
-models check safety only. The lease model follows a node until it is
-marked down, not beyond.
+the voters of the authority (2.5), preconditions and the entries of
+refused operations (3.3), and anything about progress. The models check
+safety only. The lease model follows a node until it is marked down, not
+beyond.
 
 ## Invariants
 
@@ -71,7 +73,7 @@ marked down, not beyond.
 | I5 | `servesAllCommitted` | The node that serves has the whole committed log committed, so a read sees every answered write. |
 | I6 | `requestOnce` | A request is in a log once. |
 | I7 | `inSyncSets` | No in-sync set is empty, and a new primary was in sync before. |
-| I8, I9 | `objectsRight` | The data a replica holds for an object outside its missing set is what the committed log gives the object. |
+| I8, I9 | `objectsRight` | The data a replica holds for an object outside its missing set is what the entries it has applied give the object. |
 | I10 | `epochsGrow` | A group's epoch is the epoch of the map that changed it. |
 | I11 | `placementKeepsCopies` | A placement step does not lower the in-sync copies. |
 | I12 | `committedIsDurable` | When an entry was committed, at least the minimum number of nodes held it with its data. |
@@ -94,7 +96,8 @@ expects the simulator to find a run that breaks an invariant. The last
 column says which it finds. Most flaws are tried in the bound `three`;
 `unflushed` and `resume` in `two`, the three about fetching and the two
 of G9 in `grow`, and those about trimming and backfill in `fill`, where
-the simulator reaches them far sooner.
+the simulator reaches them far sooner. `confirm-ahead` needs an object
+that is deleted, which the bound `gone` has.
 
 | Flaw | The rule it switches off | Breaks |
 |---|---|---|
@@ -118,8 +121,8 @@ the simulator reaches them far sooner.
 | `propose-early` | 3.5: a primary that is still starting proposes only a learner that holds its whole log | I3 |
 | `propose-behind` | 3.5: a learner is proposed when its log matches | I3 |
 | `strip-any` | 4.3: only applied entries travel without their payload | I12, I15 |
-| `apply-old` | G5: an entry older than an object's data is not applied to it | I8 |
-| `fetch-old` | 4.1: a fetched copy is not older than the log here | I8 |
+| `fetch-ahead` | G5: a replica takes what it fetched only when it has applied its log as far as the sender had | I8 |
+| `fetch-old` | 4.3: and only if it has applied no entry to the object after that point | I8 |
 | `fetch-missing` | I9 | I8 |
 | `remove-needed` | 5: an in-sync replica is removed once it is replaced | I11 |
 | `trim-unapplied` | 4.3: a replica trims only entries it has applied | I8 |
@@ -128,6 +131,7 @@ the simulator reaches them far sooner.
 | `base-uncommitted` | G10, with a start beyond the commit point | I4 |
 | `adopt-any` | G11: a learner starts its log again only where it cannot be joined | I3, I14 |
 | `scan-behind` | G12: the other replica has applied up to the start of the log here | I8 |
+| `confirm-ahead` | G12: a scan record is compared only when the log here is applied as far as the sender's was | I8 |
 | `confirm-any` | G12: the scan keeps an object only at the same version | I8 |
 | `confirm-missing` | G12: equal versions say nothing for data recorded as lost | I8 |
 | `promote-scanning` | 4.1: a replica that is being backfilled is not promoted | I14 |

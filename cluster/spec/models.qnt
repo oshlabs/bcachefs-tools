@@ -10,6 +10,7 @@ module three {
     Reqs = Set("w1", "w2", "p1"),
     ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
     Partial = Set("p1"),
+    Deletes = Set(),
     InitInSync = Set("a", "b", "c"),
     InitPrimary = "a",
     Replicas = 3,
@@ -101,7 +102,8 @@ module three {
       .expect(cfgNow("g").insync == Set("a", "b", "c"))
       .then(apply("a", "g"))
       .expect(at("a").missing == Set("y"))
-      .then(fetch("a", "g", "y", "c"))
+      .then(give("c", "g", "y"))
+      .then(fetch("a", piece("c", "g", "y")))
       .expect(at("a").missing == Set() and at("a").data.get("y") == [1])
 
   /// c is away for a write to x, returns, gets the entry without its
@@ -160,7 +162,8 @@ module three {
   /// When c has fetched x it takes the entry, and applies it to the whole.
   run wholeTest =
     stalled
-      .then(fetch("c", "g", "x", "a"))
+      .then(give("a", "g", "x"))
+      .then(fetch("c", piece("a", "g", "x")))
       .then(extend("c"))
       .then(hear("c", "g"))
       .then(commit("a", "g"))
@@ -194,7 +197,8 @@ module three {
       .then(deliver("b", "g"))
       .then(hear("b", "g"))
       .then(apply("b", "g"))
-      .then(fetch("c", "g", "x", "b"))
+      .then(give("b", "g", "x"))
+      .then(fetch("c", piece("b", "g", "x")))
       .then(write("c", "g", "p1"))
       .then(flush("c", "g"))
       .then(sendFrom("c", "g", "b", 1, false))
@@ -214,6 +218,7 @@ module two {
     Reqs = Set("w1", "w2", "p1"),
     ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
     Partial = Set("p1"),
+    Deletes = Set(),
     InitInSync = Set("a", "b"),
     InitPrimary = "a",
     Replicas = 2,
@@ -232,6 +237,7 @@ module grow {
     Reqs = Set("w1", "w2", "p1"),
     ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
     Partial = Set("p1"),
+    Deletes = Set(),
     InitInSync = Set("a"),
     InitPrimary = "a",
     Replicas = 3,
@@ -251,6 +257,7 @@ module fill {
     Reqs = Set("w1", "w2", "p1"),
     ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
     Partial = Set("p1"),
+    Deletes = Set(),
     InitInSync = Set("a"),
     InitPrimary = "a",
     Replicas = 2,
@@ -289,8 +296,10 @@ module fill {
   /// The scan finds y the same and fetches x. Then b is promoted.
   run joined =
     offered
-      .then(confirm("b", "g", "y", "a"))
-      .then(fetch("b", "g", "x", "a"))
+      .then(give("a", "g", "y"))
+      .then(confirm("b", piece("a", "g", "y")))
+      .then(give("a", "g", "x"))
+      .then(fetch("b", piece("a", "g", "x")))
       .expect(at("b").unscanned == Set() and at("b").data == at("a").data)
       .then(sendFrom("a", "g", "b", 1, false))
       .then(deliver("b", "g"))
@@ -300,6 +309,30 @@ module fill {
       .expect(cfgNow("g").insync == Set("a", "b"))
 
   run backfillTest = joined
+
+  /// G5: a has applied a change to x that b has not. What a gives of x is
+  /// ahead of b's log, and b does not take it.
+  run ahead =
+    offered
+      .then(write("a", "g", "p1"))
+      .then(flush("a", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(give("a", "g", "x"))
+      .expect(piece("a", "g", "x").asOf == 2 and at("b").applied == 1)
+
+  run aheadTest = ahead.then(fetch("b", piece("a", "g", "x"))).fail()
+
+  /// b takes it when its own log is there. The change did nothing to an
+  /// object that the scan had not reached.
+  run waitedTest =
+    ahead
+      .then(sendFrom("a", "g", "b", 1, false))
+      .then(deliver("b", "g"))
+      .then(apply("b", "g"))
+      .expect(at("b").data.get("x") == [] and at("b").unscanned.contains("x"))
+      .then(fetch("b", piece("a", "g", "x")))
+      .expect(at("b").data.get("x") == [1, 2] and at("b").unscanned == Set("y"))
 
   run leads =
     joined
@@ -328,6 +361,63 @@ module fill {
   run expiredTest = leads.then(write("b", "g", "w1")).fail()
 }
 
+/// As fill, with one object, which is written, changed in part and deleted.
+module gone {
+  import group(
+    Nodes = Set("a", "b"),
+    Groups = Set("g"),
+    Reqs = Set("w1", "p1", "d1"),
+    ObjOf = Map("w1" -> "x", "p1" -> "x", "d1" -> "x"),
+    Partial = Set("p1"),
+    Deletes = Set("d1"),
+    InitInSync = Set("a"),
+    InitPrimary = "a",
+    Replicas = 2,
+    MinInSync = 1,
+    MaxEpoch = 10,
+    LeaseForWrites = true,
+    Flaws = Set()
+  ).* from "./group"
+
+  def at(n: str): Replica = replicas.get((n, "g"))
+
+  /// b is backfilled from where a has x, and has none. Then a deletes x.
+  run deleted =
+    init
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .then(flush("a", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(trimTo("a", "g", 1))
+      .then(addLearner("g", "b"))
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(heartbeat("b"))
+      .then(offer("a", "g", "b"))
+      .then(begin("b", "g"))
+      .then(write("a", "g", "d1"))
+      .then(flush("a", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(give("a", "g", "x"))
+      .expect(at("a").data.get("x") == [] and at("b").data.get("x") == [])
+      .expect(piece("a", "g", "x").asOf == 2 and at("b").applied == 1)
+
+  /// G12: a scan finds none on either side. But b's log has x until it has
+  /// applied the delete, and b does not compare before.
+  run comparedTest = deleted.then(confirm("b", piece("a", "g", "x"))).fail()
+
+  /// The delete itself leaves b with the whole of x, which is none.
+  run deletedTest =
+    deleted
+      .then(sendFrom("a", "g", "b", 1, false))
+      .then(deliver("b", "g"))
+      .then(apply("b", "g"))
+      .expect(at("b").unscanned == Set() and at("b").data.get("x") == [])
+}
+
 /// Two groups on the same three nodes: they share incarnations, leases and
 /// the epochs of the map.
 module groups {
@@ -337,6 +427,7 @@ module groups {
     Reqs = Set("w1", "p1"),
     ObjOf = Map("w1" -> "x", "p1" -> "x"),
     Partial = Set("p1"),
+    Deletes = Set(),
     InitInSync = Set("a", "b", "c"),
     InitPrimary = "a",
     Replicas = 3,
@@ -356,6 +447,7 @@ module clockless {
     Reqs = Set("w1", "w2", "p1"),
     ObjOf = Map("w1" -> "x", "w2" -> "y", "p1" -> "x"),
     Partial = Set("p1"),
+    Deletes = Set(),
     InitInSync = Set("a", "b", "c"),
     InitPrimary = "a",
     Replicas = 3,
@@ -375,6 +467,7 @@ module tiny {
     Reqs = Set("w1"),
     ObjOf = Map("w1" -> "x"),
     Partial = Set(),
+    Deletes = Set(),
     InitInSync = Set("a", "b"),
     InitPrimary = "a",
     Replicas = 2,

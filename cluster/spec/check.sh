@@ -59,7 +59,7 @@ breaks() {
 }
 
 expect "types" "$quint" typecheck models.qnt
-for module in three fill; do
+for module in three fill gone; do
     expect "$module: the scenarios" \
         "$quint" test models.qnt --main=$module --max-samples=20
 done
@@ -68,6 +68,7 @@ holds three calm 120
 holds two calm 120
 holds grow calm 120
 holds fill calm 120
+holds gone calm 120
 holds groups calm 120
 # A primary that writes without a lease can be marked down while it works,
 # so inSyncAreUp is not expected of it.
@@ -93,7 +94,7 @@ if [ "${1:-}" = all ]; then
     for flaw in unflushed resume; do
         breaks two $flaw calm 120
     done
-    for flaw in apply-old fetch-old fetch-missing take-short write-short; do
+    for flaw in fetch-ahead fetch-old fetch-missing take-short write-short; do
         breaks grow $flaw calm 120
     done
     for flaw in trim-unapplied trim-early base-late base-uncommitted \
@@ -101,6 +102,7 @@ if [ "${1:-}" = all ]; then
             promote-scanning; do
         breaks fill $flaw calm 120
     done
+    breaks gone confirm-ahead calm 120
 
     # Apalache. The java on the path has to be Java 17 or later.
     expect "leasesSmall: every execution of 12 steps" \

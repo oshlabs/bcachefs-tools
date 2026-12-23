@@ -17,8 +17,10 @@ module group {
   const Reqs: Set[str]
   /// The object a request writes.
   const ObjOf: str -> str
-  /// The requests that change part of an object. The others replace it whole.
+  /// The requests that change part of an object, and those that delete it.
+  /// The others replace it whole.
   const Partial: Set[str]
+  const Deletes: Set[str]
   const InitInSync: Set[str]
   const InitPrimary: str
   /// How many replicas the pool asks for.
@@ -101,16 +103,21 @@ module group {
     group: Group, epoch: int, to: Node,
     base: int, baseEpoch: int, prefix: List[Entry],
   }
+  /// What a replica gives another of an object: its data, of which a scan
+  /// compares only the version (4.4). asOf is how far the sender had applied
+  /// its log.
+  type Piece = { group: Group, from: Node, obj: Obj, data: List[int], asOf: int }
   type Net = {
     appends: Set[Append], acks: Set[Ack], promotes: Set[Promote], starts: Set[Start],
+    pieces: Set[Piece],
   }
 
   /// What no node knows: the longest log prefix any primary committed, the
   /// fewest nodes that held an entry with its data when it was committed,
   /// the requests answered, the requests whose client has given up, the
-  /// replicas that were backfilled, and whether a change to part of an
-  /// object was committed with a replica that would not hold the object
-  /// whole.
+  /// replicas that were backfilled, those that took an object from another,
+  /// and whether a change to part of an object was committed with a replica
+  /// that would not hold the object whole.
   type Ghost = {
     committed: Group -> List[Entry],
     forked: bool,
@@ -118,6 +125,7 @@ module group {
     replied: Set[(Group, Req)],
     expired: Set[(Group, Req)],
     adopted: Set[(Node, Group)],
+    fetched: Set[(Node, Group)],
     short: bool,
   }
 
@@ -160,6 +168,10 @@ module group {
 
   pure def version(d: List[int]): int = if (d.length() == 0) 0 else d[d.length() - 1]
 
+  /// Whether r does not hold o whole: it is in the missing set, or a
+  /// backfill has not reached it (4.1).
+  pure def lacks(r: Replica, o: Obj): bool = r.missing.contains(o) or r.unscanned.contains(o)
+
   /// The seq of the last entry that writes o, among those after lo and up
   /// to k.
   pure def versionAt(log: List[Entry], lo: int, k: int, o: Obj): int =
@@ -169,31 +181,32 @@ module group {
   pure def contentAt(log: List[Entry], k: int, o: Obj): List[int] =
     range(0, k).foldl([], (d, i) =>
       if (ObjOf.get(log[i].req) != o) d
+      else if (Deletes.contains(log[i].req)) []
       else if (Partial.contains(log[i].req)) d.append(i + 1)
       else [i + 1])
 
-  /// G5, for the next entry. An entry is applied to an object only if it is
-  /// newer than the data held, which a fetch may have brought ahead of the
-  /// log. Without its payload it leaves the object missing (4.3). A change to
-  /// part of an object that is missing, or that a backfill has not reached,
+  /// G5, for the next entry. A delete, and an entry that replaces its object
+  /// and has its payload, leave the replica with the whole object. Without
+  /// its payload an entry leaves the object missing (4.3). A change to part
+  /// of an object that is missing, or that a backfill has not reached,
   /// changes nothing (4.5, 4.4).
   pure def applyNext(r: Replica): Replica = {
     val s = r.applied + 1
     val q = r.log[r.applied].req
     val o = ObjOf.get(q)
-    val gone = r.missing.contains(o) or r.unscanned.contains(o)
-    if (not(gone) and version(r.data.get(o)) >= s and not(flaw("apply-old")))
-      { ...r, applied: s }
+    val gone = lacks(r, o)
+    val whole = {
+      ...r,
+      applied: s,
+      missing: r.missing.exclude(Set(o)),
+      unscanned: r.unscanned.exclude(Set(o)),
+    }
+    if (Deletes.contains(q))
+      { ...whole, data: r.data.set(o, []) }
     else if (r.nopay.contains(s))
       { ...r, applied: s, missing: r.missing.union(Set(o)) }
     else if (not(Partial.contains(q)))
-      {
-        ...r,
-        applied: s,
-        data: r.data.set(o, [s]),
-        missing: r.missing.exclude(Set(o)),
-        unscanned: r.unscanned.exclude(Set(o)),
-      }
+      { ...whole, data: r.data.set(o, [s]) }
     else if (gone)
       { ...r, applied: s }
     else
@@ -522,7 +535,8 @@ module group {
   /// 4.2 and 4.3: the primary sends m the entries of its log after k, as far
   /// as j. A learner may get the entries the primary has applied without
   /// their payload. What is not committed yet always travels with it, or a
-  /// commit would count a replica that does not hold the data.
+  /// commit would count a replica that does not hold the data. A delete has
+  /// no payload to travel without.
   action sendPart(p: Node, g: Group, m: Node, k: int, j: int, strip: bool): bool = {
     val me = replicas.get((p, g))
     val c = cfgOf(p, g)
@@ -541,7 +555,8 @@ module group {
                   group: g, epoch: c.epoch, to: m,
                   prev: k, prevEpoch: if (k == 0) -1 else me.log[k - 1].epoch,
                   entries: me.log.slice(k, j),
-                  nopay: me.nopay.union(bare).filter(s => s > k and s <= j),
+                  nopay: me.nopay.union(bare).filter(s =>
+                    s > k and s <= j and not(Deletes.contains(me.log[s - 1].req))),
                   commit: me.commit,
                 })) },
               ghost),
@@ -875,51 +890,70 @@ module group {
     }
   }
 
-  /// Whether the copy of o that it holds will do for me (4.1, 4.3, 4.4): it
-  /// is complete for o, it has applied all that my log no longer holds, and
-  /// its copy is not older than the last write to o that my log has
-  /// applied.
-  def upToDate(it: Replica, me: Replica, o: Obj): bool = and {
-    not(it.missing.contains(o) or it.unscanned.contains(o)) or flaw("fetch-missing"),
-    it.applied >= me.base or flaw("scan-behind"),
-    version(it.data.get(o)) >= versionAt(me.log, me.base, me.applied, o) or flaw("fetch-old"),
+  /// What from gives of o, as its replica stands.
+  def piece(from: Node, g: Group, o: Obj): Piece = {
+    val it = replicas.get((from, g))
+    { group: g, from: from, obj: o, data: it.data.get(o), asOf: it.applied }
   }
 
-  action fetch(n: Node, g: Group, o: Obj, from: Node): bool = {
-    val me = replicas.get((n, g))
-    val it = replicas.get((from, g))
+  /// 4.1: a replica gives another only what it holds whole. It is asked by
+  /// one that lacks the object.
+  action give(from: Node, g: Group, o: Obj): bool = all {
+    nodes.get(from).alive,
+    not(lacks(replicas.get((from, g)), o)) or flaw("fetch-missing"),
+    Nodes.exists(n => n != from and lacks(replicas.get((n, g)), o)),
+    not(net.pieces.contains(piece(from, g, o))),
+    becomes(maps, seen, nodes, replicas,
+            { ...net, pieces: net.pieces.union(Set(piece(from, g, o))) },
+            ghost),
+  }
+
+  /// Whether p is what my log gives its object (G5, G12, 4.3): I have
+  /// applied as far as the sender had, the sender had applied all that my
+  /// log no longer holds, and I have applied no entry to the object since.
+  /// ahead names the flaw that lets a piece in before my log is there.
+  def fits(me: Replica, p: Piece, ahead: str): bool = and {
+    p.asOf <= me.applied or flaw(ahead),
+    p.asOf >= me.base or flaw("scan-behind"),
+    versionAt(me.log, me.base, me.applied, p.obj) <= p.asOf or flaw("fetch-old"),
+  }
+
+  action fetch(n: Node, p: Piece): bool = {
+    val me = replicas.get((n, p.group))
     all {
       nodes.get(n).alive,
-      nodes.get(from).alive,
-      n != from,
-      me.missing.contains(o) or me.unscanned.contains(o),
-      upToDate(it, me, o),
-      stores(n, g, {
-        ...me,
-        data: me.data.set(o, it.data.get(o)),
-        missing: me.missing.exclude(Set(o)),
-        unscanned: me.unscanned.exclude(Set(o)),
-      }),
+      net.pieces.contains(p),
+      n != p.from,
+      lacks(me, p.obj),
+      fits(me, p, "fetch-ahead"),
+      becomes(maps, seen, nodes,
+              replicas.set((n, p.group), {
+                ...me,
+                data: me.data.set(p.obj, p.data),
+                missing: me.missing.exclude(Set(p.obj)),
+                unscanned: me.unscanned.exclude(Set(p.obj)),
+              }),
+              net,
+              { ...ghost, fetched: ghost.fetched.union(Set((n, p.group))) }),
     }
   }
 
   /// 4.4: the scan finds the same version here as there, and nothing is
   /// fetched. That says nothing about data that is known to be lost.
-  action confirm(n: Node, g: Group, o: Obj, from: Node): bool = {
-    val me = replicas.get((n, g))
-    val it = replicas.get((from, g))
+  action confirm(n: Node, p: Piece): bool = {
+    val me = replicas.get((n, p.group))
     all {
       nodes.get(n).alive,
-      nodes.get(from).alive,
-      n != from,
-      me.unscanned.contains(o),
-      not(me.missing.contains(o)) or flaw("confirm-missing"),
-      upToDate(it, me, o),
-      version(me.data.get(o)) == version(it.data.get(o)) or flaw("confirm-any"),
-      stores(n, g, {
+      net.pieces.contains(p),
+      n != p.from,
+      me.unscanned.contains(p.obj),
+      not(me.missing.contains(p.obj)) or flaw("confirm-missing"),
+      fits(me, p, "confirm-ahead"),
+      version(me.data.get(p.obj)) == version(p.data) or flaw("confirm-any"),
+      stores(n, p.group, {
         ...me,
-        missing: me.missing.exclude(Set(o)),
-        unscanned: me.unscanned.exclude(Set(o)),
+        missing: me.missing.exclude(Set(p.obj)),
+        unscanned: me.unscanned.exclude(Set(p.obj)),
       }),
     }
   }
@@ -965,10 +999,10 @@ module group {
         phase: if (k._1 == InitPrimary) "starting" else "none",
         acked: Nodes.mapBy(m => 0), explicit: Set(), proposed: Set(),
       }),
-      net' = { appends: Set(), acks: Set(), promotes: Set(), starts: Set() },
+      net' = { appends: Set(), acks: Set(), promotes: Set(), starts: Set(), pieces: Set() },
       ghost' = {
         committed: Groups.mapBy(g => []), forked: false, fewest: Nodes.size(),
-        replied: Set(), expired: Set(), adopted: Set(), short: false,
+        replied: Set(), expired: Set(), adopted: Set(), fetched: Set(), short: false,
       },
     }
   }
@@ -1012,9 +1046,14 @@ module group {
       adopt(s) },
     { nondet g = Groups.oneOf()
       nondet n = Nodes.filter(n => nodes.get(n).alive).oneOf()
-      nondet m = Nodes.oneOf()
       nondet o = Objs.oneOf()
-      any { apply(n, g), flush(n, g), fetch(n, g, o, m), confirm(n, g, o, m) } },
+      any { apply(n, g), flush(n, g), give(n, g, o) } },
+    { nondet n = Nodes.filter(n => nodes.get(n).alive).oneOf()
+      nondet p = net.pieces.filter(p => {
+        val me = replicas.get((n, p.group))
+        lacks(me, p.obj) and (fits(me, p, "fetch-ahead") or fits(me, p, "confirm-ahead"))
+      }).oneOf()
+      any { fetch(n, p), confirm(n, p) } },
   }
 
   /// What time does to a log.
@@ -1128,17 +1167,12 @@ module group {
 
   /// I8, and I9 for what a fetch takes: the data a replica holds for an
   /// object that is not in its missing set, and that no backfill has still
-  /// to reach, is what the committed log gives the object, where the
-  /// replica's log has come or later.
+  /// to reach, is what the entries it has applied give the object.
   invariant objectsRight =
     tuples(Nodes, Groups).forall(k => {
       val r = replicas.get(k)
-      val c = ghost.committed.get(k._2)
-      Objs.forall(o => or {
-        r.missing.contains(o),
-        r.unscanned.contains(o),
-        r.applied.to(c.length()).exists(j => r.data.get(o) == contentAt(c, j, o)),
-      })
+      Objs.forall(o =>
+        lacks(r, o) or r.data.get(o) == contentAt(ghost.committed.get(k._2), r.applied, o))
     })
 
   /// I10.
@@ -1195,10 +1229,11 @@ module group {
   observation tailDropped =
     net.appends.exists(a =>
       taken(a).ok and taken(a).cut < replicas.get((a.to, a.group)).log.length())
-  observation fetched =
-    tuples(Nodes, Groups).exists(k => Objs.exists(o => {
-      val r = replicas.get(k)
-      not(r.missing.contains(o)) and version(r.data.get(o)) > r.applied
+  observation fetched = ghost.fetched.size() > 0
+  observation pieceWaits =
+    net.pieces.exists(p => Nodes.exists(n => {
+      val r = replicas.get((n, p.group))
+      n != p.from and lacks(r, p.obj) and r.applied < p.asOf
     }))
   observation trimmed = tuples(Nodes, Groups).exists(k => replicas.get(k).base > 0)
   observation backfilled = ghost.adopted.size() > 0
