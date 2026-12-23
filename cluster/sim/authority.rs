@@ -579,10 +579,17 @@ enum End {
 pub(crate) struct Faults {
     loss:   u64,
     bounce: u64,
+    /// The times that the leases and the elections turn on.
+    turns:  Vec<Duration>,
     ends:   BTreeMap<u64, Vec<End>>,
 }
 
 impl Faults {
+    /// For a world that loses and crashes what it does now.
+    pub(crate) fn new<M: Machine>(w: &World<M>, turns: Vec<Duration>) -> Faults {
+        Faults { loss: w.net.loss, bounce: w.bounce, turns, ends: BTreeMap::new() }
+    }
+
     /// A world with the network and the disks that a seed gives it.
     pub(crate) fn world(rng: &mut Rng) -> (World<Node>, Faults) {
         let mut w = World::<Node>::new(rng.u64());
@@ -591,15 +598,16 @@ impl Faults {
         w.net.twice = [0, 30][rng.below(2) as usize];
         w.disk = Delay { from: MS / 10, to: [1, 5, 30][rng.below(3) as usize] * MS, slow: 30 };
         w.bounce = [0, 0, 4000, 800][rng.below(4) as usize];
-        let faults = Faults { loss: w.net.loss, bounce: w.bounce, ends: BTreeMap::new() };
+        let s = settings();
+        let faults = Faults::new(&w, vec![s.heartbeat, s.lease, s.wait(), ELECTION, ELECTION * 2]);
         (w, faults)
     }
 
     /// The world runs until @until, through the faults that end on the way.
-    pub(crate) fn run_until(&mut self, w: &mut World<Node>, check: &mut Checker, until: u64) {
+    pub(crate) fn run_until<M: Machine>(&mut self, w: &mut World<M>, mut check: impl FnMut(&World<M>), until: u64) {
         while let Some(due) = self.ends.first_entry().filter(|due| *due.key() <= until) {
             let (at, due) = due.remove_entry();
-            w.run_until(at, |w| check.check(w));
+            w.run_until(at, &mut check);
             for end in due {
                 match end {
                     End::Mend(a, b) => w.net.cut.retain(|link| *link != (a, b) && *link != (b, a)),
@@ -608,14 +616,20 @@ impl Faults {
                 }
             }
         }
-        w.run_until(until, |w| check.check(w));
+        w.run_until(until, check);
     }
 
     /// Something goes wrong for one of @ids, or for all of them; or
-    /// something that went wrong is mended.
-    pub(crate) fn strike(&mut self, w: &mut World<Node>, rng: &mut Rng, ids: &[NodeId]) {
+    /// something that went wrong is mended. @leader is the one of them
+    /// that leads the authority.
+    pub(crate) fn strike<M: Machine>(
+        &mut self,
+        w: &mut World<M>,
+        rng: &mut Rng,
+        ids: &[NodeId],
+        leader: Option<NodeId>,
+    ) {
         let any = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
-        let leader = w.machines().find(|(id, n)| ids.contains(id) && n.a.raft().is_leader()).map(|(id, _)| id);
         match rng.below(44) {
             0..6 => w.crash(any(rng)),
             6..18 => w.start(any(rng)),
@@ -624,13 +638,13 @@ impl Faults {
                 w.cut(a, b, rng.chance(2, 3));
             }
             22..27 => w.heal(),
-            27..31 => w.pause(any(rng), span(rng)),
-            31..34 => w.stall(any(rng), span(rng)),
+            27..31 => w.pause(any(rng), self.span(rng)),
+            31..34 => w.stall(any(rng), self.span(rng)),
             // A node hears nothing of the leader for a while, or of anyone,
             // and when that while is over the leader may be gone
             34..40 => {
                 let node = any(rng);
-                let at = w.now() + span(rng);
+                let at = w.now() + self.span(rng);
                 let of: Vec<NodeId> = match leader.filter(|l| *l != node && rng.chance(1, 2)) {
                     Some(leader) => vec![leader],
                     None => ids.iter().copied().filter(|other| *other != node).collect(),
@@ -640,13 +654,13 @@ impl Faults {
                     self.ends.entry(at).or_default().push(End::Mend(node, other));
                 }
                 if let Some(leader) = leader.filter(|_| rng.chance(1, 3)) {
-                    let end = if rng.chance(1, 2) { End::Crash(leader) } else { End::Pause(leader, span(rng)) };
+                    let end = if rng.chance(1, 2) { End::Crash(leader) } else { End::Pause(leader, self.span(rng)) };
                     self.ends.entry(at.saturating_sub(rng.range(0, 300 * MS))).or_default().push(end);
                 }
             }
             // The nodes are in two parts for a while
             40..43 => {
-                let at = w.now() + span(rng);
+                let at = w.now() + self.span(rng);
                 let (one, other): (Vec<NodeId>, Vec<NodeId>) = ids.iter().partition(|_| rng.chance(1, 2));
                 for (a, b) in one.iter().flat_map(|a| other.iter().map(move |b| (*a, *b))) {
                     w.cut(a, b, true);
@@ -660,28 +674,31 @@ impl Faults {
 
     /// The faults are over: every node can be reached, and nothing is lost
     /// on the way. A node that is down stays so until somebody starts it.
-    pub(crate) fn end(&mut self, w: &mut World<Node>) {
+    pub(crate) fn end<M: Machine>(&mut self, w: &mut World<M>) {
         w.heal();
         w.net.loss = 0;
         w.bounce = 0;
         self.ends.clear();
     }
 
-    pub(crate) fn resume(&self, w: &mut World<Node>) {
+    pub(crate) fn resume<M: Machine>(&self, w: &mut World<M>) {
         w.net.loss = self.loss;
         w.bounce = self.bounce;
     }
+
+    /// How long a fault lasts: any time, or about one of the times that the
+    /// leases and the elections turn on, which is where a rule matters.
+    pub(crate) fn span(&self, rng: &mut Rng) -> u64 {
+        if rng.chance(1, 3) {
+            return rng.range(50 * MS, 3 * SEC);
+        }
+        self.turns[rng.below(self.turns.len() as u64) as usize].nanos() * rng.range(80, 120) / 100
+    }
 }
 
-/// How long a fault lasts: any time, or about one of the times that the
-/// leases and the elections turn on, which is where a rule matters.
-fn span(rng: &mut Rng) -> u64 {
-    let s = settings();
-    let turns = [s.heartbeat, s.lease, s.wait(), ELECTION, ELECTION * 2];
-    if rng.chance(1, 3) {
-        return rng.range(50 * MS, 3 * SEC);
-    }
-    turns[rng.below(turns.len() as u64) as usize].nanos() * rng.range(80, 120) / 100
+/// The one of @ids that leads the authority.
+pub(crate) fn leader(w: &World<Node>, ids: &[NodeId]) -> Option<NodeId> {
+    w.machines().find(|(id, n)| ids.contains(id) && n.a.raft().is_leader()).map(|(id, _)| id)
 }
 
 /// A pool as an operator would ask for it: on stores that are up.
@@ -766,14 +783,17 @@ pub fn run(seed: u64) -> Outcome {
 
     while w.now() < 45 * SEC {
         let until = w.now() + rng.range(10 * MS, 250 * MS);
-        faults.run_until(&mut w, &mut check, until);
+        faults.run_until(&mut w, |w| check.check(w), until);
         shells.grow(&mut w, &check.model);
         shells.serve(&mut w, &mut check);
 
         let ids = shells.alive(&w);
         match rng.below(100) {
             0..56 => ask(&mut w, &mut check, &mut generator, ids[rng.below(ids.len() as u64) as usize]),
-            _ => faults.strike(&mut w, &mut rng, &ids),
+            _ => {
+                let leader = leader(&w, &ids);
+                faults.strike(&mut w, &mut rng, &ids, leader);
+            }
         }
     }
 

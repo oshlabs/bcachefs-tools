@@ -22,7 +22,7 @@ use bcachefs_cluster_core::io::Io;
 use bcachefs_cluster_core::msg::Message;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::record::{self, Persist, RecordKey};
-use bcachefs_cluster_core::time::Instant;
+use bcachefs_cluster_core::time::{Duration, Instant};
 use bcachefs_cluster_core::wire;
 
 pub mod authority;
@@ -95,6 +95,8 @@ pub trait Machine: Sized {
     fn tick(&mut self, now: Instant);
     fn deadline(&self) -> Option<Instant>;
     fn io(&mut self) -> &mut Io;
+    /// A disk of its own completes nothing until @until.
+    fn stall(&mut self, _until: Instant) {}
 }
 
 /// How long something takes, in nanoseconds: between the two, and for one in
@@ -410,8 +412,12 @@ impl<M: Machine> World<M> {
 
     /// @id's disk completes nothing for @nanos.
     pub fn stall(&mut self, id: NodeId, nanos: u64) {
+        let until = self.local(id) + Duration::from_nanos(nanos);
         let s = self.nodes.get_mut(&id).expect("the node");
         s.flushed = s.flushed.max(self.now) + nanos;
+        if let Some(machine) = &mut s.machine {
+            machine.stall(until);
+        }
         self.note(|| format!("{}'s disk stalls for {} ms", id.0, nanos / MS));
     }
 

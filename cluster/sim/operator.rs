@@ -26,7 +26,7 @@ use bcachefs_cluster_core::object::HashKey;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::record;
 
-use crate::authority::{ask_for, settings, Checker, Faults, Node, Outcome, Shells};
+use crate::authority::{ask_for, leader, settings, Checker, Faults, Node, Outcome, Shells};
 use crate::map::uuid;
 use crate::{Records, World, MS, SEC};
 
@@ -103,13 +103,14 @@ impl Cluster {
         let end = self.w.now() + 10 * SEC;
         while self.w.now() < end {
             let until = self.w.now() + self.rng.range(10 * MS, 250 * MS);
-            self.faults.run_until(&mut self.w, &mut self.check, until);
+            self.faults.run_until(&mut self.w, |w| self.check.check(w), until);
             self.shells.grow(&mut self.w, &self.check.model);
             self.shells.serve(&mut self.w, &mut self.check);
             self.ask(changes, done);
             if self.rng.chance(1, 3) {
                 let ids = self.nodes();
-                self.faults.strike(&mut self.w, &mut self.rng, &ids);
+                let leader = leader(&self.w, &ids);
+                self.faults.strike(&mut self.w, &mut self.rng, &ids, leader);
             }
         }
     }
