@@ -44,7 +44,7 @@ personality's state btree. A witness keeps it in a file.
 | Set a store in, draining or out | the operator; the leader when a node stays down long | Placement reacts. |
 | Change labels, addresses, weight | the operator or the node | |
 | Create, change, delete a pool | the operator | |
-| Shrink a group's in-sync set | the group's primary; the leader when it marks a node down | 3.5. |
+| Shrink a group's in-sync set | the group's primary | 3.5. |
 | Promote a learner | the group's primary | 3.5. |
 | Release and name a primary | the leader | 3.5. |
 | Add a learner, remove a replica, set local copies, set the target | the leader's balancer | Section 5. |
@@ -287,14 +287,19 @@ at other replicas are not in the first version.
 
 ### 3.5 Changing the configuration
 
-- **Shrink.** A primary that waits too long for a member of *S* to
-  acknowledge an entry asks the authority to remove it, and commits nothing
-  until the answer is in the map. The authority also removes a node from the
-  in-sync sets when it marks the node down. The last member of *S* is never
-  removed, whatever its state. A removed member stays a replica, as a
-  learner. When a node is marked down, every group it is a replica of gets
-  a new epoch, also where it is a learner or the last member, so that a
-  promotion proposed before lapses.
+- **Shrink.** Only a group's primary has a member taken out of *S*. It asks
+  the authority to remove a member that the map says is down, at once, and
+  one that is up when it has waited too long for it to acknowledge an
+  entry. It commits nothing until the answer is in the map. Neither the
+  primary nor the last member of *S* is ever removed. A removed member
+  stays a replica, as a learner.
+- **A node that is marked down** stays in the in-sync sets. *S* is so at
+  all times the set that the last commit needed, and each of its members
+  holds every acknowledged write, up or down: the authority never has to
+  judge, of nodes that fell silent together, which may go on. Every group
+  that the node is a replica of gets a new epoch, also where it is a
+  learner, so that a promotion proposed before lapses and the group's
+  primary starts again (3.6).
 - **Promote.** When a learner's log matches the primary's up to the commit
   point and the learner knows exactly what it is missing (4.1), as its
   acknowledgements tell, the primary proposes to promote it. A primary
@@ -305,11 +310,15 @@ at other replicas are not in the first version.
   the group's epoch changes, and only then does the primary stop counting
   the learner.
 - **Change of primary.** Planned: P2. On failure: when the authority marks
-  the primary down it names another member of *S* in the same epoch,
-  preferring one that is complete (4.1).
-- **No member left.** If the only member of *S* is down, the group is
-  offline until that node returns. No other replica can be known to have
-  every acknowledged write. An operator who knows the node is gone for good
+  the primary down it names, in the same epoch, another member of *S* that
+  is up, preferring one that is complete (4.1). The new primary has the
+  old one removed before it can commit. If no other member is up, the
+  group has no primary until one is: the authority names the first member
+  of *S* that comes up, whichever it is, and that one has the others
+  removed.
+- **No member left.** If every member of *S* is down, the group is offline
+  until one of them returns. No other replica can be known to have every
+  acknowledged write. An operator who knows that they are gone for good
   can force a learner in, accepting the loss.
 - **Below the minimum.** A group whose *S* is smaller than the pool's
   minimum commits nothing (G4), so that no entry is committed, answered or
@@ -543,30 +552,30 @@ The leader turns a new target into single steps, each a map command. A step
 is made by whoever can tell that it is due:
 
 1. The leader adds a store of the target as a learner, when the store is up,
-   the group has a primary that is up to fill it, and the group has no more
-   than one replica beyond its copies.
+   the group has a primary to fill it, and the group has no more than one
+   replica beyond its copies.
 2. The primary fills the learner (4.3 or 4.4) and proposes its promotion.
 3. A store to which the target gives more copies raises its count itself,
    once it has them on its disks.
 4. The leader removes a replica that the target does not name, and lowers
    the count of one to which it gives fewer, as soon as the group keeps the
-   copies its pool wants without them. A learner that the target no longer
-   names goes at once.
+   copies its pool wants without them, in sync and on stores that are up.
+   A learner that the target no longer names goes at once.
 5. A primary that the target does not name releases the group (P2) once a
    member that the target keeps is in sync and up. The leader names that
    member, as it does when a primary fails.
 
-No step lowers the number of in-sync copies below what the pool wants; only
-a failure does. The leader gives a store only a few groups to fill at a
-time, and counts only those that have a primary to fill them. Recovery
-traffic yields to client traffic.
+No step lowers the number of in-sync copies on stores that are up below
+what the pool wants; only a failure does. The leader gives a store only a
+few groups to fill at a time, and counts only those that have a primary to
+fill them. Recovery traffic yields to client traffic.
 
 The leader reads the targets again when it begins to lead, and after every
 change that they depend on: a store that comes up, changes state or is
-described anew, a node that is removed, a new pool. A group whose only
-in-sync copy is on a store that is gone gets no learner, since nobody could
-fill it: it stays as it is until the store returns, or an operator forces a
-learner in (3.5).
+described anew, a node that is removed, a new pool. A group whose in-sync
+copies are all on stores that are gone gets no learner, since nobody could
+fill it: it stays as it is until one of them returns, or an operator forces
+a learner in (3.5).
 
 ## 6. Splitting a group
 
@@ -598,11 +607,12 @@ For the specification and the simulator's checkers.
 - **I9.** A replica never returns data from its missing set.
 - **I10.** Map epochs only increase, and every group change was made
   against the epoch it replaced.
-- **I11.** A placement step does not lower the number of in-sync copies.
+- **I11.** A placement step does not lower the number of in-sync copies on
+  nodes that are up.
 - **I12.** When an entry is committed, at least the pool's minimum number
   of replicas hold it durably, with its payload.
-- **I13.** An in-sync set of more than one member holds no node that the
-  map says is down.
+- **I13.** The primary that the map names for a group is a node that the
+  map says is up.
 - **I14.** No member of an in-sync set is being backfilled.
 - **I15.** When an entry that changes part of a blob is committed, every
   replica that was counted for it is complete for the blob, or has lost it
@@ -651,10 +661,6 @@ Defaults to start the simulation with; none is settled.
   replicas or its clients cannot. The first version lets the primary shrink
   its set and waits for the operator otherwise. Later the authority can
   weigh reports from the other members.
-- **Simultaneous loss of a whole in-sync set.** After a power failure the
-  map may name as last member a node that does not return, while another
-  that has all the data does. The first version needs the operator. Recording
-  more in the map as nodes go down can narrow this.
 - **Reads at other replicas.** Blobs that are never rewritten, as S3 data
   is, could be read from any complete replica.
 - **Map deltas.** A client whose map is old is sent the whole map. A node

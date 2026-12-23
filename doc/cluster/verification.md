@@ -35,7 +35,7 @@ Written before the group code, checked by a model checker.
 - **State.** Two models are checked: the group protocol, in which a lease
   is a flag, and the leases with their clocks under a leader that changes.
   The simulator finds no run that breaks an invariant, and it breaks one
-  for each of the 37 rules that can be switched off. In the smallest bound
+  for each of the 36 rules that can be switched off. In the smallest bound
   of the lease model Apalache finds no execution of up to twelve steps
   that breaks claim A. The group model is too large to search completely:
   before trimming and backfill were added to it, TLC visited 55 million
