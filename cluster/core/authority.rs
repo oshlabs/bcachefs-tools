@@ -501,6 +501,7 @@ impl Authority {
                 self.after(now, out, io);
             }
             msg::Message::Authority(m) => self.message(now, from, m, io),
+            msg::Message::Group { .. } => return,
         }
         self.run(now, io);
     }

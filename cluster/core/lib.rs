@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod authority;
+pub mod group;
 pub mod ids;
 pub mod io;
 pub mod map;
