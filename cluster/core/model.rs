@@ -100,16 +100,6 @@ impl Group {
         let (object, action, payload) = (entry.object(), entry.action, payload.take());
         let version = Version { epoch: entry.epoch, seq };
         let name = self.name(object);
-
-        // G5. The log has passed the entry all the same: what is listed is
-        // installed as of it, or later.
-        if self.held.get(&name).is_some_and(|(at, _)| at.seq >= seq) {
-            if let Some(x) = self.missing.get_mut(&name) {
-                *x = seq;
-            }
-            return;
-        }
-
         let whole = self.whole(&name);
         match (action, payload) {
             (Action::Delete { .. }, _) => {
@@ -155,6 +145,7 @@ impl Group {
             Content::Map(map) => (Kind::Map, map.map(|(version, keys)| (version, Data::Map(keys)))),
         };
         let name = self.name(ObjectId { kind, name });
+        assert!(as_of <= self.applied, "{:?} as of {as_of} is ahead: {}", name.1, self.span());
         if self.missing.get(&name).is_none_or(|x| as_of < *x) {
             return false;
         }
@@ -863,35 +854,12 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_is_not_applied_to_an_object_at_its_version_or_a_later_one() {
-        let mut b = Bench::new();
-        b.run("a", Action::Put, None);
-        b.append("a", Action::Write { at: 0 }, None);
-        b.append("a", Action::Write { at: 0 }, Some(bytes("not this")));
-        b.append("a", Action::Write { at: 1 }, Some(bytes("4")));
-        b.events();
-
-        // From a source that had applied the third entry
-        assert!(b.install("a", 3, Content::Blob(Some((v(3), bytes("3.."))))));
-        assert_eq!(b.events(), [Event::Whole(G, blob("a"), true), Event::Flushed(G, 4)]);
-        b.ask(Request::Apply { upto: 4 });
-        assert_eq!((b.read("a"), b.events()), (has("34.", 4), vec![]));
-    }
-
-    #[test]
-    fn what_is_listed_and_ahead_of_an_entry_is_missing_as_of_that_entry() {
+    #[should_panic(expected = "is ahead")]
+    fn nothing_is_installed_ahead_of_the_log() {
         let mut b = Bench::new();
         b.run("a", Action::Put, None);
         b.append("a", Action::Write { at: 0 }, Some(bytes("2")));
-
-        // Fetched ahead of the log, and found to differ before the log is there
-        assert!(b.install("a", 2, Content::Blob(Some((v(2), bytes("two"))))));
-        b.ask(Request::Differs { object: blob("a") });
-        b.ask(Request::Apply { upto: 2 });
-        assert_eq!(b.group().held[&b.group().name(blob("a"))], (v(2), Data::Blob(bytes("two"))));
-        assert!(!b.install("a", 1, Content::Blob(Some((v(1), bytes("one"))))));
-        assert!(b.install("a", 2, Content::Blob(Some((v(2), bytes("two"))))));
-        assert_eq!(b.read("a"), has("two", 2));
+        b.install("a", 2, Content::Blob(Some((v(2), bytes("two")))));
     }
 
     #[test]
@@ -1142,7 +1110,7 @@ mod tests {
             8 => Request::Trim { upto: r.range(group.base, group.applied) },
             9 => Request::Differs { object: written(r, 1).0.object() },
             10 | 11 => {
-                let (as_of, object) = (r.range(group.base, group.end() + 1), written(r, 1).0.object());
+                let (as_of, object) = (r.range(group.base, group.applied), written(r, 1).0.object());
                 let version = Version { epoch: Epoch(1), seq: r.range(0, as_of) };
                 let nine = Bytes(vec![9]);
                 let content = match (object.kind, r.chance(1, 4)) {
@@ -1215,8 +1183,9 @@ mod tests {
     /// learner gets the entries late, and some without their bytes; it
     /// fetches what its missing set lists, and when its log has fallen behind
     /// the source's it is filled by scanning, noting what differs. Fetched
-    /// objects arrive late, in any order, and some twice. The learner
-    /// crashes, and goes on from what was durable.
+    /// objects arrive late, in any order, and some twice. They wait, as the
+    /// pages of the scan do, until the learner's log is where the source's
+    /// was (G5, G12). The learner crashes, and goes on from what was durable.
     #[test]
     fn a_replica_that_fetches_what_it_misses_ends_as_its_source() {
         fn receive(source: &Bench, learner: &mut Bench, entries: &[(Entry, Option<Bytes>)], r: &mut Rng) -> bool {
@@ -1261,6 +1230,11 @@ mod tests {
             if from != cursor || as_of < learner.group().base {
                 return 0;
             }
+            if as_of > learner.group().end() {
+                *scanned = Some((from, as_of, theirs, next));
+                return 0;
+            }
+            learner.ask(Request::Apply { upto: as_of.max(learner.group().applied) });
             let (_, _, mine, mine_next) = scan(learner, cursor, r.range(1, 3) as u32);
             let upto = match (next, mine_next) {
                 (Some(theirs), Some(mine)) => Some(theirs.min(mine)),
@@ -1281,6 +1255,10 @@ mod tests {
             differ
         }
 
+        let all: [ObjectId; 8] = core::array::from_fn(|at| match at % 2 {
+            0 => blob(&format!("blob{}", at / 2)),
+            _ => map(&format!("map{}", at / 2)),
+        });
         let (mut restarts, mut differ, mut taken, mut stale, mut bare, mut crashes) = (0, 0, 0, 0, 0, 0);
         for seed in 0..300 {
             let mut r = Rng::new(seed);
@@ -1289,6 +1267,8 @@ mod tests {
             let mut entries: Vec<(Entry, Option<Bytes>)> = Vec::new();
             let mut fetched: Vec<(Bytes, u64, Content)> = Vec::new();
             let mut scanned = None;
+            // Every object as the source had it after each entry
+            let mut history = vec![all.clone().map(|object| fetch(&mut source, object).2)];
 
             for _ in 0..r.range(50, 400) {
                 match r.below(10) {
@@ -1298,6 +1278,7 @@ mod tests {
                         source.ask(Request::Append { entries: vec![(entry.clone(), inline)] });
                         entries.push((entry, payload));
                         source.ask(Request::Apply { upto: entries.len() as u64 });
+                        history.push(all.clone().map(|object| fetch(&mut source, object).2));
                         if r.chance(1, 8) {
                             let upto = r.range(source.group().base, source.group().applied);
                             source.ask(Request::Trim { upto });
@@ -1323,12 +1304,15 @@ mod tests {
                         }
                     }
                     7 => {
-                        if !fetched.is_empty() {
-                            let at = r.below(fetched.len() as u64) as usize;
+                        let end = learner.group().end();
+                        let ready: Vec<usize> = (0..fetched.len()).filter(|at| fetched[*at].1 <= end).collect();
+                        if !ready.is_empty() {
+                            let at = ready[r.below(ready.len() as u64) as usize];
                             let (name, as_of, content) = match r.chance(1, 4) {
                                 true => fetched[at].clone(),
                                 false => fetched.swap_remove(at),
                             };
+                            learner.ask(Request::Apply { upto: as_of.max(learner.group().applied) });
                             let listed = learner.missing().iter().any(|object| object.name == name);
                             match (learner.ask(Request::Install { name, as_of, content }), listed) {
                                 (Answer::Installed(true), _) => taken += 1,
@@ -1353,6 +1337,15 @@ mod tests {
                 for ((_, object), x) in &mine.missing {
                     let passed = (mine.base..mine.applied).rev().find(|at| entries[*at as usize].0.object() == *object);
                     assert!(passed.is_none_or(|at| at < *x), "seed {seed}: {object:?} as of {x}, {passed:?}");
+                }
+
+                // What it holds whole is the object as the entries that it
+                // has applied leave it (I8)
+                for (at, object) in all.iter().enumerate() {
+                    let fetched = learner.ask(Request::Fetch { object: object.clone() });
+                    if let Answer::Fetched(Ok((as_of, content))) = fetched {
+                        assert_eq!(content, history[as_of as usize][at], "seed {seed}: {object:?} as of {as_of}");
+                    }
                 }
             }
 

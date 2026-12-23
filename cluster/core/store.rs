@@ -75,7 +75,7 @@ pub enum Request {
     /// from here on.
     Differs { object: ObjectId },
     /// What a fetch brought: the object as its source had it, having applied
-    /// up to @as_of.
+    /// up to @as_of. This replica has applied that far too (G5).
     Install { name: Bytes, as_of: u64, content: Content },
     /// What hashes below @upto is scanned, or with none, everything.
     Scanned { upto: Option<NameHash> },
