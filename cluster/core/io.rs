@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! What a node's cores hand to their shell after a step: persists, and
-//! messages.
+//! What a node's cores hand to their shell after a step: persists, messages,
+//! and what its groups ask of the store.
 //!
 //! A message sent with send() leaves only when every persist issued before it
 //! has completed; until then it waits here. To its peers the node is then one
@@ -12,9 +12,10 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::ids::NodeId;
+use crate::ids::{GroupId, NodeId};
 use crate::msg::Message;
 use crate::record::{Persist, RecordOp};
+use crate::store;
 
 #[derive(Default)]
 pub struct Io {
@@ -26,6 +27,11 @@ pub struct Io {
     pub persist: Vec<Persist>,
     /// and to the network.
     pub send:    Vec<(NodeId, Message)>,
+    /// What the groups ask of the store, each with the number that its
+    /// answer comes back under,
+    pub ask:     Vec<(GroupId, u64, store::Request)>,
+    /// and what goes to clients, by the number that each has drawn.
+    pub reply:   Vec<(u64, Message)>,
 }
 
 impl Io {

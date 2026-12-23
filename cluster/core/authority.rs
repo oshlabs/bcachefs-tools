@@ -475,6 +475,18 @@ impl Authority {
         now < self.lease
     }
 
+    /// The node holds its lease while its clock is before this.
+    pub fn lease(&self) -> Instant {
+        self.lease
+    }
+
+    /// Whether the map has this start of the node. Until it has, the map
+    /// may be older than the start, and what it gives the node may be gone.
+    pub fn registered(&self) -> bool {
+        let own = (self.own.incarnation, self.nonce);
+        self.map.nodes().get(&self.own.node).is_some_and(|n| (n.incarnation, n.nonce) == own)
+    }
+
     /// P1: whether this node may act as @group's primary.
     pub fn leads(&self, group: GroupId, now: Instant) -> bool {
         let named = |g: &Group| g.primary() == Some(self.own.node) && g.named.incarnation == self.own.incarnation;

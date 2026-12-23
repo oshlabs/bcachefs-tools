@@ -18,6 +18,7 @@ pub mod map;
 #[cfg(any(test, feature = "model"))]
 pub mod model;
 pub mod msg;
+pub mod node;
 pub mod object;
 pub mod placement;
 pub mod raft;
