@@ -367,7 +367,7 @@ impl Model {
             | Request::ScanKeys { .. }
             | Request::Fetch { .. }
             | Request::Scan { .. }
-            | Request::Missing { .. } => return self.now.groups.get(&group).expect("a replica").read(request),
+            | Request::Missing { .. } => return self.read(group, request),
             Request::Append { entries } => {
                 for (entry, payload) in entries {
                     if let Payload::Staged(data) = payload {
@@ -404,6 +404,16 @@ impl Model {
             self.events.retain(|event| !matches!(event, Event::Flushed(of, _) | Event::Whole(of, ..) if *of == group));
         }
         answer
+    }
+
+    /// A request that changes nothing.
+    pub fn read(&self, group: GroupId, request: Request) -> Answer {
+        self.now.groups.get(&group).expect("a replica").read(request)
+    }
+
+    /// The same of what a crash would leave, if that has the replica.
+    pub fn read_durable(&self, group: GroupId, request: Request) -> Option<Answer> {
+        Some(self.durable.groups.get(&group)?.read(request))
     }
 
     pub fn persist(&mut self, persist: Persist) {
@@ -1033,6 +1043,26 @@ mod tests {
         b.append("a", Action::Put, Some(bytes("4")));
         b.0.flush(1);
         assert_eq!(b.events(), [Event::Flushed(G, 1)]);
+    }
+
+    #[test]
+    fn what_a_crash_would_leave_is_read_without_one() {
+        let mut model = Model::default();
+        model.request(G, Request::Create { key: KEY });
+        assert_eq!(model.read_durable(G, Request::Load), None);
+        model.flush(1);
+
+        let mut b = Bench(model);
+        b.append("a", Action::Put, Some(bytes("1")));
+        b.0.flush(1);
+        b.append("a", Action::Put, Some(bytes("2")));
+        let end = |answer| match answer {
+            Answer::Loaded(loaded) => loaded.end,
+            other => panic!("{other:?} to a load"),
+        };
+        assert_eq!((end(b.0.read(G, Request::Load)), b.0.read_durable(G, Request::Load).map(end)), (2, Some(1)));
+        b.0.crash();
+        assert_eq!(end(b.0.read(G, Request::Load)), 1);
     }
 
     #[test]
