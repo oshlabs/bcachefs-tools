@@ -731,7 +731,7 @@
       "file": "cluster/core/authority.rs",
       "edits": [
         [
-          ".filter(|g| placement::led(map, g));",
+          ".filter(|g| g.primary().is_some());",
           ".filter(|_| true);"
         ]
       ]

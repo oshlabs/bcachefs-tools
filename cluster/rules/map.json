@@ -73,22 +73,32 @@
       ]
     },
     {
-      "name": "a node that goes down stays in sync",
+      "name": "a primary is picked that is down",
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                        r.role = Role::Learner;\n                        if led {",
-          "                        if led {"
+          "Some(Named { node, incarnation: nodes.get(&node).filter(|n| n.up)?.incarnation })",
+          "Some(Named { node, incarnation: nodes.get(&node)?.incarnation })"
         ]
       ]
     },
     {
-      "name": "going down moves the epoch only where the node leaves",
+      "name": "a node that goes down leaves the in-sync sets",
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                    g.epoch = now;\n                    if r.role == Role::InSync && several {\n                        r.role = Role::Learner;\n",
-          "                    if r.role == Role::InSync && several {\n                        r.role = Role::Learner;\n                        g.epoch = now;\n"
+          "                    g.epoch = now;\n                    if g.primary() == Some(*node) {\n                        let to = g.pick(&self.nodes, primaries.get(id));\n",
+          "                    g.epoch = now;\n                    if g.in_sync().count() > 1 {\n                        g.replicas.get_mut(node).expect(\"it has one\").role = Role::Learner;\n                    }\n                    if g.primary() == Some(*node) {\n                        let to = g.pick(&self.nodes, primaries.get(id));\n"
+        ]
+      ]
+    },
+    {
+      "name": "going down moves the epoch only of the groups that the node led",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    g.epoch = now;\n                    if g.primary() == Some(*node) {\n                        let to = g.pick(&self.nodes, primaries.get(id));\n",
+          "                    if g.primary() == Some(*node) {\n                        let to = g.pick(&self.nodes, primaries.get(id));\n"
         ]
       ]
     },
@@ -97,8 +107,8 @@
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                        if led {\n                            let to = g.pick(&self.nodes, primaries.get(id));",
-          "                        if led && false {\n                            let to = g.pick(&self.nodes, primaries.get(id));"
+          "                    if g.primary() == Some(*node) {\n                        let to = g.pick(&self.nodes, primaries.get(id));\n",
+          "                    if g.primary() == Some(*node) && false {\n                        let to = g.pick(&self.nodes, primaries.get(id));\n"
         ]
       ]
     },
@@ -217,17 +227,17 @@
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                if !up(*node) {\n                    return Err(Refused::LearnerDown);\n                }\n",
+          "                if !self.nodes.get(node).is_some_and(|n| n.up) {\n                    return Err(Refused::LearnerDown);\n                }\n",
           ""
         ]
       ]
     },
     {
-      "name": "a learner is promoted beside a primary that is down",
+      "name": "a learner is promoted in a group that has no primary",
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                if !g.primary().is_some_and(up) {\n                    return Err(Refused::PrimaryDown);\n                }\n",
+          "                if g.primary().is_none() {\n                    return Err(Refused::NoPrimary);\n                }\n",
           ""
         ]
       ]
@@ -239,6 +249,16 @@
         [
           "                if g.released.is_none() {\n                    return Err(Refused::HasPrimary);\n                }\n",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "a node that is not in sync is refused as one that is down",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if !g.is_in_sync(*node) {\n                    return Err(Refused::NotInSync);\n                }\n                let to = g.pick(&self.nodes, Some(node)).ok_or(Refused::MemberDown)?;",
+          "                let to = g.pick(&self.nodes, Some(node)).ok_or(Refused::MemberDown)?;"
         ]
       ]
     },
@@ -303,6 +323,56 @@
       ]
     },
     {
+      "name": "the copies on a store that is down count",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "let counts = |(n, r): &(&NodeId, &Replica)| r.role == Role::InSync && nodes.get(n).is_some_and(|n| n.up);",
+          "let counts = |(_, r): &(&NodeId, &Replica)| r.role == Role::InSync;"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that is down is removed whatever the group keeps",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "if r.role == Role::InSync && g.copies(&self.nodes) < wanted + gives {",
+          "if r.role == Role::InSync && self.nodes[node].up && g.copies(&self.nodes) < wanted + gives {"
+        ]
+      ]
+    },
+    {
+      "name": "the copies of a replica that is down count as given up when it is removed",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "let gives = if self.nodes[node].up { r.copies as u32 } else { 0 };",
+          "let gives = r.copies as u32;"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that is down is set to keep fewer whatever the group keeps",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                } else if r.role == Role::InSync {\n                    let gives = if self.nodes[node].up { (r.copies - *copies) as u32 } else { 0 };",
+          "                } else if r.role == Role::InSync && self.nodes[node].up {\n                    let gives = if self.nodes[node].up { (r.copies - *copies) as u32 } else { 0 };"
+        ]
+      ]
+    },
+    {
+      "name": "the copies of a replica that is down count as given up when it is set to keep fewer",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "let gives = if self.nodes[node].up { (r.copies - *copies) as u32 } else { 0 };",
+          "let gives = (r.copies - *copies) as u32;"
+        ]
+      ]
+    },
+    {
       "name": "a target names a node that is no store",
       "file": "cluster/core/map.rs",
       "edits": [
@@ -337,8 +407,8 @@
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                        }\n                    }\n                    touched.groups.insert(*id);\n                }\n            }\n            Change::Up { node } => {",
-          "                        }\n                    }\n                }\n            }\n            Change::Up { node } => {"
+          "                        g.hand(now, to);\n                    }\n                    touched.groups.insert(*id);\n                }\n            }\n            Change::Up { node } => {",
+          "                        g.hand(now, to);\n                    }\n                }\n            }\n            Change::Up { node } => {"
         ]
       ]
     },
@@ -378,6 +448,16 @@
       "edits": [
         [
           "        map.check().map_err(|_| DecodeError::Invalid(\"a map that breaks its rules\"))?;\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a map where a node that is down leads a group passes",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                ensure!(self.nodes.get(&p).is_some_and(|n| n.up), \"{id:?}: its primary {p:?} is down\");\n",
           ""
         ]
       ]

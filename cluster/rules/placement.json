@@ -197,8 +197,28 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "let gives = if r.role == Role::InSync { r.copies.saturating_sub(to) as u32 } else { 0 };",
+          "_ if r.copies <= to || (r.role == Role::InSync && kept < wanted + gives) => None,",
+          "_ if r.copies <= to || kept < wanted + gives => None,"
+        ]
+      ]
+    },
+    {
+      "name": "the copies on a store that is down count as given up",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "let gives = if map.nodes()[&node].up { r.copies.saturating_sub(to) as u32 } else { 0 };",
           "let gives = r.copies.saturating_sub(to) as u32;"
+        ]
+      ]
+    },
+    {
+      "name": "a member that is down gives its copies up whatever the group keeps",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "(r.role == Role::InSync && kept < wanted + gives)",
+          "(r.role == Role::InSync && map.nodes()[&node].up && kept < wanted + gives)"
         ]
       ]
     },
@@ -267,7 +287,7 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "        && led(map, g)\n",
+          "        && g.primary().is_some()\n",
           ""
         ]
       ]
