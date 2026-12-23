@@ -1,6 +1,6 @@
 {
   "test": "cargo test -p bcachefs-cluster-core group",
-  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim cluster::tests::seeds",
+  "sim": "export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true; SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim cluster::tests::seeds && SIM_SEEDS=200 cargo test --release -p bcachefs-cluster-sim cluster::tests",
   "rules": [
     {
       "name": "an entry is committed when the primary alone has made it durable",

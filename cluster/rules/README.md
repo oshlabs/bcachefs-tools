@@ -71,10 +71,14 @@ choice only when the cluster then fails to settle; the scenarios, which
 say where the votes and the copies are to be, notice some more.
 
 The tables of the group, the client, the node and the store in memory
-are run against the simulator of the cluster. It noticed 16 rules of the
-group, 5 of the client, 6 of the node and 5 of the store. Its groups
-keep the configuration that they were made with, so it sees no rule for
-a change of epoch, for a learner or for a lease that has run out; and it
+are run against the simulator of the cluster: its random runs over five
+thousand seeds, and then those and its two scenarios over two hundred.
+It noticed 31 rules of the group, 6 of the client, 15 of the node and 6
+of the store. Of the 42 of the first three that it did not notice, half
+only cost time or messages. Others stand behind a second rule: a read
+passes the lease when it is taken and when it is answered, and the
+simulator notices a stale read only with both checks taken out. It
+brings no learner up to date yet, so it sees no rule for one; and it
 holds what its stores answer against a store of the same code, so of
 their rules it sees those of flush and crash.
 
