@@ -1,5 +1,6 @@
 {
   "test": "cargo test -p bcachefs-cluster-core model",
+  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim cluster::tests::seeds",
   "rules": [
     {
       "name": "an entry without its bytes leaves its object whole",

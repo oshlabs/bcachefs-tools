@@ -30,4 +30,12 @@ exclude_re = [
 
     # What a panic of the store in memory says of its log.
     'replace Group::span -> String',
+
+    # A map of the epoch that the client has is the map that it has.
+    'client\.rs:\d+:53: replace > with >= in Client::step',
+
+    # The groups would be looked at after every call of the authority, and
+    # not only after the one that the lease came back with: the same, at a
+    # cost.
+    'replace && with \|\| in Node::govern',
 ]

@@ -1,0 +1,126 @@
+{
+  "test": "cargo test -p bcachefs-cluster-core client",
+  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim cluster::tests::seeds",
+  "rules": [
+    {
+      "name": "an operation goes to the primary of another group than its object is in",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "        let group = GroupId { pool, index: op.object().hash(&hashed.key).group(hashed.groups) };",
+          "        let group = GroupId { pool, index: hashed.groups - 1 };"
+        ]
+      ]
+    },
+    {
+      "name": "an operation that was sent is told as one that never was",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "            let sent = pending.to.is_some();",
+          "            let sent = false;"
+        ]
+      ]
+    },
+    {
+      "name": "an operation that was never sent is told as one that may be done",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "            let sent = pending.to.is_some();",
+          "            let sent = true;"
+        ]
+      ]
+    },
+    {
+      "name": "an answer to another client's operation ends one of this client's",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "                if id.client != self.id || !self.pending.contains_key(&id.number) {",
+          "                if !self.pending.contains_key(&id.number) {"
+        ]
+      ]
+    },
+    {
+      "name": "a refusal of an operation that is too large is tried again",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "                    Err(Error::TooLarge) => Outcome::TooLarge,",
+          "                    Err(Error::TooLarge) => return,"
+        ]
+      ]
+    },
+    {
+      "name": "a map that is older takes the place of the one that the client has",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "                let Some(map) = map.and_then(|map| wire::unpack::<Map>(&map.0).ok()).filter(newer) else {",
+          "                let Some(map) = map.and_then(|map| wire::unpack::<Map>(&map.0).ok()) else {"
+        ]
+      ]
+    },
+    {
+      "name": "what waits is not sent to the primary that a newer map has",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "                for (number, primary) in self.pending.iter().filter_map(moved).collect::<Vec<_>>() {\n                    self.send(number, primary);\n                }",
+          "                let _ = moved;"
+        ]
+      ]
+    },
+    {
+      "name": "a node is asked for its map as often as something points to a newer one",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "        if self.asked.is_some_and(|asked| now < asked + self.cfg.retry) {\n            return;\n        }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "an operation that is tried again does not ask for a newer map",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "        if primary.is_none() || !first {",
+          "        if primary.is_none() {"
+        ]
+      ]
+    },
+    {
+      "name": "an operation without a primary to go to does not ask for a map",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "        if primary.is_none() || !first {",
+          "        if !first {"
+        ]
+      ]
+    },
+    {
+      "name": "a node that knows a newer map is not asked for it",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "                    Err(Error::NotPrimary { epoch }) if epoch > self.epoch() => return self.refresh(now, Some(from)),",
+          "                    Err(Error::NotPrimary { epoch }) if epoch > self.epoch() => return,"
+        ]
+      ]
+    },
+    {
+      "name": "the map is asked of any node, and not of the one that knows a newer one",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "        let Some(to) = from.or(any) else { return };",
+          "        let Some(to) = any.or(from) else { return };"
+        ]
+      ]
+    }
+  ]
+}

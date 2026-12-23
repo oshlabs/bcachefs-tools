@@ -1,0 +1,386 @@
+{
+  "test": "cargo test -p bcachefs-cluster-core group",
+  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim cluster::tests::seeds",
+  "rules": [
+    {
+      "name": "an entry is committed when the primary alone has made it durable",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let point = others.fold(self.durable, u64::min);",
+          "        let point = others.fold(self.durable, |point, _| point);"
+        ]
+      ]
+    },
+    {
+      "name": "an entry is committed when one of the others has acknowledged it",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let point = others.fold(self.durable, u64::min);",
+          "        let point = others.max().map_or(self.durable, |most| most.min(self.durable));"
+        ]
+      ]
+    },
+    {
+      "name": "an entry is committed that the primary has not made durable",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let point = others.fold(self.durable, u64::min);",
+          "        let point = others.fold(self.end, u64::min);"
+        ]
+      ]
+    },
+    {
+      "name": "a learner is waited for",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let others = lead.peers.iter().filter(|(node, _)| in_sync(node)).map(|(_, peer)| peer.acked);",
+          "        let others = lead.peers.iter().filter(|(node, _)| in_sync(node) || true).map(|(_, peer)| peer.acked);"
+        ]
+      ]
+    },
+    {
+      "name": "a primary applies what is not committed",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.apply(point, out);\n        while self.room() {",
+          "        self.apply(self.end, out);\n        while self.room() {"
+        ]
+      ]
+    },
+    {
+      "name": "a replica acknowledges what its store has not made durable",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.told = self.matched.min(self.durable);",
+          "        self.told = self.matched;"
+        ]
+      ]
+    },
+    {
+      "name": "a replica acknowledges the end of its log, compared with the primary's or not",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.told = self.matched.min(self.durable);",
+          "        self.told = self.durable;"
+        ]
+      ]
+    },
+    {
+      "name": "what has become durable is not acknowledged until the next entry comes",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if self.matched.min(self.durable) > self.told {\n            self.acknowledge(out);\n        }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a replica does not say which commit point it knows",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        out.send.push((primary.node, Body::Ack { end: self.told, commit: self.commit }));",
+          "        out.send.push((primary.node, Body::Ack { end: self.told, commit: 0 }));"
+        ]
+      ]
+    },
+    {
+      "name": "a write is answered before it is committed",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        lead.bytes += bytes.as_ref().map_or(0, |bytes| bytes.0.len());\n        lead.held.push_back((entry, bytes));",
+          "        lead.bytes += bytes.as_ref().map_or(0, |bytes| bytes.0.len());\n        out.reply.push((entry.request, Ok(Done::Written { version: Version { epoch: entry.epoch, seq: self.end } })));\n        lead.held.push_back((entry, bytes));"
+        ]
+      ]
+    },
+    {
+      "name": "a request that comes again is a second entry",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if let Some(seq) = self.requests.get(&id) {",
+          "        if let Some(seq) = self.requests.get(&id).filter(|_| false) {"
+        ]
+      ]
+    },
+    {
+      "name": "a request that comes again is answered before its entry is committed",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            if *seq <= self.commit {",
+          "            if *seq <= self.end {"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waits for room is taken a second time",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if waiting.iter().any(|(entry, _)| entry.request == id) {",
+          "        if waiting.iter().any(|(entry, _)| entry.request == id && false) {"
+        ]
+      ]
+    },
+    {
+      "name": "a primary whose lease has run out commits",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if !self.leads(now, lease) || self.below_minimum() {",
+          "        if self.lead.as_ref().is_none_or(|lead| !lead.serving) || self.below_minimum() {"
+        ]
+      ]
+    },
+    {
+      "name": "a primary whose lease has run out takes a request",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if !self.leads(now, lease) {\n            return out.reply.push((id, Err(Error::Busy)));",
+          "        if self.lead.as_ref().is_none_or(|lead| !lead.serving) {\n            return out.reply.push((id, Err(Error::Busy)));"
+        ]
+      ]
+    },
+    {
+      "name": "a read is answered when the lease has run out since it was asked",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            _ if !self.leads(now, lease) => Err(Error::Busy),",
+          "            _ if self.lead.is_none() => Err(Error::Busy),"
+        ]
+      ]
+    },
+    {
+      "name": "below the minimum a group commits",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if !self.leads(now, lease) || self.below_minimum() {",
+          "        if !self.leads(now, lease) {"
+        ]
+      ]
+    },
+    {
+      "name": "below the minimum a group takes a write",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if self.below_minimum() {\n            out.reply.push((id, Err(Error::BelowMinimum)));",
+          "        if false {\n            out.reply.push((id, Err(Error::BelowMinimum)));"
+        ]
+      ]
+    },
+    {
+      "name": "a replica takes entries from a node that its map does not have as the primary",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if self.config.primary == Some(named) && named != self.me {",
+          "                if named != self.me {"
+        ]
+      ]
+    },
+    {
+      "name": "a replica drops entries at or below its commit point",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if keep < self.commit {\n                    return;\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a replica keeps a tail that its primary does not have",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                self.cut(keep, out);\n            }\n            self.push(entries.into_iter().skip(new).collect(), out);",
+          "            }\n            self.push(entries.into_iter().skip(new).collect(), out);"
+        ]
+      ]
+    },
+    {
+      "name": "what a truncation took of the log counts as durable",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.durable = self.durable.min(end);\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "the requests of entries that were dropped are still entries",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.requests.retain(|_, seq| *seq <= end);\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a commit point reaches beyond what the message compared",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.apply(commit.min(last), out);",
+          "        self.apply(commit.min(self.end), out);"
+        ]
+      ]
+    },
+    {
+      "name": "a replica applies entries that it has not been told are committed",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.apply(commit.min(last), out);",
+          "        self.apply(last, out);"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that starts does not ask the others where they are",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let peer = Peer { acked: 0, commit: 0, tell: None, resend: serving.then_some(now) };",
+          "        let peer = Peer { acked: 0, commit: 0, tell: None, resend: None };"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that has started again is not sent what it lost",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                (peer.commit, peer.resend) = (0, Some(now));",
+          "                (peer.commit, peer.resend) = (0, peer.resend);"
+        ]
+      ]
+    },
+    {
+      "name": "an acknowledgement from an earlier start of a node counts",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if !known || end > self.end {",
+          "                if end > self.end {"
+        ]
+      ]
+    },
+    {
+      "name": "an acknowledgement of more than the primary has counts",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if !known || end > self.end {",
+          "                if !known {"
+        ]
+      ]
+    },
+    {
+      "name": "the commit point is not sent by itself when no entry follows",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            lead.peers.values_mut().for_each(|peer| peer.tell = peer.tell.or(Some(soon)));",
+          "            let _ = soon;"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that stays silent is not sent its entries again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            peer.resend = peer.resend.or(Some(now + self.tuning.resend));",
+          "            peer.resend = peer.resend.or(None);"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that is behind is not sent what it lacks once it has spoken",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                peer.resend = behind.then_some(now + self.tuning.resend);",
+          "                peer.resend = None;"
+        ]
+      ]
+    },
+    {
+      "name": "a new epoch keeps what was compared and acknowledged in the one before",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            (self.matched, self.told) = (0, 0);\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a new epoch keeps the role of the one before",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            (self.matched, self.told) = (0, 0);\n            self.lead = self.lead(now);",
+          "            (self.matched, self.told) = (0, 0);"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that starts with entries that are not committed serves",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let serving = self.commit == self.end;",
+          "        let serving = true;"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that starts again takes the end of its log for committed",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            commit: loaded.applied,",
+          "            commit: loaded.end,"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that starts again takes its log for compared with the primary's",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            matched: 0,",
+          "            matched: loaded.end,"
+        ]
+      ]
+    },
+    {
+      "name": "the bytes of a write do not travel with its entry",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            let entries = vec![(entry.clone(), bytes.clone())];",
+          "            let entries = vec![(entry.clone(), None)];"
+        ]
+      ]
+    }
+  ]
+}

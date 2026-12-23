@@ -10,8 +10,8 @@ changes that were written by hand, one for a rule.
 
 [cargo-mutants](https://mutants.rs) changes what can be changed without
 knowing the code: one operator for another, the body of a function for a
-value, a field or a match arm left out. Of the core that is some 1100
-changes, and four minutes:
+value, a field or a match arm left out. Of the core that is some 1400
+changes, and six minutes:
 
     cargo mutants --config cluster/rules/mutants.toml \
         -p bcachefs-cluster-core -j 12 -o /tmp/mutants
@@ -19,9 +19,9 @@ changes, and four minutes:
 It works on copies of the tree and leaves the tree alone. The run is
 good when it counts no change as missed: its last line names none, and
 `missed.txt` in `/tmp/mutants/mutants.out` is empty. The exit status
-does not tell. A dozen changes end in a timeout, because under them a
-loop does not end, and for those the tool exits with 3 whether it missed
-a change or not.
+does not tell. Fourteen changes end in a timeout, because under them a
+loop does not end or a test runs for too long, and for those the tool
+exits with 3 whether it missed a change or not.
 
 A change that is missed is a rule without a test, and gets one; or it
 breaks no rule, and goes into `mutants.toml` with the reason. Version
@@ -52,34 +52,43 @@ in the tree that is worked in.
 | Table | Rules |
 |---|---|
 | authority.json | 76 |
+| client.json | 12 |
+| group.json | 38 |
 | map.json | 53 |
 | model.json | 36 |
+| node.json | 13 |
 | placement.json | 28 |
 | raft.json | 23 |
 | voters.json | 19 |
 
-As of 2026-12-23. model.json has the rules of the store in memory, which
-no simulator runs on yet. The unit tests catch every rule, and that is
-kept: a rule comes with a test that catches it. What a simulator notices
-is not kept, since it measures the simulator rather than sets a bar: of
-236 rules that the simulators were run against before the tables were
-cut, they noticed 140. The voters and the targets are chosen by
-functions that the simulator of the authority asks too, so its runs
-notice a wrong choice only when the cluster then fails to settle; the
-scenarios, which say where the votes and the copies are to be, notice
-some more.
+As of 2026-12-23. The unit tests catch every rule, and that is kept: a
+rule comes with a test that catches it. What a simulator notices is not
+kept, since it measures the simulator rather than sets a bar: of 236
+rules that the simulators were run against before the tables were cut,
+they noticed 140. The voters and the targets are chosen by functions
+that the simulator of the authority asks too, so its runs notice a wrong
+choice only when the cluster then fails to settle; the scenarios, which
+say where the votes and the copies are to be, notice some more.
+
+The tables of the group, the client, the node and the store in memory
+are run against the simulator of the cluster. It noticed 16 rules of the
+group, 5 of the client, 6 of the node and 5 of the store. Its groups
+keep the configuration that they were made with, so it sees no rule for
+a change of epoch, for a learner or for a lease that has run out; and it
+holds what its stores answer against a store of the same code, so of
+their rules it sees those of flush and crash.
 
 ## What is left to the tool
 
 A rule has no line in a table when the tool does the same work: it
 changes the same piece of code as the edit would, the same operator or
 the same field, and the same tests fail on both. 57 rules of 256 went
-out that way, and the commit that took them out says how that was
-measured.
+out that way when the tables were cut, and the commit that took them out
+says how that was measured.
 
-Most of the 199 that stay are of kinds that the tool does not make: a
-statement taken out, a value in the place of another, half of a
-condition dropped. That is how most rules of a protocol are broken: a
+Most of the rules that stayed, and of those written since, are of kinds
+that the tool does not make: a statement taken out, a value in the place
+of another, half of a condition dropped. That is how most rules of a protocol are broken: a
 term that is not persisted, a lease that runs from the wrong moment, a
 refusal that is not made.
 
