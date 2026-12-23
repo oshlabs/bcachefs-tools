@@ -268,7 +268,10 @@ drops the tail and nothing has to be undone.
 4. When G4 covers the entry it is committed, and the primary replies. It
    applies the entry then or soon after; a reply that carries data from the
    object waits for that.
-5. The others learn the new commit point with the next message and apply.
+5. The others learn the new commit point with the next entries, or by
+   itself when none follow, and apply. Each names in its acknowledgements
+   the commit point that it knows, so that one that was lost on the way is
+   sent again.
 
 On each replica the synchronous disk waits are the write of the payload to
 data buckets, which small writes skip by carrying their payload in the
@@ -611,9 +614,9 @@ For the specification and the simulator's checkers.
 |---|---|---|
 | Raft messages | nodes | The authority's log: replicated among the voters, and sent by the leader to every other node of the map. |
 | Heartbeat, acknowledgement | node, leader | L1 to L3. |
-| Map request, deltas | client, any node | Catch up on the map. A node has the log for that. |
-| Request, reply | client, primary | An operation; its result, or "not the primary" with a newer epoch. |
-| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3), and whether the replica knows what it is missing (4.1). |
+| Map request, map | client, any node | The epoch of the client's map; the epoch of the node's, and that map when it is the newer. |
+| Request, reply | client, primary | An operation on an object of a pool, under its request id; its result, or why there is none: "not the primary" with the epoch of the node's map, busy, below the minimum, or too large. |
+| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3), the commit point that the replica knows (3.3), and whether the replica knows what it is missing (4.1). |
 | Log position | primary, replica | Starting as primary (3.6). |
 | Log tail | primary, learner | Entries without payload (4.3). |
 | Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
@@ -654,6 +657,9 @@ Defaults to start the simulation with; none is settled.
   more in the map as nodes go down can narrow this.
 - **Reads at other replicas.** Blobs that are never rewritten, as S3 data
   is, could be read from any complete replica.
+- **Map deltas.** A client whose map is old is sent the whole map. A node
+  has the authority's log, and could send what changed since the epoch
+  that the client has.
 - **Reads below the minimum.** A primary that also led the configuration
   before, in the same incarnation, knows the group's commit point and could
   go on answering reads while its own entries wait. The first version does

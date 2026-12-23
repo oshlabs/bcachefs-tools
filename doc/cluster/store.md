@@ -138,7 +138,9 @@ are one transaction.
 
 An operation's payload is limited (proposed: 8 MiB), so that an entry is a
 bounded unit on the wire, in memory and to apply. Larger objects are built
-from several operations.
+from several operations. What a read brings back is bounded likewise: of a
+blob no more bytes than a payload has, and of a map no more than 1024 keys
+at a time.
 
 ### Changing part of a blob
 
@@ -171,7 +173,8 @@ value.
 
 A batch of sets and deletes on a map is one log entry, with nothing to
 stage. Applying it changes the containers it touches and the header, in one
-transaction. See [Ordered maps](#ordered-maps).
+transaction, so a batch is limited too (proposed: 64 KiB as it travels).
+See [Ordered maps](#ordered-maps).
 
 ### Dropping a divergent tail
 
