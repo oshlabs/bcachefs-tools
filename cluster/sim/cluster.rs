@@ -3,24 +3,27 @@
 //! A cluster under the simulator: nodes, each on a store of its own, and
 //! clients that ask them for operations (doc/cluster/verification.md, 2).
 //!
-//! The configuration is fixed. There are one, two or three stores, with a
-//! witness beside two and perhaps beside three, and a pool of two groups
-//! that every store has a replica of. Messages are late, lost and repeated,
-//! the stores take their time, and the clocks drift. Clients crash, and so
-//! do the nodes that lead no group, which start again at once. A node that
-//! leads a group does not crash, and no node is away for so long that the
-//! map has it down: what a group does then is not built yet.
+//! There are one, two or three stores, with a witness beside two and perhaps
+//! beside three, and a pool of two groups that every store has a replica of.
+//! Messages are late, lost and repeated, the stores take their time, and the
+//! clocks drift. Clients crash. Nodes crash, pause, stall and lose their
+//! links, for a moment or for longer than the map waits for them, and an
+//! operator drains a store and takes it back. So the groups change: a member
+//! is taken out of the in-sync set, and a group goes to another node. A
+//! member that was taken out stays out, since nothing brings it up to date
+//! yet.
 //!
 //! After every event the checker holds the replicas against what the
 //! primaries have committed: an entry is committed when every member in
 //! sync holds it durably, with its bytes (I12), a replica knows of no commit
-//! point that its primary has not announced, has the entries below it as
-//! they were committed (I3) and has applied none beyond it (I4), and nobody
-//! leads a group but its primary (I1).
+//! point that a primary has not announced, has the entries below it as they
+//! were committed (I3) and has applied none beyond it (I4), and no two nodes
+//! lead a group at one time (I1).
 //!
-//! Then the faults end. Whatever is asked now is done, the replicas come to
-//! hold the same, which is what the committed entries make (I8), and what
-//! the clients were told is held against those entries (history.rs).
+//! Then the faults end. A group that has the members in sync that its pool
+//! asks for does whatever is asked now, those members come to hold the
+//! same, which is what the committed entries make (I8), and what the clients
+//! were told is held against those entries (history.rs).
 
 use std::collections::BTreeMap;
 use std::mem;
@@ -30,7 +33,7 @@ use bcachefs_cluster_core::client::{self, Client};
 use bcachefs_cluster_core::group::{Group, Tuning};
 use bcachefs_cluster_core::ids::{Epoch, GroupId, NodeId, PoolId, Uuid};
 use bcachefs_cluster_core::io::Io;
-use bcachefs_cluster_core::map::{self, About, Apart, Change, Kind, Policy, Pool, Role, Settings};
+use bcachefs_cluster_core::map::{self, About, Apart, Change, Kind, Map, Policy, Role, Settings, StoreState};
 use bcachefs_cluster_core::model::Model;
 use bcachefs_cluster_core::msg::Message;
 use bcachefs_cluster_core::node::{self, Node};
@@ -41,6 +44,7 @@ use bcachefs_cluster_core::store::{Answer, Event, Request};
 use bcachefs_cluster_core::time::{Duration, Instant};
 use bcachefs_cluster_core::wire::Bytes;
 
+use crate::authority::Faults;
 use crate::history::{self, Asked, History};
 use crate::{Delay, Machine, Records, World, MS, SEC};
 
@@ -51,19 +55,24 @@ const PAYLOAD: u64 = 32;
 const ANSWER: Delay = Delay { from: MS / 50, to: MS / 2, slow: 50 };
 const FLUSH: Delay = Delay { from: MS / 10, to: 2 * MS, slow: 30 };
 
-/// A lease that outlasts an election, so that no node is taken for down
-/// while it starts again.
+const ELECTION: Duration = Duration::from_millis(400);
+/// A member is taken for slow a little before the map would have its node
+/// down, as with the times of protocol.md, 9.
+const SLOW: Duration = Duration::from_millis(1600);
+
+/// Leases short enough that several run out in a run. Two elections fit
+/// between a heartbeat and the wait of L4, as the authority's Config asks.
 fn settings() -> Settings {
     let ms = Duration::from_millis;
-    Settings { heartbeat: ms(100), lease: ms(4000), rho: 50_000, down_out: ms(600_000) }
+    Settings { heartbeat: ms(100), lease: ms(1500), rho: 50_000, down_out: ms(600_000) }
 }
 
 fn config() -> node::Config {
     let ms = Duration::from_millis;
     let authority =
-        authority::Config { election: ms(400), round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
-    let (resend, idle, slow) = (ms(150), ms(20), ms(5000));
-    let group = Tuning { resend, idle, slow, window: 4, bytes: 3 * PAYLOAD as usize, queue: 4 };
+        authority::Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
+    let (resend, idle) = (ms(150), ms(20));
+    let group = Tuning { resend, idle, slow: SLOW, window: 4, bytes: 3 * PAYLOAD as usize, queue: 4 };
     node::Config { authority, group, limits: limits() }
 }
 
@@ -71,21 +80,28 @@ fn limits() -> Limits {
     Limits { payload: PAYLOAD as usize, ..Limits::default() }
 }
 
-/// A client gives up before a node has started again: some operations end
-/// with no answer.
-const CLIENT: client::Config = client::Config { retry: Duration::from_millis(100), tries: 4 };
+/// Far more epochs than the map of a run comes to: the faults and the
+/// operator are the cause of a few changes each. A cluster that is past it
+/// asks for changes without end.
+const EPOCHS: u64 = 250;
+
+/// How often each of the clients tries an operation, a tenth of a second
+/// apart. The first gives up before a node has started again, and the last
+/// outlasts a group that goes to another node.
+const TRIES: [u32; 3] = [4, 12, 40];
 
 /// What a crash leaves of a machine.
 pub enum Disk {
     /// A node's store,
     Store(Box<Model>),
-    /// and of a client, the nodes that it knows to ask for the map.
-    Seeds(Vec<NodeId>),
+    /// and of a client, the nodes that it knows to ask for the map, and how
+    /// often it tries.
+    Seeds(Vec<NodeId>, u32),
 }
 
 impl Default for Disk {
     fn default() -> Self {
-        Disk::Seeds(Vec::new())
+        Disk::Seeds(Vec::new(), 0)
     }
 }
 
@@ -115,6 +131,8 @@ pub struct Host {
     due:       BTreeMap<(Instant, u64), Due>,
     count:     u64,
     flushing:  bool,
+    /// The store says nothing before this.
+    stalled:   Instant,
     /// Where the clients are that have asked for something.
     clients:   BTreeMap<u64, NodeId>,
     /// Tells this start from another.
@@ -133,6 +151,7 @@ impl Host {
             due: BTreeMap::new(),
             count: 0,
             flushing: false,
+            stalled: now,
             clients: BTreeMap::new(),
             born: seed,
         }
@@ -140,7 +159,7 @@ impl Host {
 
     fn later(&mut self, now: Instant, delay: Delay, due: Due) {
         self.count += 1;
-        let at = now + Duration::from_nanos(delay.draw(&mut self.rng));
+        let at = now.max(self.stalled) + Duration::from_nanos(delay.draw(&mut self.rng));
         self.due.insert((at, self.count), due);
     }
 
@@ -224,6 +243,7 @@ impl Host {
 pub struct User {
     pub client: Client,
     seeds:      Vec<NodeId>,
+    tries:      u32,
     io:         Io,
 }
 
@@ -265,9 +285,10 @@ impl Machine for Party {
                 assert_eq!(host.node.authority().id(), id, "the store is another node's");
                 Party::Host(Box::new(host))
             }
-            Disk::Seeds(seeds) => {
-                let client = Client::new(CLIENT, seed, seeds.clone());
-                Party::User(Box::new(User { client, seeds, io: Io::default() }))
+            Disk::Seeds(seeds, tries) => {
+                let cfg = client::Config { retry: Duration::from_millis(100), tries };
+                let client = Client::new(cfg, seed, seeds.clone());
+                Party::User(Box::new(User { client, seeds, tries, io: Io::default() }))
             }
         }
     }
@@ -275,7 +296,7 @@ impl Machine for Party {
     fn crash(self, rng: &mut Rng) -> Disk {
         match self {
             Party::Host(host) => host.crash(rng),
-            Party::User(user) => Disk::Seeds(user.seeds),
+            Party::User(user) => Disk::Seeds(user.seeds, user.tries),
         }
     }
 
@@ -318,6 +339,12 @@ impl Machine for Party {
             Party::User(user) => &mut user.io,
         }
     }
+
+    fn stall(&mut self, until: Instant) {
+        if let Party::Host(host) = self {
+            host.stalled = until;
+        }
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -325,9 +352,17 @@ pub struct Outcome {
     pub events:     u64,
     pub stores:     u32,
     pub witnesses:  u32,
-    /// Nodes and clients that crashed.
-    pub bounces:    usize,
+    /// Faults that struck the nodes, nodes that crashed, and clients that
+    /// did.
+    pub strikes:    usize,
+    pub stopped:    usize,
     pub crashes:    usize,
+    /// How often a group went to another node, and lost a member in sync;
+    /// and the groups that were left with fewer in sync than their pool
+    /// asks for.
+    pub moved:      usize,
+    pub shrunk:     usize,
+    pub below:      usize,
     pub asked:      usize,
     /// Committed entries, and the writes and reads that were answered.
     pub entries:    usize,
@@ -348,8 +383,12 @@ impl std::ops::AddAssign for Outcome {
         self.events += o.events;
         self.stores += o.stores;
         self.witnesses += o.witnesses;
-        self.bounces += o.bounces;
+        self.strikes += o.strikes;
+        self.stopped += o.stopped;
         self.crashes += o.crashes;
+        self.moved += o.moved;
+        self.shrunk += o.shrunk;
+        self.below += o.below;
         self.asked += o.asked;
         self.entries += o.entries;
         self.written += o.written;
@@ -382,15 +421,45 @@ fn objects(store: &Model, group: GroupId) -> Vec<(ObjectId, Answer)> {
     objects.into_iter().map(fetch).collect()
 }
 
+fn newest(w: &World<Party>) -> &Map {
+    let maps = w.machines().filter_map(|(_, party)| Some(party.host()?.node.authority().map()));
+    maps.max_by_key(|map| map.epoch()).expect("a node that is up")
+}
+
+/// Whether the group has the members in sync that its pool asks for, and so
+/// commits (3.5).
+fn commits(map: &Map, group: GroupId) -> bool {
+    map.groups()[&group].in_sync().count() >= map.pools()[&group.pool].policy.min as usize
+}
+
+/// Whether every group has a primary, and one that commits is led by it,
+/// on a store that is to keep it.
+fn led(w: &World<Party>) -> bool {
+    let map = newest(w);
+    map.groups().iter().all(|(id, g)| {
+        let keeps = |node: NodeId| {
+            let host = w.machine(node).and_then(Party::host)?;
+            let replica = host.node.group(*id)?;
+            Some(replica.leads(w.local(node), host.node.authority().lease()) && !replica.config().leave)
+        };
+        g.primary().is_some_and(|primary| !commits(map, *id) || keeps(primary) == Some(true))
+    })
+}
+
+struct Seen {
+    primary: Option<NodeId>,
+    in_sync: Vec<NodeId>,
+}
+
 /// What must hold at every moment.
 #[derive(Default)]
 pub struct Checker {
     /// How many events there were: the time of the history.
     events:      u64,
     pub history: History,
-    /// The configuration of each group, which stays as it was made: its
-    /// epoch, and its primary.
-    groups:      BTreeMap<GroupId, (Epoch, Option<NodeId>)>,
+    /// Every group as it was in each of its epochs that a node's map has
+    /// shown.
+    groups:      BTreeMap<GroupId, BTreeMap<Epoch, Seen>>,
     /// Of each client, how many outcomes are read, how many of its
     /// operations have none yet, and the epoch of its map.
     read:        BTreeMap<u64, usize>,
@@ -409,29 +478,44 @@ impl Checker {
         for (id, party) in w.machines() {
             match party {
                 Party::User(user) => self.outcomes(w, id, user),
-                Party::Host(host) => {
-                    for (group, g) in host.node.authority().map().groups() {
-                        let is = (g.epoch, g.primary());
-                        let made = *self.groups.entry(*group).or_insert(is);
-                        assert_eq!(is, made, "{id:?} has {group:?} in another configuration than it was made in");
-                    }
-                }
+                Party::Host(host) => self.shown(id, host.node.authority().map()),
             }
         }
 
-        for (group, (_, primary)) in self.groups.clone() {
-            let primary = primary.expect("a primary, as the group was made");
-            let leader = w.machine(primary).and_then(Party::host);
-            if let Some((host, replica)) = leader.and_then(|host| Some((host, host.node.group(group)?))) {
-                self.committed(w, group, host, replica);
+        let hosts = || w.machines().filter_map(|(id, party)| Some((id, party.host()?)));
+        for group in self.groups.keys().copied().collect::<Vec<_>>() {
+            // A commit point is its primary's before it is another replica's
+            for (id, host) in hosts() {
+                let named = |replica: &&Group| replica.config().primary.is_some_and(|named| named.node == id);
+                if let Some(replica) = host.node.group(group).filter(named) {
+                    self.committed(w, group, host, replica);
+                }
             }
-            for (id, host) in w.machines().filter_map(|(id, party)| Some((id, party.host()?))) {
+            let mut leads = None;
+            for (id, host) in hosts() {
                 let Some(replica) = host.node.group(group) else { continue };
                 self.replica(id, group, host, replica);
                 if replica.leads(w.local(id), host.node.authority().lease()) {
-                    assert_eq!(id, primary, "I1: {id:?} leads {group:?}, which is {primary:?}'s");
+                    if let Some(other) = leads.replace(id) {
+                        panic!("I1: {other:?} and {id:?} lead {group:?}");
+                    }
                     self.out.led += 1;
                 }
+            }
+        }
+    }
+
+    /// The groups as the map of @id has them. Of one epoch, a group is the
+    /// same to every node.
+    fn shown(&mut self, id: NodeId, map: &Map) {
+        assert!(map.epoch().0 < EPOCHS, "the map does not come to rest: {id:?} has it at {:?}", map.epoch());
+        for (group, g) in map.groups() {
+            let seen = self.groups.entry(*group).or_default();
+            if let Some(was) = seen.get(&g.epoch) {
+                let same = was.primary == g.primary() && g.in_sync().eq(was.in_sync.iter().copied());
+                assert!(same, "{id:?} has {group:?} of {:?} as no node had it before", g.epoch);
+            } else {
+                seen.insert(g.epoch, Seen { primary: g.primary(), in_sync: g.in_sync().collect() });
             }
         }
     }
@@ -461,23 +545,24 @@ impl Checker {
         *read = user.client.done.len();
     }
 
-    /// The entries that the primary has committed since the last event.
+    /// The entries that a primary has committed since the last event.
     fn committed(&mut self, w: &World<Party>, group: GroupId, host: &Host, replica: &Group) {
         let History { asked, logs } = &mut self.history;
         let log = logs.entry(group).or_default();
         let (have, commit) = (log.len() as u64, replica.commit());
-        assert!(have <= commit, "the commit point of {group:?} went back, from {have} to {commit}");
-        if have == commit {
+        // A primary that starts may know of fewer than the one before it
+        if commit <= have {
             return;
         }
         let new = Request::ReadLog { after: have, upto: commit, payloads: false };
         let Answer::Log(new) = host.store.read(group, new) else { panic!("no log") };
         assert_eq!(new.len() as u64, commit - have, "{group:?} is committed beyond its primary's log");
 
-        let config = replica.config();
+        let (config, pools) = (replica.config(), host.node.authority().map().pools());
         let members: Vec<NodeId> =
             config.replicas.iter().filter(|(_, (role, _))| *role == Role::InSync).map(|(id, _)| *id).collect();
-        assert!(members.len() >= config.min as usize, "I12: {group:?} commits with {members:?} in sync");
+        let min = pools[&group.pool].policy.min as usize;
+        assert!(members.len() >= min, "3.5: {group:?} commits with {members:?} in sync, and its pool asks for {min}");
         for (seq, (entry, _)) in (have + 1..).zip(new) {
             let op = &asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}")).op;
             let bytes = history::write(op).and_then(|(.., bytes)| bytes);
@@ -494,12 +579,13 @@ impl Checker {
     fn replica(&mut self, id: NodeId, group: GroupId, host: &Host, replica: &Group) {
         let log = self.history.logs.get(&group).map_or(&[][..], |log| &log[..]);
         let commit = replica.commit();
-        assert!(commit <= log.len() as u64, "I3: {id:?} has {group:?} committed up to {commit}, beyond its primary");
+        assert!(commit <= log.len() as u64, "I3: {id:?} has {group:?} committed up to {commit}, beyond any primary");
         let Answer::Loaded(loaded) = host.store.read(group, Request::Load) else { panic!("no replica") };
         assert!(loaded.applied <= commit, "I4: {id:?} has applied {group:?} up to {}, beyond {commit}", loaded.applied);
 
         let held = self.held.entry((id, group)).or_default();
-        if held.0 != host.born {
+        // A replica that the map took away and gave back knows of fewer
+        if held.0 != host.born || commit < held.1 {
             *held = (host.born, 0);
         }
         if held.1 < commit {
@@ -521,44 +607,49 @@ impl Checker {
         client.and_then(|client| self.open.get(&client)).copied().unwrap_or(0)
     }
 
-    /// Every node is up, the map has its start, and it has its lease and a
-    /// replica of each group that it is to have.
+    fn idle(&self, w: &World<Party>, users: &[NodeId]) -> bool {
+        users.iter().all(|user| self.open(w, *user) == 0)
+    }
+
+    /// Every node is up and at work, the map has its start, and it has its
+    /// lease and a replica of each group that it is to have.
     fn healthy(&self, w: &World<Party>, hosts: &[NodeId]) -> bool {
         hosts.iter().all(|id| {
             let Some(host) = w.machine(*id).and_then(Party::host) else { return false };
-            let authority = host.node.authority();
+            let (authority, now) = (host.node.authority(), w.local(*id));
             let runs = |group: &GroupId| {
                 let mine = |g: &map::Group| g.replicas.contains_key(id);
                 authority.map().groups().get(group).is_some_and(|g| !mine(g) || host.node.group(*group).is_some())
             };
-            authority.registered() && authority.holds_lease(w.local(*id)) && self.groups.keys().all(runs)
+            let works = !w.is_paused(*id) && host.stalled <= now;
+            works && authority.registered() && authority.holds_lease(now) && self.groups.keys().all(runs)
         })
     }
 
-    /// Whether each replica has the entries that were committed and no
-    /// others, and has applied them.
+    /// Whether every member in sync of a group that commits has the entries
+    /// that were committed and no others, and has applied them.
     fn level(&self, w: &World<Party>) -> bool {
-        w.machines().filter_map(|(_, party)| party.host()).all(|host| {
-            host.store.groups().all(|group| {
-                let committed = self.history.logs.get(&group).map_or(0, Vec::len) as u64;
-                let Answer::Loaded(loaded) = host.store.read(group, Request::Load) else { panic!("no replica") };
+        let map = newest(w);
+        map.groups().iter().filter(|(id, _)| commits(map, **id)).all(|(id, g)| {
+            let committed = self.history.logs.get(id).map_or(0, Vec::len) as u64;
+            g.in_sync().all(|member| {
+                let Answer::Loaded(loaded) = store(w, member).read(*id, Request::Load) else { panic!("no replica") };
                 (loaded.end, loaded.applied) == (committed, committed)
             })
         })
     }
 
-    /// I8, once it is quiet: every replica holds what the committed
-    /// entries make, and nothing else.
-    fn settled(&self, w: &World<Party>, pools: &BTreeMap<PoolId, Pool>) {
-        assert!(self.level(w), "a replica is not level with what was committed, once it is quiet");
-        for group in self.groups.keys() {
-            let log = self.history.logs.get(group).map_or(&[][..], |log| &log[..]);
-            let made = self.history.replay(*group, &pools[&group.pool], log, |_, _| {});
-            let made = objects(&made, *group);
-            for (id, host) in w.machines().filter_map(|(id, party)| Some((id, party.host()?))) {
-                if host.store.groups().any(|held| held == *group) {
-                    assert_eq!(objects(&host.store, *group), made, "I8: what {id:?} holds of {group:?}");
-                }
+    /// I8, once it is quiet: every member in sync of a group that commits
+    /// holds what the committed entries make, and nothing else.
+    fn settled(&self, w: &World<Party>) {
+        assert!(self.level(w), "a member in sync is not level with what was committed, once it is quiet");
+        let map = newest(w);
+        for (id, g) in map.groups().iter().filter(|(id, _)| commits(map, **id)) {
+            let log = self.history.logs.get(id).map_or(&[][..], |log| &log[..]);
+            let made = self.history.replay(*id, &map.pools()[&id.pool], log, |_, _| {});
+            let made = objects(&made, *id);
+            for member in g.in_sync() {
+                assert_eq!(objects(store(w, member), *id), made, "I8: what {member:?} holds of {id:?}");
             }
         }
     }
@@ -579,9 +670,8 @@ fn host(w: &World<Party>, id: NodeId) -> &Host {
     w.machine(id).and_then(Party::host).expect("a node that is up")
 }
 
-/// An operator asks the first node for a change.
-fn change(w: &mut World<Party>, change: Change) {
-    w.with(NodeId(1), |party, now| {
+fn change(w: &mut World<Party>, via: NodeId, change: Change) {
+    w.with(via, |party, now| {
         let Party::Host(host) = party else { panic!("no node") };
         host.node.request(now, vec![change], &mut host.io);
         host.serve(now);
@@ -628,154 +718,298 @@ fn op(rng: &mut Rng) -> Op {
     }
 }
 
+struct Cluster {
+    w:     World<Party>,
+    check: Checker,
+    hosts: Vec<NodeId>,
+    users: Vec<NodeId>,
+    pool:  PoolId,
+}
+
+impl Cluster {
+    /// @stores stores, with a witness or not, a pool of two groups that
+    /// every store has a replica of and that asks for @min of them in sync,
+    /// and three clients.
+    fn new(rng: &mut Rng, seed: u64, stores: u32, witness: bool, min: u8) -> Cluster {
+        let mut w = World::<Party>::new(rng.u64());
+        let mut check = Checker::default();
+        (check.out.stores, check.out.witnesses) = (stores, witness as u32);
+        let mut clocks = Rng::new(rng.u64());
+        let mut drift = || clocks.range(0, 100_000) as i64 - 50_000;
+        let uuid = |id: u32| Uuid([id as u8; 16]);
+        let about = |id: u32| About {
+            name: format!("node{id}"),
+            rack: format!("rack{id}"),
+            addrs: Vec::new(),
+            capacity: 1 << 40,
+            max_copies: 1,
+        };
+
+        let first = NodeId(1);
+        let ops = Authority::bootstrap(Uuid([0xc1; 16]), seed, settings(), uuid(1), about(1));
+        w.add_on(first, Records::new(), disk(ops.expect("settings for leases")), drift());
+        w.start(first);
+        wait(&mut w, &mut check, "the first node has no lease", |w, _| {
+            host(w, first).node.authority().holds_lease(w.local(first))
+        });
+        for id in 2..=stores + witness as u32 {
+            let kind = if id <= stores { Kind::Store } else { Kind::Witness };
+            change(&mut w, first, Change::Join { uuid: uuid(id), kind, about: about(id) });
+            wait(&mut w, &mut check, "a node has not joined", |w, _| {
+                host(w, first).node.authority().map().node_of(uuid(id)).is_some()
+            });
+            let (snap, map) = host(&w, first).node.authority().snapshot();
+            let ops = Authority::joined(uuid(id), &snap, &map).expect("a member's snapshot, with the node that joins");
+            w.add_on(NodeId(id), Records::new(), disk(ops), drift());
+            w.start(NodeId(id));
+            let up = |w: &World<Party>| host(w, first).node.authority().map().nodes()[&NodeId(id)].up;
+            wait(&mut w, &mut check, "a node is not up", |w, _| up(w));
+        }
+        let hosts: Vec<NodeId> = w.ids().collect();
+
+        // Two groups, led by the first store, or by the first two of three
+        let replicas: BTreeMap<NodeId, u8> = (1..=stores).map(|id| (NodeId(id), 1)).collect();
+        let second = if stores == 3 && rng.chance(1, 2) { NodeId(2) } else { first };
+        let groups = vec![(replicas.clone(), first), (replicas, second)];
+        let policy = Policy { copies: stores as u8, min, apart: Apart::Host };
+        let key = HashKey(std::array::from_fn(|_| rng.below(256) as u8));
+        change(&mut w, first, Change::CreatePool { name: "pool".into(), key, policy, groups });
+        wait(&mut w, &mut check, "no pool", |w, check| check.groups.len() == 2 && check.healthy(w, &hosts));
+        let pool = *newest(&w).pools().keys().next().expect("the pool");
+
+        let users: Vec<NodeId> = (1001..=1003).map(NodeId).collect();
+        for (user, tries) in users.iter().zip(TRIES) {
+            w.add_on(*user, Records::new(), Disk::Seeds(hosts.clone(), tries), drift());
+            w.start(*user);
+        }
+        Cluster { w, check, hosts, users, pool }
+    }
+
+    fn load(&mut self, rng: &mut Rng, nanos: u64) {
+        let Cluster { w, check, users, pool, .. } = self;
+        let end = w.now() + nanos;
+        while w.now() < end {
+            let until = w.now() + rng.range(2 * MS, 40 * MS);
+            w.run_until(until, |w| check.check(w));
+            let user = users[rng.below(users.len() as u64) as usize];
+            if check.open(w, user) < 4 {
+                ask(w, check, user, *pool, op(rng));
+            }
+        }
+    }
+
+    /// Whatever is asked now of a group that commits is done: of each
+    /// client a write and then a read in either group, and a write that is
+    /// too large.
+    fn serves(&mut self, rng: &mut Rng) {
+        let Cluster { w, check, users, pool, .. } = self;
+        wait(w, check, "a group is not led", |w, _| led(w));
+        let map = newest(w);
+        let key = map.pools()[pool].key;
+        let able: Vec<bool> = (0..2).map(|index| commits(map, GroupId { pool: *pool, index })).collect();
+        for read in [false, true] {
+            let mut last = Vec::new();
+            for (user, index) in users.iter().flat_map(|user| [(*user, 0), (*user, 1)]) {
+                let name = (0..).map(|at| Bytes(format!("last{at}").into_bytes()));
+                let of = |name: &Bytes| Op::Read { name: name.clone(), at: 0, len: 9 }.object().hash(&key).group(2);
+                let name = name.take(1000).find(|name| of(name) == index).expect("a name in the group");
+                let op = match read {
+                    false => Op::Put { name, data: Bytes(format!("by {}", user.0).into_bytes()) },
+                    true => Op::Read { name, at: 0, len: 9 },
+                };
+                last.extend(ask(w, check, user, *pool, op).filter(|_| able[index as usize]));
+            }
+            for user in users.iter() {
+                let large = Op::Put { name: Bytes(b"large".to_vec()), data: bytes(rng, PAYLOAD + 1, PAYLOAD + 2) };
+                last.extend(ask(w, check, *user, *pool, large));
+            }
+            wait(w, check, "an operation has no outcome", |w, check| check.idle(w, users));
+            for id in last {
+                let done = &check.history.asked[&id].done;
+                let given_up = matches!(done, Some((_, client::Outcome::GaveUp { .. })));
+                assert!(!given_up, "{id:?} is {done:?}, in a group that commits");
+            }
+        }
+    }
+
+    /// The quiet end: nothing is very late or comes twice, and every
+    /// machine is up. What was asked comes to its outcome, a group that
+    /// commits does what is asked now, and with that its members in sync
+    /// come level: a member may hold entries of a primary that is one no
+    /// more until the next entry takes their place.
+    fn quiet(mut self, rng: &mut Rng) -> Outcome {
+        let Cluster { w, check, hosts, users, .. } = &mut self;
+        w.net.twice = 0;
+        w.net.delay.slow = 0;
+        w.ids().collect::<Vec<_>>().into_iter().for_each(|id| w.start(id));
+        // A member that kept its primary waiting through the faults is
+        // taken out now, and not while the last operations are asked
+        let rest = w.now() + 2 * SLOW.nanos();
+        w.run_until(rest, |w| check.check(w));
+        wait(w, check, "a node is not well, a group is not led, or an operation has no outcome", |w, check| {
+            check.healthy(w, hosts) && led(w) && check.idle(w, users)
+        });
+        self.serves(rng);
+
+        let Cluster { mut w, mut check, .. } = self;
+        wait(&mut w, &mut check, "the members in sync are not level", |w, check| check.level(w));
+        check.settled(&w);
+        let map = newest(&w);
+        let checked = check.history.check(map.pools());
+        let (mut out, asked) = (check.out, &check.history.asked);
+        let count =
+            |is: fn(&Option<(u64, client::Outcome)>) -> bool| asked.values().filter(|asked| is(&asked.done)).count();
+        for epochs in check.groups.values() {
+            let primaries: Vec<NodeId> = epochs.values().filter_map(|seen| seen.primary).collect();
+            out.moved += primaries.windows(2).filter(|pair| pair[0] != pair[1]).count();
+            let sizes: Vec<usize> = epochs.values().map(|seen| seen.in_sync.len()).collect();
+            out.shrunk += sizes.windows(2).filter(|pair| pair[1] < pair[0]).count();
+        }
+        out.below = map.groups().keys().filter(|id| !commits(map, **id)).count();
+        out.asked = asked.len();
+        out.entries = check.history.logs.values().map(Vec::len).sum();
+        out.written = checked.writes;
+        out.read = checked.reads;
+        out.too_large = count(|done| matches!(done, Some((_, client::Outcome::TooLarge))));
+        out.gave_up = count(|done| matches!(done, Some((_, client::Outcome::GaveUp { .. }))));
+        out.unsent = count(|done| matches!(done, Some((_, client::Outcome::GaveUp { sent: false }))));
+        out.unanswered = count(|done| done.is_none());
+        out
+    }
+}
+
 /// One run: a cluster is made, clients ask it for operations for twelve
 /// seconds while things go wrong, and then it is quiet.
 pub fn run(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
-    let mut w = World::<Party>::new(rng.u64());
-    let mut check = Checker::default();
-    let mut clocks = Rng::new(rng.u64());
-    let mut drift = || clocks.range(0, 100_000) as i64 - 50_000;
-    let uuid = |id: u32| Uuid([id as u8; 16]);
-    let about = |id: u32| About {
-        name: format!("node{id}"),
-        rack: format!("rack{id}"),
-        addrs: Vec::new(),
-        capacity: 1 << 40,
-        max_copies: 1,
-    };
-
-    let first = NodeId(1);
-    let ops = Authority::bootstrap(Uuid([0xc1; 16]), seed, settings(), uuid(1), about(1)).expect("settings for leases");
-    w.add_on(first, Records::new(), disk(ops), drift());
-    w.start(first);
-    wait(&mut w, &mut check, "the first node has no lease", |w, _| {
-        host(w, first).node.authority().holds_lease(w.local(first))
-    });
-
     let stores = rng.range(1, 3) as u32;
     let witness = stores == 2 || (stores == 3 && rng.chance(1, 2));
-    for id in 2..=stores + witness as u32 {
-        let kind = if id <= stores { Kind::Store } else { Kind::Witness };
-        change(&mut w, Change::Join { uuid: uuid(id), kind, about: about(id) });
-        wait(&mut w, &mut check, "a node has not joined", |w, _| {
-            host(w, first).node.authority().map().node_of(uuid(id)).is_some()
-        });
-        let (snap, map) = host(&w, first).node.authority().snapshot();
-        let ops = Authority::joined(uuid(id), &snap, &map).expect("a member's snapshot, with the node that joins");
-        w.add_on(NodeId(id), Records::new(), disk(ops), drift());
-        w.start(NodeId(id));
-        let up = |w: &World<Party>| host(w, first).node.authority().map().nodes()[&NodeId(id)].up;
-        wait(&mut w, &mut check, "a node is not up", |w, _| up(w));
-    }
-    let hosts: Vec<NodeId> = w.ids().collect();
-
-    // Two groups, led by the first store, or by the first two of three
-    let replicas: BTreeMap<NodeId, u8> = (1..=stores).map(|id| (NodeId(id), 1)).collect();
-    let second = if stores == 3 && rng.chance(1, 2) { NodeId(2) } else { first };
-    let groups = vec![(replicas.clone(), first), (replicas, second)];
-    let policy = Policy { copies: stores as u8, min: rng.range(1, stores as u64) as u8, apart: Apart::Host };
-    let key = HashKey(std::array::from_fn(|_| rng.below(256) as u8));
-    change(&mut w, Change::CreatePool { name: "pool".into(), key, policy, groups });
-    wait(&mut w, &mut check, "no pool", |w, check| check.groups.len() == 2 && check.healthy(w, &hosts));
-    let pools = host(&w, first).node.authority().map().pools().clone();
-    let pool = *pools.keys().next().expect("the pool");
-
-    let users: Vec<NodeId> = (1001..=1003).map(NodeId).collect();
-    for user in &users {
-        w.add_on(*user, Records::new(), Disk::Seeds(hosts.clone()), drift());
-        w.start(*user);
-    }
+    let min = rng.range(1, stores as u64) as u8;
+    let mut c = Cluster::new(&mut rng, seed, stores, witness, min);
+    let Cluster { w, check, hosts, users, pool } = &mut c;
 
     w.net.delay = Delay { from: MS / 5, to: [2, 10, 30][rng.below(3) as usize] * MS, slow: 40 };
     w.net.loss = [0, 50, 15][rng.below(3) as usize];
     w.net.twice = [0, 30][rng.below(2) as usize];
-    let idle: Vec<NodeId> = hosts.iter().copied().filter(|id| *id != first && *id != second).collect();
-    let mut back: BTreeMap<u64, Vec<NodeId>> = BTreeMap::new();
-    let (mut bounces, mut crashes) = (0, 0);
+    let s = settings();
+    let mut faults = Faults::new(w, vec![s.heartbeat, s.lease, s.wait(), ELECTION, ELECTION * 2, SLOW]);
+    // The machines that are down, each with when it starts again by itself
+    let mut down: BTreeMap<NodeId, Option<u64>> = BTreeMap::new();
     let end = w.now() + 12 * SEC;
     while w.now() < end {
         let until = w.now() + rng.range(2 * MS, 40 * MS);
-        w.run_until(until, |w| check.check(w));
-        while let Some(due) = back.first_entry().filter(|due| *due.key() <= w.now()) {
-            due.remove().into_iter().for_each(|id| w.start(id));
+        faults.run_until(w, |w| check.check(w), until);
+        for id in hosts.iter().chain(users.iter()).copied() {
+            match (w.is_up(id), down.get(&id).copied()) {
+                (true, Some(_)) => {
+                    down.remove(&id);
+                }
+                (false, Some(Some(at))) if at <= w.now() => {
+                    w.start(id);
+                    down.remove(&id);
+                }
+                (false, None) => {
+                    let after = match rng.below(3) {
+                        0 => Some(rng.range(0, 50 * MS)),
+                        1 => Some(faults.span(&mut rng)),
+                        _ => None,
+                    };
+                    down.insert(id, after.map(|after| w.now() + after));
+                    check.out.stopped += 1;
+                }
+                _ => {}
+            }
         }
 
         let user = users[rng.below(users.len() as u64) as usize];
-        match rng.below(200) {
-            0..2 if !idle.is_empty() => {
-                let id = idle[rng.below(idle.len() as u64) as usize];
-                if w.is_up(id) {
-                    w.crash(id);
-                    back.entry(w.now() + rng.range(0, 50 * MS)).or_default().push(id);
-                    bounces += 1;
+        match rng.below(400) {
+            0..14 => {
+                let leads = |host: &Host| host.node.authority().raft().is_leader();
+                let leader = hosts.iter().copied().find(|id| w.machine(*id).and_then(Party::host).is_some_and(leads));
+                faults.strike(w, &mut rng, hosts, leader);
+                check.out.strikes += 1;
+            }
+            14..16 => {
+                let via = hosts[rng.below(hosts.len() as u64) as usize];
+                let node = NodeId(rng.range(1, stores as u64) as u32);
+                let state = if rng.chance(1, 2) { StoreState::Draining } else { StoreState::In };
+                if !w.is_paused(via) {
+                    change(w, via, Change::State { node, state });
                 }
             }
-            2 if w.is_up(user) => {
+            16..18 if w.is_up(user) => {
                 w.crash(user);
-                back.entry(w.now() + rng.range(0, 300 * MS)).or_default().push(user);
-                crashes += 1;
+                down.insert(user, Some(w.now() + rng.range(0, 300 * MS)));
+                check.out.crashes += 1;
             }
-            _ if check.open(&w, user) < 4 => {
-                ask(&mut w, &mut check, user, pool, op(&mut rng));
+            _ if check.open(w, user) < 4 => {
+                ask(w, check, user, *pool, op(&mut rng));
             }
             _ => {}
         }
     }
+    faults.end(w);
+    c.quiet(&mut rng)
+}
 
-    // The quiet end: nothing is lost or very late, and every machine is up.
-    // What was asked comes to its outcome, the replicas come level, and
-    // what is asked then is done
-    w.net.loss = 0;
-    w.net.twice = 0;
-    w.net.delay.slow = 0;
-    w.ids().collect::<Vec<_>>().into_iter().for_each(|id| w.start(id));
-    let idle = |w: &World<Party>, check: &Checker| users.iter().all(|user| check.open(w, *user) == 0);
-    wait(&mut w, &mut check, "a node is not well, or an operation has no outcome", |w, check| {
-        check.healthy(w, &hosts) && idle(w, check) && check.level(w)
-    });
-    for read in [false, true] {
-        let mut last = Vec::new();
-        for (user, index) in users.iter().flat_map(|user| [(*user, 0), (*user, 1)]) {
-            let name = (0..).map(|at| Bytes(format!("last{at}").into_bytes()));
-            let of = |name: &Bytes| Op::Read { name: name.clone(), at: 0, len: 9 }.object().hash(&pools[&pool].key);
-            let name = name.take(1000).find(|name| of(name).group(2) == index).expect("a name in the group");
-            let op = match read {
-                false => Op::Put { name, data: Bytes(format!("by {}", user.0).into_bytes()) },
-                true => Op::Read { name, at: 0, len: 9 },
-            };
-            last.extend(ask(&mut w, &mut check, user, pool, op));
-        }
-        for user in &users {
-            let large = Op::Put { name: Bytes(b"large".to_vec()), data: bytes(&mut rng, PAYLOAD + 1, PAYLOAD + 2) };
-            last.extend(ask(&mut w, &mut check, *user, pool, large));
-        }
-        wait(&mut w, &mut check, "an operation has no outcome, once it is quiet", idle);
-        for id in last {
-            let done = &check.history.asked[&id].done;
-            let given_up = matches!(done, Some((_, client::Outcome::GaveUp { .. })));
-            assert!(!given_up, "{id:?} is {done:?}, once it is quiet");
-        }
+/// One run: two stores with a pool of two copies that asks for one of them
+/// in sync, and a witness, under load. The store that leads the groups is
+/// lost. The map has it down, the other store has it taken out of the
+/// in-sync sets and serves the groups alone (doc/cluster/protocol.md, 3.5),
+/// and when the first is back it is a learner of them.
+pub fn failover(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let mut c = Cluster::new(&mut rng, seed, 2, true, 1);
+    let (first, second) = (NodeId(1), NodeId(2));
+    c.load(&mut rng, 2 * SEC);
+    c.w.crash(first);
+    c.load(&mut rng, 5 * SEC);
+    for (id, g) in newest(&c.w).groups() {
+        let is = (g.primary(), g.in_sync().collect::<Vec<_>>());
+        assert_eq!(is, (Some(second), vec![second]), "{id:?}, with the first store lost");
     }
-    wait(&mut w, &mut check, "the replicas are not level", |w, check| check.level(w));
-    check.settled(&w, &pools);
+    c.serves(&mut rng);
+    let out = c.quiet(&mut rng);
+    assert_eq!((out.moved, out.shrunk, out.below), (2, 2, 0));
+    out
+}
 
-    let checked = check.history.check(&pools);
-    let (mut out, asked) = (check.out, &check.history.asked);
-    let count =
-        |is: fn(&Option<(u64, client::Outcome)>) -> bool| asked.values().filter(|asked| is(&asked.done)).count();
-    out.stores = stores;
-    out.witnesses = witness as u32;
-    out.bounces = bounces;
-    out.crashes = crashes;
-    out.asked = asked.len();
-    out.entries = check.history.logs.values().map(Vec::len).sum();
-    out.written = checked.writes;
-    out.read = checked.reads;
-    out.too_large = count(|done| matches!(done, Some((_, client::Outcome::TooLarge))));
-    out.gave_up = count(|done| matches!(done, Some((_, client::Outcome::GaveUp { .. }))));
-    out.unsent = count(|done| matches!(done, Some((_, client::Outcome::GaveUp { sent: false }))));
-    out.unanswered = count(|done| done.is_none());
+/// One run: two stores without a witness, which is what a cluster is left
+/// as when its witness is lost (doc/cluster/protocol.md, 2.5), under load.
+/// One of the two votes. While it is away the other serves nothing, and
+/// when it is back the groups go on with both in sync. Then the other is
+/// lost, and the one that votes has it taken out and serves the groups
+/// alone.
+pub fn pair(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let mut c = Cluster::new(&mut rng, seed, 2, false, 1);
+    let voters: Vec<NodeId> = newest(&c.w).voters().collect();
+    let [voter] = voters[..] else { panic!("two stores without a witness vote as {voters:?}") };
+    let other = NodeId(3 - voter.0);
+    let groups = |c: &Cluster| -> Vec<(Option<NodeId>, Vec<NodeId>)> {
+        newest(&c.w).groups().values().map(|g| (g.primary(), g.in_sync().collect())).collect()
+    };
+
+    c.load(&mut rng, 2 * SEC);
+    c.w.crash(voter);
+    let epoch = newest(&c.w).epoch();
+    c.load(&mut rng, 4 * SEC);
+    let (alone, now) = (host(&c.w, other), c.w.local(other));
+    let leads = |id: &GroupId| alone.node.group(*id).is_some_and(|g| g.leads(now, alone.node.authority().lease()));
+    assert!(!newest(&c.w).groups().keys().any(leads), "{other:?} leads a group, and the voter is away");
+    assert_eq!(newest(&c.w).epoch(), epoch, "the map has changed without its voter");
+
+    c.w.start(voter);
+    c.load(&mut rng, 4 * SEC);
+    c.serves(&mut rng);
+    assert!(groups(&c).iter().all(|(_, members)| *members == [NodeId(1), NodeId(2)]), "{:?}", groups(&c));
+
+    c.w.crash(other);
+    c.load(&mut rng, 5 * SEC);
+    assert_eq!(groups(&c), vec![(Some(voter), vec![voter]); 2], "with {other:?} lost");
+    c.serves(&mut rng);
+    let out = c.quiet(&mut rng);
+    assert_eq!(out.below, 0);
     out
 }
 
@@ -789,8 +1023,20 @@ mod tests {
     }
 
     #[test]
+    fn two_stores_with_a_witness_fail_over_by_themselves() {
+        crate::seeds(20, failover);
+    }
+
+    #[test]
+    fn of_two_stores_without_a_witness_one_waits_for_the_other() {
+        crate::seeds(20, pair);
+    }
+
+    #[test]
     fn a_seed_is_a_run() {
         assert_eq!(run(3), run(3));
         assert_ne!(run(3), run(4));
+        assert_eq!(failover(3), failover(3));
+        assert_eq!(pair(3), pair(3));
     }
 }
