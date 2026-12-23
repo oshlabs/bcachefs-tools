@@ -487,20 +487,22 @@ The contract:
    least those reported durable. Staged data that no durable entry names
    is gone.
 5. **The rules about data are the store's**, kept in one step with the
-   data. An entry is not applied to an object, or to a map key, that
-   already is at its version or a later one (G5). An entry without payload
-   leaves what it touches missing, and a change to part of a blob that is
-   missing, or that a backfill has not reached, changes nothing (4.3 to
-   4.5); a map takes the keys of a batch in any case (G9), and what was
-   missing of it stays missing. With a missing piece the store notes the
-   last entry of it that the log has passed: one that left it missing, one
-   that changed nothing, or one that the piece was ahead of (G5). An
-   install is taken only for what the missing set lists, and only if it is
-   as of that entry or a later one (4.3, G12). What a backfill has not
-   reached is not listed: an object there that a scan finds to differ is
-   noted first, and is then missing as of what the replica has applied.
-   Where a log starts again, what was listed before is missing as of the
-   point where it starts.
+   data. An entry without payload leaves what it touches missing, and a
+   change to part of a blob that is missing, or that a backfill has not
+   reached, changes nothing (4.3 to 4.5); a map takes the keys of a batch
+   in any case (G9), and what was missing of it stays missing. With a
+   missing piece the store notes the last entry of it that the log has
+   passed: one that left it missing, or one that changed nothing. An
+   install is as of an entry that the replica has applied: the core keeps
+   what it fetched until its log is there, and an install ahead of the log
+   is a bug of the core (G5). The store takes an install only for what the
+   missing set lists, and only if it is as of the noted entry or a later
+   one (4.3, G12). What a backfill has not reached is not listed: an
+   object there that a scan finds to differ is noted first, and is then
+   missing as of what the replica has applied. Where a log starts again,
+   what was listed before is missing as of the point where it starts. So
+   what a replica holds whole is at every moment the object as the entries
+   it has applied leave it (I8).
 6. **Completeness.** The store says when an object stops or starts being
    whole, whatever the cause: damage, an entry applied, a note, an install.
    A core keeps its replica's missing set in memory from that, and reads it
@@ -508,10 +510,10 @@ The contract:
 7. **Failure.** A change that the store cannot make is the end of the node.
    Staging can fail: no space, no device to write to.
 
-The rules of point 5 compare an entry with the data it meets, which has to
-be one step with the change. A core cannot make it one: applying goes on
-between its question and the answer. So the model store is the
-specification of these rules.
+The rules of point 5 hold an entry or an install against the data it
+meets, which has to be one step with the change. A core cannot make it
+one: applying goes on between its question and the answer. So the model
+store is the specification of these rules.
 
 Three implementations: the in-memory model, which is also the specification
 the native store is tested against; the native store called directly; and

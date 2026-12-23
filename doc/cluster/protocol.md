@@ -239,8 +239,9 @@ or a reference to payload stored beside it.
   primary has proposed. It never moves back, and it does not move while
   *S* is smaller than the pool's minimum (3.5).
 - **G5.** A replica applies entries in order, and only up to the commit
-  point. It does not apply an entry to data that already reflects it: a
-  fetch may have brought part of an object ahead of the log (4.3).
+  point. Its data is never ahead of what it has applied: what it fetches
+  from another replica it takes only when it has itself applied as far as
+  the other had (4.3).
 - **G6.** The primary replies to a client only after the entry is
   committed.
 - **G7.** A replica that has learned a newer epoch of a group acknowledges
@@ -400,25 +401,30 @@ there.
 ### 4.3 Recovery from the log
 
 The log is kept, without payloads, well past the point where entries are
-applied. A replica trims its log from the oldest entry on, and only
-entries it has applied. A replica that returns holding an entry of the
-primary's retained part (its last one, or an earlier one when it has a
-tail to drop by G2) receives the entries after it. For each it notes the object
-and the range or keys touched in its missing set. Its log is then caught
-up, it can be promoted, and it fetches the missing pieces at their current
-version from the primary or from any complete member. A short outage costs
-exactly what changed during it: for a blob the ranges written, for a map
-the keys written.
+applied. A replica trims its log from the oldest entry on, and only entries
+it has applied. A replica that returns holding an entry of the primary's
+retained part (its last one, or an earlier one when it has a tail to drop
+by G2) receives the entries after it. For each it notes the object and the
+range or keys touched in its missing set. Its log is then caught up, it can
+be promoted, and it fetches the missing pieces at their current version
+from the primary or from any complete member. A short outage costs exactly
+what changed during it: for a blob the ranges written, for a map the keys
+written.
 
 Only entries that the primary has applied travel without their payload,
 and only to a learner. An entry that is not committed yet always carries
 it: G4 counts every replica that acknowledged the entry as holding the
 data.
 
-A fetched piece comes with the id of the last entry it reflects. The
-replica takes it only if that is not older than the last entry it has
-itself applied to the piece, and it keeps the id until its log has passed
-it: entries up to there are not applied to the piece again (G5).
+A fetched piece comes with the point up to which its sender had applied
+the log. The replica takes the piece when it has itself applied up to that
+point, and not before (G5): it keeps the piece and waits for its own log,
+which gets there, since what the sender has applied is committed. And it
+takes the piece only if it has applied no entry to it beyond that point:
+such a piece is too old, and the replica asks again. What it takes is then
+the piece exactly as its own log has it. No entry has to be told apart as
+one that the piece reflects already, and the answer that there is no such
+object needs no record of when that was so.
 
 ### 4.4 Backfill
 
@@ -442,18 +448,19 @@ unscanned. From there on it receives the log as any learner does (4.3).
 
 The learner then walks the group in hash order. It asks the primary, or
 another replica that G12 allows, for the names and versions in the next
-range of hashes, and compares them with what it has. What differs it lists
-in its missing set by name: an object that the other has at another
-version, or that only one of the two has. The cursor then moves on, and
-what was listed is fetched as any missing object is (4.3); of an object
-that the other no longer has, the fetch brings that there is none. The
-learner sets the pace, and one that starts again goes on from its cursor,
-which is persistent; the primary keeps nothing for it. A replica that
-returns after a long outage with most of its data intact moves only the
-difference. What lies ahead of the cursor is in its missing set (4.1)
-without being listed there: an entry that replaces such an object whole,
-or deletes it, is applied; any other is skipped once it is committed (G9)
-and lists the object, which is then fetched at a version at least as new.
+range of hashes, and compares them with what it has once it has applied its
+log as far as the sender had. What differs it lists in its missing set by
+name: an object that the other has at another version, or that only one of
+the two has. The cursor then moves on, and what was listed is fetched as
+any missing object is (4.3); of an object that the other no longer has, the
+fetch brings that there is none. The learner sets the pace, and one that
+starts again goes on from its cursor, which is persistent; the primary
+keeps nothing for it. A replica that returns after a long outage with most
+of its data intact moves only the difference. What lies ahead of the cursor
+is in its missing set (4.1) without being listed there: an entry that
+replaces such an object whole, or deletes it, is applied; any other is
+skipped once it is committed (G9) and lists the object, which is then
+fetched at a version at least as new.
 
 An object ahead of the cursor is listed before it is fetched, and not
 fetched as it is, so that the fetch can be held against one entry: the
@@ -463,15 +470,21 @@ the last entry that changed anything ahead of the cursor, and a delete
 leaves nothing behind to tell that by.
 
 - **G12.** A scan record or a fetched piece is taken only from a replica
-  that has applied at least up to the point where the learner's log
-  starts, and under the rule for versions of 4.3. Equal versions show that
-  the learner's copy is good only for data it has not recorded as lost
-  (4.5): what is in its missing set by name is fetched.
+  that had applied at least up to the point where the learner's log
+  starts, only when the learner has applied as far as that replica had,
+  and only if the learner has applied no entry to the object since (4.3).
+  Equal versions show that the learner's copy is good only for data it has
+  not recorded as lost (4.5): what is in its missing set by name is
+  fetched.
 
 The scan and the log are not put in order against each other. What keeps
 an update from falling between the two is G12: the learner refuses a
-record or a piece that is too old for its log, and asks again. At the end
-of the scan the learner's missing set is explicit, and it can be promoted.
+record or a piece that is too old for its log, and asks again; one that
+is ahead of its log it keeps until the log is there. That wait matters
+where an object is deleted. A record from after the delete and a learner
+that never had the object agree that there is none, while the learner's
+log still has entries of the object to apply. At the end of the scan the
+learner's missing set is explicit, and it can be promoted.
 
 ### 4.5 Local damage
 
@@ -577,8 +590,8 @@ For the specification and the simulator's checkers.
 - **I6.** A request id takes effect at most once within the window.
 - **I7.** An in-sync set is never empty, and a new primary was in sync in
   the configuration before.
-- **I8.** A replica holds every object at the version its log gives it, or
-  at a later committed one, except those in its missing set.
+- **I8.** A replica holds every object as the entries it has applied leave
+  it, except those in its missing set.
 - **I9.** A replica never returns data from its missing set.
 - **I10.** Map epochs only increase, and every group change was made
   against the epoch it replaced.
@@ -605,7 +618,7 @@ For the specification and the simulator's checkers.
 | Log tail | primary, learner | Entries without payload (4.3). |
 | Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
 | Scan request, records | learner, replica | A range of hashes; the names and versions in it, and how far the sender has applied (4.4, G12). |
-| Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender does not hold them; how far the sender has applied (G12). |
+| Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender does not hold them; how far the sender has applied (G5, G12). |
 | Admin | CLI, any node | Forwarded to the leader. |
 
 Every message carries the cluster id, the sender's node id and incarnation,
