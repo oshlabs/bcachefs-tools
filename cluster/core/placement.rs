@@ -16,7 +16,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::ids::{GroupId, NodeId};
-use crate::map::{Apart, Change, Group, Kind, Map, Node, Policy, Replica, Role, StoreState};
+use crate::map::{Apart, Change, Kind, Map, Node, Policy, Replica, Role, StoreState};
 use crate::voters::rack;
 
 /// The copies that each store keeps of a group.
@@ -172,15 +172,11 @@ pub fn touches(change: &Change) -> bool {
     matches!(change, Up { .. } | State { .. } | Describe { .. } | Remove { .. } | CreatePool { .. } | Target { .. })
 }
 
-/// Whether @g has a primary to fill a learner from: one that is up.
-pub fn led(map: &Map, g: &Group) -> bool {
-    g.primary().is_some_and(|p| map.nodes()[&p].up)
-}
-
 /// The leader's next step for @group towards its target (protocol.md, 5):
 /// a learner for a store that the target names, once the store is up and
-/// @fills no more groups than it is to, and the group is led; and what the
-/// target does not name goes when the copies in sync allow (I11). Between
+/// @fills no more groups than it is to, and the group has a primary to fill
+/// it; and what the target does not name goes when the group keeps without
+/// it the copies that its pool wants, in sync on stores that are up. Between
 /// the two the primary fills the learner and asks for its promotion, and a
 /// store that is to keep more copies makes them and says so. Those are not
 /// the leader's, and neither is it the leader that takes a group from a
@@ -196,18 +192,18 @@ pub fn step(map: &Map, group: GroupId, fills: impl Fn(NodeId) -> bool) -> Option
     }
     let new = |(n, _): &(&NodeId, &u8)| !g.replicas.contains_key(n) && map.nodes()[n].up && fills(**n);
     if g.replicas.len() as u32 <= wanted
-        && led(map, g)
+        && g.primary().is_some()
         && let Some((node, copies)) = g.target.iter().find(new)
     {
         return Some(Change::AddLearner { group, epoch, node: *node, copies: *copies });
     }
 
-    let spare = g.copies().saturating_sub(wanted);
+    let kept = g.copies(map.nodes());
     g.replicas.iter().find_map(|(node, r)| {
         let (node, to) = (*node, on(&g.target, *node) as u8);
-        let gives = if r.role == Role::InSync { r.copies.saturating_sub(to) as u32 } else { 0 };
+        let gives = if map.nodes()[&node].up { r.copies.saturating_sub(to) as u32 } else { 0 };
         match to {
-            _ if r.copies <= to || gives > spare => None,
+            _ if r.copies <= to || (r.role == Role::InSync && kept < wanted + gives) => None,
             0 if g.primary() == Some(node) => None,
             0 => Some(Change::RemoveReplica { group, epoch, node }),
             _ => Some(Change::SetCopies { group, epoch, node, copies: to }),
@@ -509,6 +505,7 @@ mod tests {
         b.change(Change::Down { node: NodeId(1), primaries: BTreeMap::new() });
         assert_eq!(look(&b, |_| true), None);
         b.change(Change::Up { node: NodeId(1) });
+        b.change(Change::Name { group, epoch: b.map.groups()[&group].epoch, node: NodeId(1) });
 
         assert_eq!(b.step(group), Some(Learner(2, 1)));
         assert_eq!(b.step(group), Some(Learner(3, 1)));
@@ -523,9 +520,13 @@ mod tests {
         assert_eq!(b.step(group), None);
         assert!(b.map.groups()[&group].placed());
 
-        // A learner has no copy that counts: it can keep fewer at once
+        // A store that is down has no copy that counts, and keeps what it
+        // has until the group has its copies without it
         let group = b.group(2, &[(1, 1), (2, 2)], &[(1, 1), (2, 1)]);
         b.change(Change::Down { node: NodeId(2), primaries: BTreeMap::new() });
+        assert_eq!(b.step(group), None);
+        // A learner has none either, and can keep fewer at once
+        b.change(Change::Shrink { group, epoch: b.map.groups()[&group].epoch, node: NodeId(2) });
         assert_eq!(b.step(group), Some(Fewer(2, 1)));
         assert_eq!(b.step(group), None);
         assert!(!b.map.groups()[&group].placed());
@@ -535,7 +536,7 @@ mod tests {
     fn what_the_target_does_not_name_goes_when_the_group_can_spare_it() {
         let mut b = Bench::new(&[("", 1, 1); 4]);
         let group = b.group(2, &[(1, 1), (2, 1)], &[(3, 1), (4, 1)]);
-        let epoch = |b: &Bench| b.map.groups()[&group].epoch;
+        let epoch = |b: &Bench, group: GroupId| b.map.groups()[&group].epoch;
 
         // A group has one replica more than its pool wants, and no more
         assert_eq!(b.step(group), Some(Learner(3, 1)));
@@ -546,19 +547,28 @@ mod tests {
         b.promote(group, 4);
         // The primary goes when it has let go
         assert_eq!(b.step(group), None);
-        b.change(Change::Release { group, epoch: epoch(&b) });
+        b.change(Change::Release { group, epoch: epoch(&b, group) });
         assert_eq!(b.step(group), Some(Gone(1)));
-        b.change(Change::Name { group, epoch: epoch(&b), node: NodeId(3) });
+        b.change(Change::Name { group, epoch: epoch(&b, group), node: NodeId(3) });
         assert_eq!(b.step(group), None);
         assert!(b.map.groups()[&group].placed());
+
+        // A member that is down goes as one that is up does: when the group
+        // keeps its copies without it
+        let group = b.group(2, &[(1, 1), (2, 1)], &[(1, 1), (3, 1)]);
+        b.change(Change::Down { node: NodeId(2), primaries: BTreeMap::new() });
+        assert_eq!(b.step(group), Some(Learner(3, 1)));
+        assert_eq!(b.step(group), None);
+        b.promote(group, 3);
+        assert_eq!(b.step(group), Some(Gone(2)));
+        b.change(Change::Up { node: NodeId(2) });
 
         // A learner that the target does not name goes first: it holds a
         // place
         let group = b.group(2, &[(1, 1), (2, 1)], &[(1, 1), (3, 1)]);
-        b.change(Change::Down { node: NodeId(2), primaries: BTreeMap::new() });
+        b.change(Change::Shrink { group, epoch: epoch(&b, group), node: NodeId(2) });
         assert_eq!(b.step(group), Some(Gone(2)));
         assert_eq!(b.step(group), Some(Learner(3, 1)));
-        b.change(Change::Up { node: NodeId(2) });
 
         // I11: where the target has fewer copies than the pool wants, the
         // group keeps what it has beyond the target

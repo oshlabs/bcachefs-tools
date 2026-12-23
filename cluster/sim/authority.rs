@@ -11,8 +11,9 @@
 //! the map does not know of (doc/cluster/protocol.md, Claim A), and no group
 //! has two nodes that would act as its primary (P1).
 //!
-//! The groups have no cores yet. The driver stands in for them as far as the
-//! map shows what they do, and as if it took no time: a learner that is up is
+//! The groups have no cores here. The driver stands in for them as far as
+//! the map shows what they do, and as if it took no time: a primary has a
+//! member that is down taken out of the in-sync set, a learner that is up is
 //! in sync as soon as its primary asks, and a store has the copies that it
 //! is to keep as soon as it says so.
 //!
@@ -448,6 +449,8 @@ fn undone(model: &Map, id: GroupId, dead: &BTreeSet<NodeId>) -> Option<Change> {
     }
     let strays = g.replicas.keys().filter(|n| !g.target.contains_key(n));
     steps.extend(strays.map(|node| Change::RemoveReplica { group, epoch, node: *node }));
+    let down = g.in_sync().filter(|n| !model.nodes()[n].up);
+    steps.extend(down.map(|node| Change::Shrink { group, epoch, node }));
     if g.primary().is_some_and(|p| !kept(&p)) && g.in_sync().any(|n| kept(&n)) {
         steps.push(Change::Release { group, epoch });
     }
@@ -510,10 +513,11 @@ impl Shells {
     }
 
     /// What the stores do for their groups, one change for a group at a
-    /// time: a node that leads a group asks for a learner to be in sync
-    /// that is up and that the group is to keep, and lets go of a group
-    /// that another member is to lead; and a store says that it keeps the
-    /// copies that it is to.
+    /// time: a node that leads a group has a member that is down taken out
+    /// of the in-sync set, asks for a learner to be in sync that is up and
+    /// that the group is to keep, and lets go of a group that another
+    /// member is to lead; and a store says that it keeps the copies that it
+    /// is to.
     pub(crate) fn serve(&mut self, w: &mut World<Node>, check: &mut Checker) {
         for id in self.alive(w) {
             let Some(n) = w.machine(id).filter(|n| n.a.fault().is_none()) else { continue };
@@ -525,6 +529,9 @@ impl Shells {
             let up = |n: &NodeId| map.nodes().get(n).is_some_and(|n| n.up);
             let wish = |(group, g): (&GroupId, &Group)| {
                 let (group, epoch, leads) = (*group, g.epoch, n.a.leads(*group, now));
+                if leads && let Some(node) = g.in_sync().find(|m| !up(m)) {
+                    return Some(Change::Shrink { group, epoch, node });
+                }
                 let kept = |m: &NodeId| g.target.contains_key(m) && up(m);
                 let learner = g.replicas.iter().find(|(m, r)| r.role == Role::Learner && kept(m));
                 // ... as far as it has disks for them

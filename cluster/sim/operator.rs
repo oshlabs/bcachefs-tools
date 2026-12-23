@@ -204,11 +204,9 @@ pub fn resize(seed: u64) -> Outcome {
 /// that leads the authority goes for good, or the first if the witness
 /// leads.
 ///
-/// Nothing else goes wrong until the map has put that store out. Were the
-/// other store marked down first, be it in the same command, it would leave
-/// the in-sync sets and the lost one stay as their last member: the groups
-/// would wait for a store that will not come (doc/cluster/protocol.md,
-/// 3.5). Two faults at a time are more than two copies are for.
+/// The faults go on for the two that are left. Whichever of the stores the
+/// map has down first, both stay in sync, and the one that comes back takes
+/// the groups and has the other taken out (doc/cluster/protocol.md, 3.5).
 pub fn failover(seed: u64) -> Outcome {
     let mut c = Cluster::new(seed);
     c.pool(2);
@@ -221,7 +219,7 @@ pub fn failover(seed: u64) -> Outcome {
     let lost = leader.filter(|id| *id != NodeId(3)).unwrap_or(NodeId(1));
     c.w.crash(lost);
     c.dead.insert(lost);
-    c.settle(&[], |map| map.nodes()[&lost].state == StoreState::Out);
+    c.step(&[], |map| map.nodes()[&lost].state == StoreState::Out);
 
     // The store that is left leads every group, as settled() has seen, and
     // keeps both copies of each now. It does so through what goes wrong

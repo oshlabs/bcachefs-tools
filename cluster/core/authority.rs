@@ -319,7 +319,7 @@ impl Lead {
 
         // A learner that nobody fills takes no turn from one that can be
         let mut filling: BTreeMap<NodeId, usize> = BTreeMap::new();
-        let led = self.moving.iter().map(|id| &map.groups()[id]).filter(|g| placement::led(map, g));
+        let led = self.moving.iter().map(|id| &map.groups()[id]).filter(|g| g.primary().is_some());
         let learners = led.flat_map(|g| &g.replicas).filter(|(_, r)| r.role == Role::Learner);
         learners.for_each(|(n, _)| *filling.entry(*n).or_default() += 1);
         let mut changes = Vec::new();
@@ -1591,18 +1591,19 @@ mod tests {
         b.crash(3);
         b.run(7000);
 
+        // It stays in sync: only the group's primary takes a member out
         let group = b.group();
         assert!(!b.led().nodes()[&n(3)].up);
-        assert_eq!((group.primary(), group.is_in_sync(n(3))), (Some(n(1)), false));
+        assert_eq!((group.primary(), group.is_in_sync(n(3))), (Some(n(1)), true));
         assert!(b.a(1).leads(g(0), b.now));
 
-        // The only member in sync stays that, and the group waits for it
+        // With no other member in sync, the group has no primary until it is back
         let mut b = Bench::new(3);
         b.pool(&[3]);
         b.crash(3);
         b.run(7000);
         assert!(!b.led().nodes()[&n(3)].up);
-        assert_eq!((b.group().primary(), b.group().is_in_sync(n(3))), (Some(n(3)), true));
+        assert_eq!((b.group().primary(), b.group().is_in_sync(n(3))), (None, true));
         let down = Change::Down { node: n(3), primaries: BTreeMap::new() };
         let nobody = |e: &Event| matches!(e, Event::Applied { changes, .. } if changes.contains(&down));
         assert!(b.nodes[&n(1)].events.iter().any(nobody));
@@ -1786,7 +1787,7 @@ mod tests {
         assert_eq!(b.led().nodes()[&n(2)].incarnation, Incarnation(2));
         assert!(b.group().primary().is_some());
 
-        // A member that is down is no primary: the group waits for one that is in sync to come up
+        // A member that is down is no primary: the group goes to the first that comes up
         let mut b = Bench::new(3);
         b.pool(&[2, 3]);
         b.park = Some(from(2));
@@ -1795,7 +1796,7 @@ mod tests {
         b.run(13000);
         let down = |id: u32| !b.led().nodes()[&n(id)].up;
         assert!(down(2) && down(3));
-        assert_eq!((b.group().primary(), b.group().in_sync().collect::<Vec<_>>()), (None, vec![n(3)]));
+        assert_eq!((b.group().primary(), b.group().in_sync().collect::<Vec<_>>()), (None, vec![n(2), n(3)]));
         b.start(3);
         b.run(1500);
         assert_eq!(b.group().primary(), Some(n(3)));

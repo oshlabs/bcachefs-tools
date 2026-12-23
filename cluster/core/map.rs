@@ -200,9 +200,11 @@ impl Group {
         self.replicas.get(&n).is_some_and(|r| r.role == Role::InSync)
     }
 
-    /// The copies that its in-sync replicas keep, all told.
-    pub fn copies(&self) -> u32 {
-        self.replicas.values().filter(|r| r.role == Role::InSync).map(|r| r.copies as u32).sum()
+    /// The copies that its in-sync replicas keep on stores that are up: those
+    /// that placement counts (I11).
+    pub fn copies(&self, nodes: &BTreeMap<NodeId, Node>) -> u32 {
+        let counts = |(n, r): &(&NodeId, &Replica)| r.role == Role::InSync && nodes.get(n).is_some_and(|n| n.up);
+        self.replicas.iter().filter(counts).map(|(_, r)| r.copies as u32).sum()
     }
 
     /// Whether the group is where placement is taking it.
@@ -213,10 +215,10 @@ impl Group {
         self.replicas.len() == self.target.len() && self.target.iter().all(there)
     }
 
-    /// @want as the primary, if it is in sync.
+    /// @want as the primary, if it is in sync and up.
     fn pick(&self, nodes: &BTreeMap<NodeId, Node>, want: Option<&NodeId>) -> Option<Named> {
         let node = *want.filter(|n| self.is_in_sync(**n))?;
-        Some(Named { node, incarnation: nodes.get(&node)?.incarnation })
+        Some(Named { node, incarnation: nodes.get(&node).filter(|n| n.up)?.incarnation })
     }
 
     /// The group goes to @to, or to nobody yet.
@@ -240,12 +242,13 @@ pub enum Change {
     /// A node has started (2.4), by its own count for the @incarnation'th
     /// time. What ran before is fenced, and each group the node was primary
     /// of goes to the node that @primaries names for it, itself or another,
-    /// if that is in sync, and to nobody yet if not.
+    /// if that is in sync and up, and to nobody yet if not.
     Register { node: NodeId, incarnation: Incarnation, nonce: u64, primaries: BTreeMap<GroupId, NodeId> },
-    /// A node's lease has run out (2.3). It leaves the in-sync sets, but
-    /// those it is the last member of; a group it was primary of goes on as
-    /// for Register; and every group it holds a replica of gets a new epoch,
-    /// so that what was proposed while it was up lapses (3.5).
+    /// A node's lease has run out (2.3). It stays in the in-sync sets: a
+    /// member is taken out by Shrink, on the word of the group's primary. A
+    /// group it was primary of goes on as for Register, and every group it
+    /// holds a replica of gets a new epoch, so that what was proposed while
+    /// it was up lapses (3.5).
     Down { node: NodeId, primaries: BTreeMap<GroupId, NodeId> },
     /// A node that was out is in again.
     Up { node: NodeId },
@@ -269,16 +272,16 @@ pub enum Change {
     /// An in-sync member becomes a learner (3.5): not the primary, and not
     /// the last.
     Shrink { group: GroupId, epoch: Epoch, node: NodeId },
-    /// A learner becomes an in-sync member (3.5), while it is up and so is
-    /// the primary that vouched for it.
+    /// A learner becomes an in-sync member (3.5), while it is up and the
+    /// group has the primary that vouched for it.
     Promote { group: GroupId, epoch: Epoch, node: NodeId },
     /// From here on the group has no primary (P2).
     Release { group: GroupId, epoch: Epoch },
-    /// An in-sync member becomes the primary of a group that has none. The
-    /// leader proposes it when the primary before is fenced (P2).
+    /// An in-sync member that is up becomes the primary of a group that has
+    /// none. The leader proposes it when the primary before is fenced (P2).
     Name { group: GroupId, epoch: Epoch, node: NodeId },
     /// Placement's steps (5). One that takes copies away leaves the group
-    /// the copies in sync that its pool wants.
+    /// the copies that its pool wants, in sync on stores that are up.
     AddLearner { group: GroupId, epoch: Epoch, node: NodeId, copies: u8 },
     RemoveReplica { group: GroupId, epoch: Epoch, node: NodeId },
     /// More when the store has made them, fewer when placement has them
@@ -336,7 +339,7 @@ refused! {
     LastMember    = 21, "the last in-sync member stays";
     NotLearner    = 22, "the node is not a learner of the group";
     LearnerDown   = 23, "the learner is down";
-    PrimaryDown   = 24, "the group has no primary that is up";
+    NoPrimary     = 24, "the group has no primary";
     HasPrimary    = 25, "the group has a primary: it is released first";
     TooMany       = 26, "the group has a replica more than its pool wants already";
     NoReplica     = 27, "the node holds no replica of the group";
@@ -345,6 +348,7 @@ refused! {
     NoTarget      = 30, "a target names a store";
     Leaders       = 31, "the request has a change that only the leader makes";
     Votes         = 32, "the node has a vote: the leader takes it once the node is out, or drained";
+    MemberDown    = 33, "the member is down";
 }
 
 pub struct Applied {
@@ -558,16 +562,11 @@ impl Map {
                 n.up = false;
                 touched.nodes.insert(*node);
 
-                for (id, g) in &mut self.groups {
-                    let (several, led) = (g.in_sync().count() > 1, g.primary() == Some(*node));
-                    let Some(r) = g.replicas.get_mut(node) else { continue };
+                for (id, g) in self.groups.iter_mut().filter(|(_, g)| g.replicas.contains_key(node)) {
                     g.epoch = now;
-                    if r.role == Role::InSync && several {
-                        r.role = Role::Learner;
-                        if led {
-                            let to = g.pick(&self.nodes, primaries.get(id));
-                            g.hand(now, to);
-                        }
+                    if g.primary() == Some(*node) {
+                        let to = g.pick(&self.nodes, primaries.get(id));
+                        g.hand(now, to);
                     }
                     touched.groups.insert(*id);
                 }
@@ -691,15 +690,14 @@ impl Map {
             }
             Change::Promote { group, epoch, node } => {
                 let g = at(&mut self.groups, group, epoch, now)?;
-                let up = |n: NodeId| self.nodes.get(&n).is_some_and(|n| n.up);
                 if g.replicas.get(node).map(|r| r.role) != Some(Role::Learner) {
                     return Err(Refused::NotLearner);
                 }
-                if !up(*node) {
+                if !self.nodes.get(node).is_some_and(|n| n.up) {
                     return Err(Refused::LearnerDown);
                 }
-                if !g.primary().is_some_and(up) {
-                    return Err(Refused::PrimaryDown);
+                if g.primary().is_none() {
+                    return Err(Refused::NoPrimary);
                 }
                 g.replicas.insert(*node, Replica { role: Role::InSync, ..g.replicas[node] });
                 g.epoch = now;
@@ -718,7 +716,10 @@ impl Map {
                 if g.released.is_none() {
                     return Err(Refused::HasPrimary);
                 }
-                let to = g.pick(&self.nodes, Some(node)).ok_or(Refused::NotInSync)?;
+                if !g.is_in_sync(*node) {
+                    return Err(Refused::NotInSync);
+                }
+                let to = g.pick(&self.nodes, Some(node)).ok_or(Refused::MemberDown)?;
                 g.hand(now, Some(to));
                 touched.groups.insert(*group);
             }
@@ -751,7 +752,8 @@ impl Map {
                 }
                 // The last member stays by this too: a pool wants a copy.
                 let wanted = self.pools[&group.pool].policy.copies as u32;
-                if r.role == Role::InSync && g.copies() - (r.copies as u32) < wanted {
+                let gives = if self.nodes[node].up { r.copies as u32 } else { 0 };
+                if r.role == Role::InSync && g.copies(&self.nodes) < wanted + gives {
                     return Err(Refused::Fewer);
                 }
                 g.replicas.remove(node);
@@ -760,7 +762,7 @@ impl Map {
             }
             Change::SetCopies { group, epoch, node, copies } => {
                 let g = at(&mut self.groups, group, epoch, now)?;
-                let in_sync = g.copies();
+                let kept = g.copies(&self.nodes);
                 let r = g.replicas.get_mut(node).ok_or(Refused::NoReplica)?;
                 if *copies == 0 {
                     return Err(Refused::NoCopy);
@@ -772,8 +774,8 @@ impl Map {
                 } else if *copies == r.copies {
                     return Err(Refused::Done);
                 } else if r.role == Role::InSync {
-                    let left = in_sync - (r.copies - *copies) as u32;
-                    if left < self.pools[&group.pool].policy.copies as u32 {
+                    let gives = if self.nodes[node].up { (r.copies - *copies) as u32 } else { 0 };
+                    if kept < self.pools[&group.pool].policy.copies as u32 + gives {
                         return Err(Refused::Fewer);
                     }
                 }
@@ -868,12 +870,8 @@ impl Map {
                 ensure!(g.is_in_sync(p), "{id:?}: its primary {p:?} is not in sync");
                 let current = self.nodes.get(&p).is_some_and(|n| n.incarnation == g.named.incarnation);
                 ensure!(current, "{id:?}: its primary {p:?} was named in another incarnation");
+                ensure!(self.nodes.get(&p).is_some_and(|n| n.up), "{id:?}: its primary {p:?} is down");
             }
-            let up = |n: NodeId| self.nodes.get(&n).is_some_and(|n| n.up);
-            ensure!(
-                g.in_sync().count() == 1 || g.in_sync().all(up),
-                "{id:?} waits for a member that is down while another is in sync"
-            );
         }
         Ok(())
     }
@@ -1181,29 +1179,39 @@ mod tests {
     }
 
     #[test]
-    fn a_node_that_goes_down_leaves_the_in_sync_sets() {
+    fn a_node_that_goes_down_stays_in_sync_and_leads_nothing() {
         let mut b = Bench::new(3);
         b.pool(2, &[(&[(1, 1), (2, 1), (3, 1)], 1), (&[(1, 1), (2, 1)], 2), (&[(1, 1)], 1), (&[(2, 1), (3, 1)], 2)]);
-        let e = b.at(3);
-        b.one(Change::AddLearner { group: g(3), epoch: e, node: n(1), copies: 1 }).unwrap();
+        b.one(Change::AddLearner { group: g(2), epoch: b.at(2), node: n(3), copies: 1 }).unwrap();
+        b.one(Change::AddLearner { group: g(3), epoch: b.at(3), node: n(1), copies: 1 }).unwrap();
 
-        assert_eq!(b.one(Change::Down { node: n(1), primaries: [(g(0), n(3))].into() }), Ok(()));
+        assert_eq!(b.one(Change::Down { node: n(1), primaries: [(g(0), n(3)), (g(2), n(3))].into() }), Ok(()));
         let now = b.map.epoch();
-        // Its own group goes to the member named.
-        assert_eq!((b.role(0, 1), b.group(0).primary(), b.at(0)), (Some(Role::Learner), Some(n(3)), now));
-        assert_eq!((b.role(1, 1), b.group(1).primary(), b.at(1)), (Some(Role::Learner), Some(n(2)), now));
-        // The last member stays, whatever its state, and stays primary.
-        assert_eq!((b.role(2, 1), b.group(2).primary(), b.at(2)), (Some(Role::InSync), Some(n(1)), now));
-        // Where it is a learner only the epoch moves, and a promotion of before lapses.
+        // Its own group goes to the member named,
+        assert_eq!((b.role(0, 1), b.group(0).primary(), b.at(0)), (Some(Role::InSync), Some(n(3)), now));
+        // and to nobody where that is a learner: the node that had it is fenced.
+        assert_eq!((b.role(2, 1), b.group(2).primary(), b.group(2).released), (Some(Role::InSync), None, Some(now)));
+        assert!(b.map.fenced(b.group(2)));
+        // A group of another's keeps its primary. Its epoch moves, also where the node is a learner, and a
+        // promotion of before lapses.
+        assert_eq!((b.role(1, 1), b.group(1).primary(), b.at(1)), (Some(Role::InSync), Some(n(2)), now));
         assert_eq!((b.role(3, 1), b.at(3)), (Some(Role::Learner), now));
         assert_eq!(b.one(Change::Down { node: n(1), primaries: none() }), Err(Refused::Done));
+        // I13: a node that is down leads nothing, in a map that is one.
+        let mut led = b.map.clone();
+        led.nodes.get_mut(&n(3)).unwrap().up = false;
+        assert!(led.check().is_err());
 
-        // Named nobody, a group it led has no primary; the node that had it is fenced.
-        b.down(2);
+        // Only a shrink takes it out of the set.
+        assert_eq!(b.one(Change::Shrink { group: g(0), epoch: b.at(0), node: n(1) }), Ok(()));
+        assert_eq!(b.role(0, 1), Some(Role::Learner));
+
+        // A group goes to no member that is down, and to nobody if nobody is named.
+        assert_eq!(b.one(Change::Down { node: n(2), primaries: [(g(1), n(1))].into() }), Ok(()));
         let now = b.map.epoch();
-        assert_eq!((b.role(3, 2), b.group(3).primary(), b.group(3).released), (Some(Role::Learner), None, Some(now)));
-        assert!(b.map.fenced(b.group(3)));
-        assert_eq!((b.role(1, 2), b.group(1).primary(), b.at(1)), (Some(Role::InSync), Some(n(2)), now));
+        assert_eq!((b.group(1).primary(), b.group(1).released), (None, Some(now)));
+        assert_eq!((b.group(3).primary(), b.group(3).released), (None, Some(now)));
+        assert_eq!((b.role(1, 2), b.role(3, 2)), (Some(Role::InSync), Some(Role::InSync)));
     }
 
     #[test]
@@ -1250,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn a_learner_is_promoted_while_it_and_the_primary_are_up() {
+    fn a_learner_is_promoted_while_it_is_up_and_the_group_has_a_primary() {
         let mut b = Bench::new(3);
         b.pool(2, &[(&[(1, 1), (2, 1)], 1), (&[(1, 1)], 1)]);
         let was = b.at(0);
@@ -1265,11 +1273,11 @@ mod tests {
         assert_eq!(b.role(0, 3), Some(Role::InSync));
         assert_eq!(b.one(Change::Promote { group: g(0), epoch: b.at(0), node: n(2) }), Err(Refused::NotLearner));
 
-        // I13: beside a last member that is down, nobody comes into sync.
+        // Nobody vouches for the learner of a group that has no primary.
         b.down(1);
-        assert_eq!((b.role(1, 1), b.group(1).primary()), (Some(Role::InSync), Some(n(1))));
+        assert_eq!((b.role(1, 1), b.group(1).primary()), (Some(Role::InSync), None));
         let promote = Change::Promote { group: g(1), epoch: b.at(1), node: n(2) };
-        assert_eq!(b.one(promote), Err(Refused::PrimaryDown));
+        assert_eq!(b.one(promote), Err(Refused::NoPrimary));
     }
 
     #[test]
@@ -1286,8 +1294,11 @@ mod tests {
         assert!(!b.map.fenced(b.group(0)));
         assert_eq!(b.one(Change::Release { group: g(0), epoch: b.at(0) }), Err(Refused::Done));
 
-        assert_eq!(b.one(Change::Name { group: g(0), epoch: b.at(0), node: n(3) }), Err(Refused::NotInSync));
-        assert_eq!(b.one(Change::Name { group: g(0), epoch: released, node: n(2) }), Ok(()));
+        assert_eq!(b.one(Change::Name { group: g(0), epoch: released, node: n(3) }), Err(Refused::NotInSync));
+        b.down(2);
+        assert_eq!(b.one(Change::Name { group: g(0), epoch: b.at(0), node: n(2) }), Err(Refused::MemberDown));
+        b.one(Change::Up { node: n(2) }).unwrap();
+        assert_eq!(b.one(Change::Name { group: g(0), epoch: b.at(0), node: n(2) }), Ok(()));
         assert_eq!(b.group(0).named, Named { node: n(2), incarnation: Incarnation(1) });
         assert_eq!((b.group(0).primary(), b.group(0).released), (Some(n(2)), None));
     }
@@ -1334,7 +1345,7 @@ mod tests {
         assert_eq!(set(&mut b, 1, 1), Err(Refused::Fewer));
         assert_eq!(b.one(Change::Promote { group: g(0), epoch: b.at(0), node: n(2) }), Ok(()));
         assert_eq!(set(&mut b, 1, 1), Ok(()));
-        assert_eq!(b.group(0).copies(), 2);
+        assert_eq!(b.group(0).copies(b.map.nodes()), 2);
 
         // And back to one: the first has made its second copy before the second host goes.
         assert_eq!(remove(&mut b, 2), Err(Refused::Fewer));
@@ -1355,6 +1366,30 @@ mod tests {
         assert_eq!(add(&mut b, 9), Err(Refused::NoNode));
         let none = Change::AddLearner { group: g(0), epoch: b.at(0), node: n(3), copies: 0 };
         assert_eq!(b.one(none), Err(Refused::NoCopy));
+    }
+
+    #[test]
+    fn placement_counts_the_copies_on_stores_that_are_up() {
+        let mut b = Bench::new(2);
+        b.pool(2, &[(&[(1, 1), (2, 2)], 1)]);
+        let set = |b: &mut Bench, node: u32, copies: u8| {
+            b.one(Change::SetCopies { group: g(0), epoch: b.at(0), node: n(node), copies })
+        };
+        let remove = |b: &mut Bench, node: u32| {
+            b.one(Change::RemoveReplica { group: g(0), epoch: b.at(0), node: n(node) })
+        };
+
+        // 2 is down, and 1 does not keep what the pool wants: 2 stays as it is, to come back with its copies.
+        b.down(2);
+        assert_eq!(b.group(0).copies(b.map.nodes()), 1);
+        assert_eq!(set(&mut b, 2, 1), Err(Refused::Fewer));
+        assert_eq!(remove(&mut b, 2), Err(Refused::Fewer));
+
+        // Once 1 keeps it, the group counts on those copies and on none of 2's.
+        assert_eq!(set(&mut b, 1, 2), Ok(()));
+        assert_eq!(set(&mut b, 1, 1), Err(Refused::Fewer));
+        assert_eq!(set(&mut b, 2, 1), Ok(()));
+        assert_eq!(remove(&mut b, 2), Ok(()));
     }
 
     #[test]
@@ -1395,7 +1430,7 @@ mod tests {
         assert_eq!((b.map.pools()[&PoolId(1)].groups, b.map.pools()[&PoolId(1)].key), (2, KEY));
         for (index, primary) in [(0, 1), (1, 2)] {
             let group = b.group(index);
-            assert_eq!((group.epoch, group.primary(), group.copies()), (made, Some(n(primary)), 2));
+            assert_eq!((group.epoch, group.primary(), group.copies(b.map.nodes())), (made, Some(n(primary)), 2));
             assert_eq!(group.target, both);
         }
 
@@ -1417,6 +1452,7 @@ mod tests {
         b.down(2);
         assert_eq!(target(&mut b, &[(1, 2)]), Ok(()));
         assert_eq!(b.one(Change::Remove { node: n(2) }), Err(Refused::HoldsReplica));
+        b.one(Change::Shrink { group: g(0), epoch: b.at(0), node: n(2) }).unwrap();
         b.one(Change::RemoveReplica { group: g(0), epoch: b.at(0), node: n(2) }).unwrap();
         assert_eq!(target(&mut b, &[(1, 1), (2, 1)]), Ok(()));
         assert_eq!(b.one(Change::Remove { node: n(2) }), Err(Refused::Placed));

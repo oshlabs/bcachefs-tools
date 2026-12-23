@@ -136,12 +136,17 @@ impl Checker {
                 );
                 let failure = matches!(change, Change::Shrink { .. } | Change::Release { .. } | Change::Name { .. });
                 let wanted = after.pools()[&group.pool].policy.copies as u32;
+                let (had, has) = (was.copies(before.nodes()), now.copies(after.nodes()));
                 ensure!(
-                    failure || now.copies() >= was.copies().min(wanted),
-                    "I11: a step of placement takes the group from {} copies in sync to {}",
-                    was.copies(),
-                    now.copies()
+                    failure || has >= had.min(wanted),
+                    "I11: a step of placement takes the group from {had} copies in sync on stores that are up to {has}"
                 );
+                if let Change::RemoveReplica { node, .. } | Change::SetCopies { node, .. } = change {
+                    let left = now.replicas.get(node).map_or(0, |r| r.copies);
+                    let gave = was.is_in_sync(*node) && left < was.replicas[node].copies;
+                    let kept = !gave || has >= wanted;
+                    ensure!(kept, "5: {node:?} gave up copies, and the group keeps {has} without them");
+                }
                 if let Change::Shrink { node, .. } = change {
                     let role = now.replicas.get(node).map(|r| r.role);
                     ensure!(role == Some(Role::Learner), "3.5: the member that was removed is {role:?}");
@@ -172,11 +177,11 @@ impl Checker {
             Change::Down { node, .. } => {
                 let (was, now) = (&before.nodes()[node], &after.nodes()[node]);
                 ensure!(was.up && !now.up, "{node:?} went down: it was down, or it is up");
-                for id in before.groups().iter().filter(|(_, g)| g.replicas.contains_key(node)).map(|(id, _)| id) {
+                for (id, was) in before.groups().iter().filter(|(_, g)| g.replicas.contains_key(node)) {
                     let now = &after.groups()[id];
                     ensure!(
-                        now.epoch == e && now.replicas.contains_key(node),
-                        "3.5: {id:?} keeps its epoch, or has lost the replica of the node that went down"
+                        now.epoch == e && now.replicas == was.replicas,
+                        "3.5: {id:?} keeps its epoch, or its replicas are not as they were before the node went down"
                     );
                 }
             }
