@@ -59,7 +59,8 @@ module three {
       .expect(at("a").data.get("x") == [1])
 
   /// 2.4 and G2: a primary dies with an entry it had sent but not flushed.
-  /// The next primary never saw it, and the replica that holds it drops it.
+  /// The next primary has it taken out of the set (3.5). It never saw the
+  /// entry, and the replica that holds it drops it.
   run lostTail =
     init
       .then(heartbeat("a"))
@@ -70,7 +71,9 @@ module three {
       .then(crash("a"))
       .expect(at("a").log == [] and at("b").log == [{ epoch: 0, req: "w1" }])
       .then(markDownTo("a", Map("g" -> "c")))
-      .expect(cfgNow("g").primary == "c" and cfgNow("g").insync == Set("b", "c"))
+      .expect(cfgNow("g").primary == "c" and cfgNow("g").insync == Set("a", "b", "c"))
+      .then(shrink("g", "a"))
+      .expect(cfgNow("g").insync == Set("b", "c"))
       .then(heartbeat("c"))
       .then(serve("c", "g"))
       .then(heartbeat("b"))
@@ -78,13 +81,13 @@ module three {
       .then(flush("c", "g"))
       .then(sendFrom("c", "g", "b", 0, false))
       .then(deliver("b", "g"))
-      .expect(at("b").log == [{ epoch: 1, req: "w2" }])
+      .expect(at("b").log == [{ epoch: 2, req: "w2" }])
       .then(hear("b", "g"))
       .then(commit("c", "g"))
       .then(apply("c", "g"))
 
   run lostTailTest =
-    lostTail.expect(ghost.committed.get("g") == [{ epoch: 1, req: "w2" }] and ghost.fewest == 2)
+    lostTail.expect(ghost.committed.get("g") == [{ epoch: 2, req: "w2" }] and ghost.fewest == 2)
 
   /// 4.3 and 3.5: the node returns, gets the log without the payload, is
   /// promoted, and fetches what it lacks.
@@ -106,6 +109,42 @@ module three {
       .then(fetch("a", piece("c", "g", "y")))
       .expect(at("a").missing == Set() and at("a").data.get("y") == [1])
 
+  /// 3.5: all three fail, one after the other. Each stays in sync, so the
+  /// group waits for any of them, and not for the one that failed last.
+  run allDown =
+    init
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .then(flush("a", "g"))
+      .then(sendFrom("a", "g", "b", 0, false))
+      .then(sendFrom("a", "g", "c", 0, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .then(deliver("c", "g"))
+      .then(hear("c", "g"))
+      .then(commit("a", "g"))
+      .then(crash("a"))
+      .then(crash("b"))
+      .then(crash("c"))
+      .then(markDownTo("a", Map("g" -> "b")))
+      .then(markDownTo("b", Map("g" -> "c")))
+      .then(markDownTo("c", Map("g" -> "a")))
+
+  /// The first to fail returns first. It is named, has the others taken out
+  /// of the set, and holds what the three had committed.
+  run allDownTest =
+    allDown
+      .expect(cfgNow("g").primary == NoNode and cfgNow("g").insync == Set("a", "b", "c"))
+      .then(restartTo("a", Map("g" -> "a")))
+      .then(markUp("a"))
+      .then(name("g", "a"))
+      .then(heartbeat("a"))
+      .then(shrink("g", "b"))
+      .then(shrink("g", "c"))
+      .expect(cfgNow("g").primary == "a" and cfgNow("g").insync == Set("a"))
+      .expect(at("a").log == ghost.committed.get("g") and at("a").log.length() == 1)
+
   /// c is away for a write to x, returns, gets the entry without its
   /// payload and is promoted: in sync, and without x.
   run short =
@@ -114,6 +153,7 @@ module three {
       .then(serve("a", "g"))
       .then(crash("c"))
       .then(markDownTo("c", Map("g" -> "a")))
+      .then(shrink("g", "c"))
       .then(heartbeat("a"))
       .then(heartbeat("b"))
       .then(serve("a", "g"))
@@ -180,6 +220,7 @@ module three {
     stalled
       .then(crash("a"))
       .then(markDownTo("a", Map("g" -> "c")))
+      .then(shrink("g", "a"))
       .then(heartbeat("b"))
       .then(heartbeat("c"))
       .then(serve("c", "g"))

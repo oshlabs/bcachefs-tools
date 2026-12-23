@@ -75,9 +75,9 @@ beyond.
 | I7 | `inSyncSets` | No in-sync set is empty, and a new primary was in sync before. |
 | I8, I9 | `objectsRight` | The data a replica holds for an object outside its missing set is what the entries it has applied give the object. |
 | I10 | `epochsGrow` | A group's epoch is the epoch of the map that changed it. |
-| I11 | `placementKeepsCopies` | A placement step does not lower the in-sync copies. |
+| I11 | `placementKeepsCopies` | A placement step does not lower the in-sync copies on nodes that are up. |
 | I12 | `committedIsDurable` | When an entry was committed, at least the minimum number of nodes held it with its data. |
-| I13 | `inSyncAreUp` | An in-sync set of more than one member holds no node the map says is down. |
+| I13 | `primaryIsUp` | The primary that the map names for a group is a node the map says is up. |
 | I14 | `inSyncAreFilled` | No in-sync member is being backfilled. |
 | G6 | `repliedIsCommitted` | An answered request is committed. |
 | I15 | `partsMeetWholes` | When a change to part of an object is committed, every replica that counted for it holds the object whole, or lost it since it took the change. |
@@ -115,9 +115,8 @@ that is deleted, which the bound `gone` has.
 | `lease` | Claim A | I1 |
 | `fence` | P2 | I1 |
 | `drop-last` | 3.5: the last in-sync member stays | I7 |
-| `down-same-epoch` | 3.5: marking a node down gives its groups a new epoch | I13 |
-| `promote-down` | 3.5: a learner that is down is not promoted | I13 |
-| `stale-proposal` | 2.2: a command names the epoch it was computed against | I3, I13 |
+| `heir-down` | 3.5: a group goes only to a member that the map says is up | I13 |
+| `stale-proposal` | 2.2: a command names the epoch it was computed against | I3 |
 | `propose-early` | 3.5: a primary that is still starting proposes only a learner that holds its whole log | I3 |
 | `propose-behind` | 3.5: a learner is proposed when its log matches | I3 |
 | `strip-any` | 4.3: only applied entries travel without their payload | I12, I15 |
@@ -135,6 +134,13 @@ that is deleted, which the bound `gone` has.
 | `confirm-any` | G12: the scan keeps an object only at the same version | I8 |
 | `confirm-missing` | G12: equal versions say nothing for data recorded as lost | I8 |
 | `promote-scanning` | 4.1: a replica that is being backfilled is not promoted | I14 |
+
+Two rules of 3.5 have no flaw here: marking a node down gives a new epoch
+also to the groups that it does not lead, and the authority promotes no
+learner that is down. With a node that is marked down staying in the
+in-sync sets, neither keeps an invariant. They keep a group from waiting
+for a member it need not have, which is progress, and the models check
+safety only.
 
 In `lease.qnt`: `unconfirmed` (L2: a leader that was replaced
 acknowledges a heartbeat that reached it afterwards), `acks-while-pending`

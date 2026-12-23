@@ -222,6 +222,14 @@ module group {
     else
       { ...c, epoch: e, primary: p, last: p, lastInc: inc, released: -1 }
 
+  /// 3.5: a group goes to a member that the map says is up.
+  pure def heir(c: Cfg, info: Node -> NodeInfo, q: Node): bool =
+    c.insync.contains(q) and (info.get(q).up or flaw("heir-down"))
+
+  /// The in-sync members of g that the map says are up.
+  pure def upInSync(m: ClusterMap, g: Group): Set[Node] =
+    m.groups.get(g).insync.filter(n => m.nodes.get(n).up)
+
   /// c from epoch e on, with m a learner and no longer in sync.
   pure def demoted(c: Cfg, e: int, m: Node): Cfg = {
     ...c,
@@ -258,24 +266,19 @@ module group {
 
   /// L4 and claim A: the lease of a node that is marked down has run out.
   /// Every group it is a replica of gets a new epoch, so that what the
-  /// group's primary proposed before lapses. It leaves the in-sync sets but
-  /// where it is the last member (3.5), and a group that was its own is
+  /// group's primary proposed before lapses. It stays in the in-sync sets:
+  /// only a shrink takes a member out (3.5). A group that was its own is
   /// given to another member, or to none yet.
   action markDownTo(n: Node, pick: Group -> Node): bool = {
     val e = epoch + 1
+    val info = cur.nodes.setBy(n, i => { ...i, up: false })
     val groups = Groups.mapBy(g => {
       val c = cfgNow(g)
       val q = pick.get(g)
       if (not(c.insync.union(c.learners).contains(n))) c
-      else if (c.learners.contains(n) or (c.insync.size() == 1 and not(flaw("drop-last"))))
-        { ...c, epoch: if (flaw("down-same-epoch")) c.epoch else e }
-      else {
-        val left = demoted(c, e, n)
-        if (c.primary != n) left
-        else named(left, e, if (left.insync.contains(q)) q else NoNode, cur.nodes.get(q).inc)
-      }
+      else if (c.primary != n) { ...c, epoch: e }
+      else named(c, e, if (heir(c, info, q)) q else NoNode, info.get(q).inc)
     })
-    val info = cur.nodes.setBy(n, i => { ...i, up: false })
     all {
       canChange,
       cur.nodes.get(n).up,
@@ -321,7 +324,7 @@ module group {
     all {
       canChange,
       c.primary == NoNode,
-      c.insync.contains(q),
+      heir(c, cur.nodes, q),
       or { q == c.last, fenced(c), flaw("fence") },
       decides(g, named(c, epoch + 1, q, cur.nodes.get(q).inc), "name"),
     }
@@ -335,7 +338,7 @@ module group {
       canChange,
       c.insync.contains(m),
       m != c.primary,
-      c.insync.size() > 1,
+      c.insync.size() > 1 or flaw("drop-last"),
       decides(g, demoted(c, epoch + 1, m), "shrink"),
     }
   }
@@ -354,7 +357,7 @@ module group {
       canChange,
       p.epoch == c.epoch or flaw("stale-proposal"),
       c.learners.contains(p.learner),
-      cur.nodes.get(p.learner).up or flaw("promote-down"),
+      cur.nodes.get(p.learner).up,
       decides(p.group, grown, "promote"),
     }
   }
@@ -371,9 +374,11 @@ module group {
   }
 
   /// Section 5, step 3: a learner, or an in-sync replica that has been
-  /// replaced.
+  /// replaced: without it, as many members as the pool asks for are in sync
+  /// and up.
   action remove(g: Group, m: Node): bool = {
     val c = cfgNow(g)
+    val others = upInSync(cur, g).exclude(Set(m))
     val left = {
       ...c,
       epoch: epoch + 1,
@@ -385,7 +390,7 @@ module group {
       m != c.primary,
       or {
         c.learners.contains(m),
-        c.insync.contains(m) and (c.insync.size() > Replicas or flaw("remove-needed")),
+        c.insync.contains(m) and (others.size() >= Replicas or flaw("remove-needed")),
       },
       c.insync.size() > 1 or not(c.insync.contains(m)),
       decides(g, left, "remove"),
@@ -429,7 +434,7 @@ module group {
       val c = cfgNow(g)
       val q = pick.get(g)
       if (c.primary != n or flaw("resume")) c
-      else named(c, e, if (c.insync.contains(q)) q else NoNode, info.get(q).inc)
+      else named(c, e, if (heir(c, info, q)) q else NoNode, info.get(q).inc)
     })
     all {
       canChange,
@@ -1184,13 +1189,13 @@ module group {
     })),
   }
 
-  /// I11.
+  /// I11, of the in-sync members that are up.
   invariant placementKeepsCopies =
     maps.indices().forall(e => Groups.forall(g =>
       if (e == 0 or not(Set("add", "promote", "remove").contains(maps[e].by))) true
       else {
-        val copies = maps[e].groups.get(g).insync.size()
-        copies >= maps[e - 1].groups.get(g).insync.size() or copies >= Replicas
+        val copies = upInSync(maps[e], g).size()
+        copies >= upInSync(maps[e - 1], g).size() or copies >= Replicas
       }))
 
   /// I12, what the minimum of 3.5 is for: when an entry was committed, at
@@ -1206,13 +1211,9 @@ module group {
   /// the change.
   invariant partsMeetWholes = not(ghost.short)
 
-  /// I13: a group does not wait for a node that is down while another is
-  /// in sync.
-  invariant inSyncAreUp =
-    Groups.forall(g => {
-      val c = cfgNow(g)
-      c.insync.size() == 1 or c.insync.forall(m => cur.nodes.get(m).up)
-    })
+  /// I13: the primary that the map names is up.
+  invariant primaryIsUp =
+    Groups.forall(g => cfgNow(g).primary == NoNode or cur.nodes.get(cfgNow(g).primary).up)
 
   /// I14: a replica that is being backfilled is not in sync (4.1).
   invariant inSyncAreFilled =

@@ -70,12 +70,7 @@ holds grow calm 120
 holds fill calm 120
 holds gone calm 120
 holds groups calm 120
-# A primary that writes without a lease can be marked down while it works,
-# so inSyncAreUp is not expected of it.
-holds clockless calm 120 --invariants oneServes logsMatch committedStays \
-    keepsCommitted appliedIsCommitted servesAllCommitted requestOnce \
-    inSyncSets objectsRight epochsGrow placementKeepsCopies \
-    committedIsDurable repliedIsCommitted inSyncAreFilled partsMeetWholes
+holds clockless calm 120
 
 holds leases step 60
 breaks leasesShortWait none step 60
@@ -86,9 +81,9 @@ done
 if [ "${1:-}" = all ]; then
     # Each flaw in the bound where the simulator reaches it soonest.
     for flaw in ack-log-end old-epoch uncounted commit-below serve-early \
-            reply-early retry lease fence drop-last down-same-epoch \
-            promote-down stale-proposal propose-early propose-behind \
-            strip-any remove-needed; do
+            reply-early retry lease fence drop-last heir-down \
+            stale-proposal propose-early propose-behind strip-any \
+            remove-needed; do
         breaks three $flaw calm 120
     done
     for flaw in unflushed resume; do
