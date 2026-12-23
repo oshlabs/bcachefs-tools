@@ -53,10 +53,10 @@ in the tree that is worked in.
 |---|---|
 | authority.json | 76 |
 | client.json | 12 |
-| group.json | 38 |
+| group.json | 61 |
 | map.json | 61 |
 | model.json | 36 |
-| node.json | 13 |
+| node.json | 21 |
 | placement.json | 30 |
 | raft.json | 23 |
 | voters.json | 19 |
@@ -88,9 +88,9 @@ says how that was measured.
 
 Most of the rules that stayed, and of those written since, are of kinds
 that the tool does not make: a statement taken out, a value in the place
-of another, half of a condition dropped. That is how most rules of a protocol are broken: a
-term that is not persisted, a lease that runs from the wrong moment, a
-refusal that is not made.
+of another, half of a condition dropped. That is how most rules of a
+protocol are broken: a term that is not persisted, a lease that runs
+from the wrong moment, a refusal that is not made.
 
 ## Keeping them
 

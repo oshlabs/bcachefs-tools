@@ -97,8 +97,8 @@
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "                let group = Group::new(self.cfg.group.clone(), me, config, now, loaded, &log);",
-          "                let group = Group::new(self.cfg.group.clone(), me, config, now, loaded, &[]);"
+          "                self.run(now, id, config, &loaded, &log, io);",
+          "                self.run(now, id, config, &loaded, &[], io);"
         ]
       ]
     },
@@ -129,6 +129,86 @@
         [
           "        call(&mut self.authority, io);\n        self.follow(now, io);",
           "        call(&mut self.authority, io);"
+        ]
+      ]
+    },
+    {
+      "name": "what a primary wants of the map is not asked of the authority",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        if !changes.is_empty() {\n            self.authority.request(now, changes, io);\n        }",
+          "        drop(changes);"
+        ]
+      ]
+    },
+    {
+      "name": "what a replica that starts asks of its store is not asked",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        self.groups.insert(id, group);\n        self.hand(now, id, out, io);",
+          "        self.groups.insert(id, group);\n        drop(out);"
+        ]
+      ]
+    },
+    {
+      "name": "what a replica hands back when it learns of the map goes nowhere",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "                group.configure(now, config, out);\n                // What it held back for the group as it was may go on\n                group.tick(now, lease, out);",
+          "                group.configure(now, config, &mut Out::default());\n                // What it held back for the group as it was may go on\n                group.tick(now, lease, out);"
+        ]
+      ]
+    },
+    {
+      "name": "a replica is not told which of the others are down",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        down:     group.replicas.keys().copied().filter(|node| !up(node)).collect(),",
+          "        down:     BTreeSet::new(),"
+        ]
+      ]
+    },
+    {
+      "name": "a group is to go from a primary that its target names",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "    let moves = primary.is_some_and(|named| !group.target.contains_key(&named.node));",
+          "    let moves = primary.is_some();"
+        ]
+      ]
+    },
+    {
+      "name": "a group is to go to a member that is down",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "    let kept = |node: &NodeId| group.target.contains_key(node) && up(node);",
+          "    let kept = |node: &NodeId| group.target.contains_key(node);"
+        ]
+      ]
+    },
+    {
+      "name": "a group is to go to a member that its target does not keep",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "    let kept = |node: &NodeId| group.target.contains_key(node) && up(node);",
+          "    let kept = |node: &NodeId| up(node);"
+        ]
+      ]
+    },
+    {
+      "name": "a group is to go to a learner",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        leave:    moves && group.in_sync().any(|node| kept(&node)),",
+          "        leave:    moves && group.replicas.keys().any(kept),"
         ]
       ]
     }

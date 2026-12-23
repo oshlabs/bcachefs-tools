@@ -37,8 +37,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        let others = lead.peers.iter().filter(|(node, _)| in_sync(node)).map(|(_, peer)| peer.acked);",
-          "        let others = lead.peers.iter().filter(|(node, _)| in_sync(node) || true).map(|(_, peer)| peer.acked);"
+          "        let others = lead.peers.iter().filter(|(node, _)| config.in_sync(node)).map(|(_, peer)| peer.acked);",
+          "        let others = lead.peers.iter().filter(|_| true).map(|(_, peer)| peer.acked);"
         ]
       ]
     },
@@ -133,12 +133,12 @@
       ]
     },
     {
-      "name": "a primary whose lease has run out commits",
+      "name": "a primary whose lease has run out commits, and asks for changes",
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        if !self.leads(now, lease) || self.below_minimum() {",
-          "        if self.lead.as_ref().is_none_or(|lead| !lead.serving) || self.below_minimum() {"
+          "        if self.acts(now, lease) {\n            self.settle(now, out);",
+          "        if self.lead.is_some() {\n            self.settle(now, out);"
         ]
       ]
     },
@@ -167,8 +167,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        if !self.leads(now, lease) || self.below_minimum() {",
-          "        if !self.leads(now, lease) {"
+          "        if self.below_minimum() {\n            return;\n        }\n        let Group { config, lead, .. } = self;",
+          "        let Group { config, lead, .. } = self;"
         ]
       ]
     },
@@ -257,8 +257,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        let peer = Peer { acked: 0, commit: 0, tell: None, resend: serving.then_some(now) };",
-          "        let peer = Peer { acked: 0, commit: 0, tell: None, resend: None };"
+          "        let peer = Peer { acked: 0, commit: 0, tell: None, resend: Some(now), slow };",
+          "        let peer = Peer { acked: 0, commit: 0, tell: None, resend: None, slow };"
         ]
       ]
     },
@@ -337,7 +337,7 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            (self.matched, self.told) = (0, 0);\n            self.lead = self.lead(now);",
+          "            (self.matched, self.told) = (0, 0);\n            let was = self.lead.take();\n            self.start(now, was, out);",
           "            (self.matched, self.told) = (0, 0);"
         ]
       ]
@@ -347,8 +347,242 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        let serving = self.commit == self.end;",
-          "        let serving = true;"
+          "            serving: self.commit == self.end,",
+          "            serving: true,"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that starts does not send the entries that it is to commit",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if !lead.serving && lead.held.is_empty() && lead.loading.is_none() {\n            let tail = store::Request::ReadLog { after: self.commit, upto: self.end, payloads: true };\n            lead.loading = Some(self.ask(tail, out));\n        }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a primary sends entries before its store has said which they are",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            if acts && lead.loading.is_none() {",
+          "            if acts {"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that has its entries from its store waits before it sends them",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            lead.peers.values_mut().for_each(|peer| peer.resend = Some(now));\n            return self.tick(now, lease, out);",
+          "            return;"
+        ]
+      ]
+    },
+    {
+      "name": "a primary does not serve when the log that it started with is committed",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        lead.serving |= point == self.end;\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "what a primary commits before it serves is answered",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            if lead.serving {\n                let version = Version { epoch: entry.epoch, seq };\n                out.reply.push((entry.request, Ok(Done::Written { version })));\n            }",
+          "            let version = Version { epoch: entry.epoch, seq };\n            out.reply.push((entry.request, Ok(Done::Written { version })));"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that starts writes what waited before its log is committed",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.lead.as_ref().is_some_and(|lead| lead.serving && fits(lead))",
+          "        self.lead.as_ref().is_some_and(fits)"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that stays one forgets the writes that waited",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            wanted: false,\n            ..was\n        };",
+          "            wanted: false,\n            waiting: VecDeque::new(),\n            ..was\n        };"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waited is an entry of the epoch that it was asked in",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let entry = Entry { epoch: self.config.epoch, ..entry };\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a read is answered in the epoch after the one that it was asked in",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        out.reply.extend(was.reads.into_values().map(busy));\n",
+          ""
+        ],
+        [
+          "            reads: BTreeMap::new(),\n            wanted: false,",
+          "            wanted: false,"
+        ]
+      ]
+    },
+    {
+      "name": "a read that waits is not told to come again when the epoch changes",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        out.reply.extend(was.reads.into_values().map(busy));\n",
+          "        drop(was.reads);\n"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waits for a primary that is none is not told to come again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            return out.reply.extend(was.waiting.into_iter().map(|(entry, _)| busy(entry.request)));",
+          "            return;"
+        ]
+      ]
+    },
+    {
+      "name": "a member that the map has down is waited for",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "config.in_sync(node) && (config.down.contains(node) || late(peer));",
+          "config.in_sync(node) && late(peer);"
+        ]
+      ]
+    },
+    {
+      "name": "a member that keeps an entry waiting is waited for",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "config.in_sync(node) && (config.down.contains(node) || late(peer));",
+          "config.in_sync(node) && config.down.contains(node);"
+        ]
+      ]
+    },
+    {
+      "name": "a learner is to leave the in-sync set",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "config.in_sync(node) && (config.down.contains(node) || late(peer));",
+          "config.down.contains(node) || late(peer);"
+        ]
+      ]
+    },
+    {
+      "name": "a change is asked for while the one before has no answer",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if let Some(want) = shrink.or(release).filter(|_| !lead.wanted) {",
+          "        if let Some(want) = shrink.or(release) {"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that starts gives the others all the time to answer",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let slow = (self.end > 0).then_some((self.end, now + self.tuning.slow));",
+          "        let slow = None;"
+        ]
+      ]
+    },
+    {
+      "name": "a member that has acknowledged an entry has all the time for the next",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    peer.slow = (peer.acked < self.end).then_some((self.end, now + self.tuning.slow));",
+          "                    peer.slow = None;"
+        ]
+      ]
+    },
+    {
+      "name": "a member has no more time for an entry that follows the one it is waited for with",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if peer.slow.is_some_and(|(seq, _)| peer.acked >= seq) {",
+          "                if peer.slow.is_some_and(|(seq, _)| peer.acked >= seq && peer.acked == self.end) {"
+        ]
+      ]
+    },
+    {
+      "name": "a member that was sent nothing for want of a lease is slow",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if !acts {\n            // A member is slow that keeps the primary waiting, not one that\n            // the primary sent nothing\n            let slow = now + self.tuning.slow;\n            lead.peers.values_mut().for_each(|peer| peer.slow = peer.slow.map(|(seq, at)| (seq, at.max(slow))));\n        }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "nothing wakes a primary when a member has kept it waiting for too long",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        lead.peers.iter().flat_map(|(node, peer)| [peer.tell, peer.resend, slow(node, peer)]).flatten().min()",
+          "        lead.peers.iter().flat_map(|(_, peer)| [peer.tell, peer.resend]).flatten().min()"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that is to let the group go takes a write",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        } else if self.config.leave {\n            // It takes on nothing more, so that it can let the group go\n            out.reply.push((id, Err(Error::Busy)));\n        } else if self.room() {",
+          "        } else if self.room() {"
+        ]
+      ]
+    },
+    {
+      "name": "a primary lets the group go with entries that are not committed",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let release = (config.leave && idle).then_some(Want::Release);",
+          "        let release = config.leave.then_some(Want::Release);"
+        ]
+      ]
+    },
+    {
+      "name": "a primary keeps a group that it is to let go",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let release = (config.leave && idle).then_some(Want::Release);",
+          "        let release = None;"
         ]
       ]
     },
