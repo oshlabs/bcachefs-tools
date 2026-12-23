@@ -7,11 +7,10 @@
 //! A position in a log is a seq. A log holds the entries after its base, up
 //! to its end.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::ids::{Epoch, GroupId};
-use crate::object::{Action, HashKey, NameHash, ObjectId, RequestId, Version};
+use crate::object::{Action, HashKey, Keys, NameHash, ObjectId, RequestId, Version};
 use crate::wire::Bytes;
 use crate::wire_struct;
 
@@ -45,9 +44,6 @@ pub enum Payload {
     /// touches is to be fetched.
     Absent,
 }
-
-/// The keys of a map, each with the version that set it, and its value.
-pub type Keys = BTreeMap<Bytes, (Version, Bytes)>;
 
 /// An object as one replica gives it to another, with its version. None
 /// where there is no such object.

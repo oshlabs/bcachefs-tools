@@ -4,10 +4,11 @@
 //! model; doc/cluster/store.md, Identities).
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::iter;
 
 use crate::ids::Epoch;
-use crate::wire::{Bytes, Reader, Result, Wire, Writer};
+use crate::wire::{self, Bytes, Reader, Result, Wire, Writer};
 use crate::{wire_enum, wire_struct, wire_sum};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -74,6 +75,133 @@ impl Action {
 
 /// For each key a batch names, the value to set, or none to delete the key.
 pub type Batch = BTreeMap<Bytes, Option<Bytes>>;
+
+/// The keys of a map, each with the version that set it, and its value.
+pub type Keys = BTreeMap<Bytes, (Version, Bytes)>;
+
+/// What a client asks of an object (doc/cluster/architecture.md, Data
+/// model): the four writes, and the four reads.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Op {
+    Put { name: Bytes, data: Bytes },
+    Write { name: Bytes, at: u64, data: Bytes },
+    Delete { object: ObjectId },
+    Batch { name: Bytes, batch: Batch },
+    /// The bytes of a blob from @at on, @len at most.
+    Read { name: Bytes, at: u64, len: u64 },
+    Stat { object: ObjectId },
+    Get { name: Bytes, keys: Vec<Bytes> },
+    /// The keys of a map from @from to before @to, @limit at most.
+    Scan { name: Bytes, from: Bytes, to: Option<Bytes>, limit: u32 },
+}
+
+wire_sum!(Op {
+    Put    = 1 { name, data },
+    Write  = 2 { name, at, data },
+    Delete = 3 { object },
+    Batch  = 4 { name, batch },
+    Read   = 5 { name, at, len },
+    Stat   = 6 { object },
+    Get    = 7 { name, keys },
+    Scan   = 8 { name, from, to, limit },
+});
+
+impl Op {
+    pub fn object(&self) -> ObjectId {
+        let (kind, name) = match self {
+            Op::Put { name, .. } | Op::Write { name, .. } | Op::Read { name, .. } => (Kind::Blob, name),
+            Op::Batch { name, .. } | Op::Get { name, .. } | Op::Scan { name, .. } => (Kind::Map, name),
+            Op::Delete { object } | Op::Stat { object } => return object.clone(),
+        };
+        ObjectId { kind, name: name.clone() }
+    }
+}
+
+/// What an operation gave. Of a read, nothing where there is no such
+/// object.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Done {
+    /// The entry of the write: the object is at this version from it on.
+    Written { version: Version },
+    /// The bytes, and the blob's size and version.
+    Read { blob: Option<(Bytes, u64, Version)> },
+    /// The version, and the size: the bytes of a blob, the keys of a map.
+    Stat { object: Option<(Version, u64)> },
+    /// What each key asked for has.
+    Got { values: Option<Vec<Option<(Version, Bytes)>>> },
+    /// The keys, and whether there are more before the end asked for.
+    Keys { keys: Option<(Keys, bool)> },
+}
+
+wire_sum!(Done {
+    Written = 1 { version },
+    Read    = 2 { blob },
+    Stat    = 3 { object },
+    Got     = 4 { values },
+    Keys    = 5 { keys },
+});
+
+/// Why an operation was not carried out. A write that is told so may be
+/// carried out all the same, by a copy of it that is still on its way: only
+/// TooLarge is the answer to every copy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// The node is not the group's primary by its map, which is at @epoch.
+    NotPrimary { epoch: Epoch },
+    /// Not now. Whoever asked asks again.
+    Busy,
+    /// The group has fewer copies in sync than its pool's minimum
+    /// (doc/cluster/protocol.md, 3.5).
+    BelowMinimum,
+    TooLarge,
+}
+
+wire_sum!(Error { NotPrimary = 1 { epoch }, Busy = 2 {}, BelowMinimum = 3 {}, TooLarge = 4 {} });
+
+/// How much an operation may carry (doc/cluster/store.md, Identities and
+/// Writes), in bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub name:    usize,
+    /// What a put or a write brings, and what a read takes away.
+    pub payload: usize,
+    pub blob:    u64,
+    /// A batch as it is packed,
+    pub batch:   usize,
+    /// and a key with its value.
+    pub pair:    usize,
+    /// How many keys a get or a scan takes away.
+    pub keys:    usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { name: 255, payload: 8 << 20, blob: (u32::MAX as u64) << 9, batch: 64 << 10, pair: 1900, keys: 1024 }
+    }
+}
+
+impl Limits {
+    pub fn allow(&self, op: &Op) -> bool {
+        let pair = |key: &Bytes, value: usize| key.0.len() + value <= self.pair;
+        let fits = match op {
+            Op::Put { data, .. } => data.0.len() <= self.payload,
+            Op::Write { at, data, .. } => {
+                data.0.len() <= self.payload && at.checked_add(data.0.len() as u64).is_some_and(|end| end <= self.blob)
+            }
+            Op::Delete { .. } | Op::Stat { .. } => true,
+            Op::Batch { batch, .. } => {
+                let pairs = batch.iter().all(|(key, value)| pair(key, value.as_ref().map_or(0, |v| v.0.len())));
+                pairs && wire::encode(batch, wire::VERSION).len() <= self.batch
+            }
+            Op::Read { len, .. } => *len <= self.payload as u64,
+            Op::Get { keys, .. } => keys.len() <= self.keys && keys.iter().all(|key| pair(key, 0)),
+            Op::Scan { from, to, limit, .. } => {
+                *limit as usize <= self.keys && pair(from, 0) && to.as_ref().is_none_or(|to| pair(to, 0))
+            }
+        };
+        fits && op.object().name.0.len() <= self.name
+    }
+}
 
 /// The key of a pool's placement hash, which the map holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -214,5 +342,115 @@ mod tests {
         let kinds = [Action::Put, Action::Write { at: 0 }, Action::Batch].map(|a| a.kind());
         assert_eq!(kinds, [Kind::Blob, Kind::Blob, Kind::Map]);
         assert_eq!([Kind::Blob, Kind::Map].map(|kind| Action::Delete { kind }.kind()), [Kind::Blob, Kind::Map]);
+    }
+
+    fn b(s: &str) -> Bytes {
+        Bytes(s.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn an_operation_is_on_one_object() {
+        let (blob, map) = (object(Kind::Blob, b"a"), object(Kind::Map, b"a"));
+        let on_blob = [
+            Op::Put { name: b("a"), data: b("x") },
+            Op::Write { name: b("a"), at: 1, data: b("x") },
+            Op::Read { name: b("a"), at: 0, len: 1 },
+            Op::Delete { object: blob.clone() },
+            Op::Stat { object: blob.clone() },
+        ];
+        assert!(on_blob.iter().all(|op| op.object() == blob));
+        let on_map = [
+            Op::Batch { name: b("a"), batch: Batch::new() },
+            Op::Get { name: b("a"), keys: vec![] },
+            Op::Scan { name: b("a"), from: b(""), to: None, limit: 1 },
+            Op::Delete { object: map.clone() },
+            Op::Stat { object: map.clone() },
+        ];
+        assert!(on_map.iter().all(|op| op.object() == map));
+    }
+
+    #[test]
+    fn an_operation_and_what_comes_of_it_cross_the_wire() {
+        fn crosses<T: Wire + PartialEq + core::fmt::Debug>(values: impl IntoIterator<Item = T>) {
+            for value in values {
+                assert_eq!(wire::decode::<T>(&encode(&value, VERSION), VERSION).as_ref(), Ok(&value));
+            }
+        }
+        let version = Version { epoch: Epoch(3), seq: 9 };
+        crosses([
+            Op::Put { name: b("a"), data: b("x") },
+            Op::Write { name: b("a"), at: 7, data: b("x") },
+            Op::Delete { object: object(Kind::Map, b"m") },
+            Op::Batch { name: b("m"), batch: Batch::from([(b("k"), Some(b("v"))), (b("l"), None)]) },
+            Op::Read { name: b("a"), at: 1, len: 2 },
+            Op::Stat { object: object(Kind::Blob, b"a") },
+            Op::Get { name: b("m"), keys: vec![b("k"), b("l")] },
+            Op::Scan { name: b("m"), from: b("k"), to: Some(b("l")), limit: 5 },
+        ]);
+        crosses([
+            Done::Written { version },
+            Done::Read { blob: Some((b("x"), 1, version)) },
+            Done::Read { blob: None },
+            Done::Stat { object: Some((version, 4)) },
+            Done::Got { values: Some(vec![Some((version, b("v"))), None]) },
+            Done::Keys { keys: Some((Keys::from([(b("k"), (version, b("v")))]), true)) },
+        ]);
+        crosses([Error::NotPrimary { epoch: Epoch(4) }, Error::Busy, Error::BelowMinimum, Error::TooLarge]);
+    }
+
+    #[test]
+    fn an_operation_is_allowed_up_to_each_limit() {
+        let limits = Limits { name: 3, payload: 4, blob: 10, batch: 1 << 10, pair: 6, keys: 2 };
+        let allow = |op: Op| limits.allow(&op);
+
+        assert!(allow(Op::Delete { object: object(Kind::Blob, b"abc") }));
+        assert!(!allow(Op::Delete { object: object(Kind::Blob, b"abcd") }));
+        assert!(!allow(Op::Stat { object: object(Kind::Map, b"abcd") }));
+
+        assert!(allow(Op::Put { name: b("a"), data: b("1234") }));
+        assert!(!allow(Op::Put { name: b("a"), data: b("12345") }));
+        assert!(!allow(Op::Put { name: b("abcd"), data: b("1") }));
+
+        // A write of a part ends within what a blob may be
+        assert!(allow(Op::Write { name: b("a"), at: 6, data: b("1234") }));
+        assert!(!allow(Op::Write { name: b("a"), at: 7, data: b("1234") }));
+        assert!(!allow(Op::Write { name: b("a"), at: 0, data: b("12345") }));
+        assert!(!allow(Op::Write { name: b("a"), at: u64::MAX, data: b("1") }));
+
+        assert!(allow(Op::Read { name: b("a"), at: 99, len: 4 }));
+        assert!(!allow(Op::Read { name: b("a"), at: 0, len: 5 }));
+
+        let batch = |pairs: &[(&str, Option<&str>)]| {
+            Op::Batch { name: b("m"), batch: pairs.iter().map(|(key, value)| (b(key), value.map(b))).collect() }
+        };
+        assert!(allow(batch(&[("key", Some("val")), ("keykey", None)])));
+        assert!(!allow(batch(&[("key", Some("val")), ("key2", Some("val"))])));
+        assert!(!allow(batch(&[("keykeyk", None)])));
+        let pairs = batch(&[("k1", Some("v")), ("k2", Some("v")), ("k3", None)]);
+        let Op::Batch { batch: packed, .. } = &pairs else { unreachable!() };
+        let size = encode(packed, VERSION).len();
+        assert!(Limits { batch: size, ..limits }.allow(&pairs));
+        assert!(!Limits { batch: size - 1, ..limits }.allow(&pairs));
+
+        assert!(allow(Op::Get { name: b("m"), keys: vec![b("keykey"), b("l")] }));
+        assert!(!allow(Op::Get { name: b("m"), keys: vec![b("k"), b("l"), b("m")] }));
+        assert!(!allow(Op::Get { name: b("m"), keys: vec![b("keykeyk")] }));
+
+        let scan =
+            |from: &str, to: Option<&str>, limit: u32| Op::Scan { name: b("m"), from: b(from), to: to.map(b), limit };
+        assert!(allow(scan("keykey", Some("keykez"), 2)));
+        assert!(allow(scan("", None, 2)));
+        assert!(!allow(scan("", None, 3)));
+        assert!(!allow(scan("keykeyk", None, 1)));
+        assert!(!allow(scan("", Some("keykeyk"), 1)));
+    }
+
+    #[test]
+    fn the_limits_are_those_of_the_documents() {
+        let limits = Limits::default();
+        assert_eq!((limits.name, limits.payload, limits.batch), (255, 8 * 1024 * 1024, 64 * 1024));
+        // Just under 2^32 sectors
+        assert_eq!(limits.blob / 512, (1 << 32) - 1);
+        assert_eq!((limits.pair, limits.keys), (1900, 1024));
     }
 }

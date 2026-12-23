@@ -15,9 +15,9 @@ use alloc::vec::Vec;
 use core::mem;
 
 use crate::ids::{Epoch, GroupId};
-use crate::object::{Action, Batch, HashKey, Kind, NameHash, ObjectId, Version};
+use crate::object::{Action, Batch, HashKey, Keys, Kind, NameHash, ObjectId, Version};
 use crate::record::{self, Persist, RecordKey};
-use crate::store::{Answer, Content, DataId, Entry, Event, Found, Keys, Loaded, Missing, NoSpace, Payload, Request};
+use crate::store::{Answer, Content, DataId, Entry, Event, Found, Loaded, Missing, NoSpace, Payload, Request};
 use crate::wire::{self, Bytes};
 
 /// Objects are kept in the order of their hashes, as a backfill walks them.

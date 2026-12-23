@@ -220,6 +220,18 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
     }
 }
 
+impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
+    fn enc(&self, w: &mut Writer) {
+        self.0.enc(w);
+        self.1.enc(w);
+        self.2.enc(w);
+    }
+
+    fn dec(r: &mut Reader<'_>) -> Result<Self> {
+        Ok((A::dec(r)?, B::dec(r)?, C::dec(r)?))
+    }
+}
+
 impl<const N: usize> Wire for [u8; N] {
     fn enc(&self, w: &mut Writer) {
         w.raw(self);
@@ -391,6 +403,7 @@ mod tests {
         flag: bool,
         opt:  Option<u32>,
         list: Vec<(u16, Kind)>,
+        trio: (u8, Kind, u16),
         blob: Bytes,
         name: String,
         uuid: [u8; 16],
@@ -399,7 +412,7 @@ mod tests {
         fate: core::result::Result<(), Kind>,
     }
 
-    wire_struct!(Sample { a, b, c, d, flag, opt, list, blob, name, uuid, set, map, fate });
+    wire_struct!(Sample { a, b, c, d, flag, opt, list, trio, blob, name, uuid, set, map, fate });
 
     fn sample(r: &mut Rng) -> Sample {
         let n = |r: &mut Rng| r.below(4) as usize;
@@ -412,6 +425,7 @@ mod tests {
             flag: r.chance(1, 2),
             opt:  r.chance(1, 2).then(|| r.u64() as u32),
             list: (0..n(r)).map(|_| (r.u64() as u16, kind(r))).collect(),
+            trio: (r.u64() as u8, kind(r), r.u64() as u16),
             blob: Bytes((0..n(r) * 7).map(|_| r.u64() as u8).collect()),
             name: (0..n(r)).map(|_| char::from(b'a' + r.below(26) as u8)).collect(),
             uuid: core::array::from_fn(|_| r.u64() as u8),
