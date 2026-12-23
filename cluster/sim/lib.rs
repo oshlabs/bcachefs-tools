@@ -12,6 +12,8 @@
 //! - A persist completes after a delay, in order. A crash keeps the persists
 //!   that had completed and, of those that had not, some from the front: what
 //!   a journal may have reached. The node starts again from those records.
+//!   A machine that runs on a store of its own keeps that across a crash
+//!   instead, as it leaves it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -81,7 +83,11 @@ pub const SEC: u64 = 1_000 * MS;
 
 /// A node's cores, as the simulator drives them.
 pub trait Machine: Sized {
-    fn start(id: NodeId, seed: u64, now: Instant, records: &Records) -> Self;
+    /// What a crash leaves of the node, beside its records.
+    type Disk: Default;
+
+    fn start(id: NodeId, seed: u64, now: Instant, records: &Records, disk: Self::Disk) -> Self;
+    fn crash(self, rng: &mut Rng) -> Self::Disk;
     fn message(&mut self, now: Instant, from: NodeId, m: Message);
     fn persisted(&mut self, now: Instant, seq: u64);
     fn tick(&mut self, now: Instant);
@@ -115,9 +121,10 @@ pub struct Net {
     pub cut:   BTreeSet<(NodeId, NodeId)>,
 }
 
-struct Slot<M> {
+struct Slot<M: Machine> {
     /// None while the node is down.
     machine: Option<M>,
+    disk:    M::Disk,
     /// Counts the node's starts and crashes: what was queued for an earlier
     /// run of it is dropped.
     boot:    u64,
@@ -138,7 +145,7 @@ enum Event {
     Start { node: NodeId },
 }
 
-pub struct World<M> {
+pub struct World<M: Machine> {
     now:   u64,
     seq:   u64,
     rng:   Rng,
@@ -173,9 +180,15 @@ impl<M: Machine> World<M> {
 
     /// A node that is down, with the records it will start from.
     pub fn add(&mut self, id: NodeId, records: Records, drift: i64) {
+        self.add_on(id, records, M::Disk::default(), drift);
+    }
+
+    /// ... and with its disk.
+    pub fn add_on(&mut self, id: NodeId, records: Records, disk: M::Disk, drift: i64) {
         let offset = self.rng.range(0, 1000 * SEC);
+        let (machine, pending) = (None, VecDeque::new());
         self.nodes.insert(id, Slot {
-            machine: None, boot: 0, records, pending: VecDeque::new(), flushed: 0, drift, offset, wake: None, paused: 0,
+            machine, disk, boot: 0, records, pending, flushed: 0, drift, offset, wake: None, paused: 0,
         });
     }
 
@@ -215,6 +228,11 @@ impl<M: Machine> World<M> {
 
     pub fn machine(&self, id: NodeId) -> Option<&M> {
         self.nodes[&id].machine.as_ref()
+    }
+
+    /// What a node that is down has left.
+    pub fn disk(&self, id: NodeId) -> &M::Disk {
+        &self.nodes[&id].disk
     }
 
     /// The nodes that are up.
@@ -363,7 +381,7 @@ impl<M: Machine> World<M> {
         let s = self.nodes.get_mut(&id).expect("the node");
         s.boot += 1;
         s.flushed = 0;
-        s.machine = Some(M::start(id, seed, now, &s.records));
+        s.machine = Some(M::start(id, seed, now, &s.records, std::mem::take(&mut s.disk)));
         self.note(|| format!("{} starts", id.0));
         self.collect(id);
     }
@@ -371,9 +389,8 @@ impl<M: Machine> World<M> {
     pub fn crash(&mut self, id: NodeId) {
         let keep = self.rng.below(self.nodes[&id].pending.len() as u64 + 1) as usize;
         let s = self.nodes.get_mut(&id).expect("the node");
-        if s.machine.take().is_none() {
-            return;
-        }
+        let Some(machine) = s.machine.take() else { return };
+        s.disk = machine.crash(&mut self.rng);
         s.boot += 1;
         s.wake = None;
         let lost = s.pending.len() - keep;

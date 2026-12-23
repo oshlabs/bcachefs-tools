@@ -66,13 +66,17 @@ impl Node {
 const ELECTION: Duration = Duration::from_millis(400);
 
 impl Machine for Node {
-    fn start(id: NodeId, seed: u64, now: Instant, records: &Records) -> Self {
+    type Disk = ();
+
+    fn start(id: NodeId, seed: u64, now: Instant, records: &Records, _: ()) -> Self {
         let ms = Duration::from_millis;
         let cfg = Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
         let a = Authority::new(cfg, seed, now, records).expect("records that the authority wrote");
         assert_eq!(a.id(), id, "the records are another node's");
         Node { a, io: Io::default(), events: Vec::new(), born: seed }
     }
+
+    fn crash(self, _: &mut Rng) {}
 
     fn message(&mut self, now: Instant, from: NodeId, m: Message) {
         self.a.step(now, from, m, &mut self.io);

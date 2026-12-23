@@ -61,7 +61,9 @@ impl Node {
 }
 
 impl Machine for Node {
-    fn start(id: NodeId, seed: u64, now: Instant, records: &Records) -> Self {
+    type Disk = ();
+
+    fn start(id: NodeId, seed: u64, now: Instant, records: &Records, _: ()) -> Self {
         let (election, heartbeat) = (Duration::from_millis(1000), Duration::from_millis(100));
         let cfg = Config { id, election, heartbeat, retain: 8, batch: 4 };
         Node {
@@ -71,6 +73,8 @@ impl Machine for Node {
             rounds:  BTreeMap::new(),
         }
     }
+
+    fn crash(self, _: &mut Rng) {}
 
     fn message(&mut self, now: Instant, from: NodeId, m: Message) {
         let Message::Raft(m) = m else { return };
