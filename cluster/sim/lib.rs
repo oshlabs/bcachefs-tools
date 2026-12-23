@@ -26,6 +26,7 @@ use bcachefs_cluster_core::time::Instant;
 use bcachefs_cluster_core::wire;
 
 pub mod authority;
+pub mod history;
 pub mod map;
 pub mod operator;
 pub mod raft;

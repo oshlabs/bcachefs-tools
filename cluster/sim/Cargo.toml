@@ -8,4 +8,4 @@ rust-version = "1.89.0"
 path = "lib.rs"
 
 [dependencies]
-bcachefs-cluster-core = { path = "../core" }
+bcachefs-cluster-core = { path = "../core", features = ["model"] }
