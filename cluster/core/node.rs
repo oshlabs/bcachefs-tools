@@ -16,14 +16,14 @@ use core::mem;
 
 use crate::authority::{self, Authority};
 use crate::client;
-use crate::group::{self, Group, Out};
+use crate::group::{self, Group, Out, Want};
 use crate::ids::{Epoch, GroupId, NodeId, PoolId};
 use crate::io::Io;
 use crate::map::{Change, Map, Named};
 use crate::msg::Message;
 use crate::object::{Error, Limits, Op, RequestId};
 use crate::record::RecordKey;
-use crate::store::{Answer, Loaded, Request};
+use crate::store::{Answer, Entry, Loaded, Request};
 use crate::time::Instant;
 use crate::wire::{self, Bytes};
 
@@ -58,11 +58,17 @@ pub struct Node {
 /// A group as the map has it.
 fn config(map: &Map, id: GroupId) -> Option<group::Config> {
     let group = map.groups().get(&id)?;
+    let up = |node: &NodeId| map.nodes()[node].up;
+    let primary = group.released.is_none().then_some(group.named);
+    let kept = |node: &NodeId| group.target.contains_key(node) && up(node);
+    let moves = primary.is_some_and(|named| !group.target.contains_key(&named.node));
     Some(group::Config {
         epoch:    group.epoch,
-        primary:  group.released.is_none().then_some(group.named),
+        primary,
         replicas: group.replicas.iter().map(|(node, r)| (*node, (r.role, map.nodes()[node].incarnation))).collect(),
+        down:     group.replicas.keys().copied().filter(|node| !up(node)).collect(),
         min:      map.pools()[&id.pool].policy.min,
+        leave:    moves && group.in_sync().any(|node| kept(&node)),
     })
 }
 
@@ -108,23 +114,45 @@ impl Node {
     }
 
     /// @call for the replica of @id, if it runs and the node is one that
-    /// the map has; and what comes of it goes to the shell.
-    fn at(&mut self, id: GroupId, io: &mut Io, call: impl FnOnce(&mut Group, Instant, &mut Out)) {
-        let (lease, me) = (self.authority.lease(), self.me());
+    /// the map has.
+    fn at(&mut self, now: Instant, id: GroupId, io: &mut Io, call: impl FnOnce(&mut Group, Instant, &mut Out)) {
+        let lease = self.authority.lease();
         if !self.serves() {
             return;
         }
         let Some(group) = self.groups.get_mut(&id) else { return };
         let mut out = Out::default();
         call(group, lease, &mut out);
-        let epoch = group.config().epoch;
+        self.hand(now, id, out, io);
+    }
+
+    /// What the replica of @id hands back goes to the shell, and what it
+    /// wants of the map to the authority.
+    fn hand(&mut self, now: Instant, id: GroupId, out: Out, io: &mut Io) {
+        let (epoch, incarnation) = (self.groups[&id].config().epoch, self.me().incarnation);
         for (to, body) in out.send {
-            io.send_now(to, Message::Group { group: id, epoch, incarnation: me.incarnation, body });
+            io.send_now(to, Message::Group { group: id, epoch, incarnation, body });
         }
         io.ask.extend(out.ask.into_iter().map(|(asked, request)| (id, asked, request)));
         for (request, result) in out.reply {
             io.reply.push((request.client, Message::Client(client::Message::Reply { id: request, result })));
         }
+        let change = |want| match want {
+            Want::Shrink(node) => Change::Shrink { group: id, epoch, node },
+            Want::Release => Change::Release { group: id, epoch },
+        };
+        let changes: Vec<Change> = out.want.into_iter().map(change).collect();
+        if !changes.is_empty() {
+            self.authority.request(now, changes, io);
+        }
+    }
+
+    /// A replica runs, on what the store holds of it.
+    fn run(&mut self, now: Instant, id: GroupId, config: group::Config, loaded: &Loaded, log: &[Entry], io: &mut Io) {
+        let mut out = Out::default();
+        let group = Group::new(self.cfg.group.clone(), self.me(), config, now, loaded, log, &mut out);
+        self.groups.insert(id, group);
+        self.hand(now, id, out, io);
     }
 
     /// The replicas are made what the map says, when it has changed.
@@ -134,19 +162,18 @@ impl Node {
             return;
         }
         self.told = Some(epoch);
-        let me = self.me();
-        let Node { cfg, authority, held, loading, groups, .. } = self;
+        let me = self.me().node;
+        let Node { authority, held, loading, groups, .. } = self;
         let map = authority.map();
-        let mine = |id: &GroupId| map.groups().get(id).is_some_and(|group| group.replicas.contains_key(&me.node));
+        let mine = |id: &GroupId| map.groups().get(id).is_some_and(|group| group.replicas.contains_key(&me));
         loading.retain(|id, _| mine(id));
         groups.retain(|id, _| mine(id));
-        let mut changed = Vec::new();
+        let (mut changed, mut new) = (Vec::new(), Vec::new());
         for id in map.groups().keys().filter(|id| mine(id)) {
             let config = config(map, *id).expect("a group of the map");
-            if let Some(group) = groups.get_mut(id) {
+            if let Some(group) = groups.get(id) {
                 if *group.config() != config {
-                    group.configure(now, config);
-                    changed.push(*id);
+                    changed.push((*id, config));
                 }
             } else if held.contains(id) {
                 if !loading.contains_key(id) {
@@ -156,12 +183,18 @@ impl Node {
             } else {
                 io.ask.push((*id, OWN, Request::Create { key: map.pools()[&id.pool].key }));
                 held.insert(*id);
-                groups.insert(*id, Group::new(cfg.group.clone(), me, config, now, &NEW, &[]));
+                new.push((*id, config));
             }
         }
-        // What a replica held back for the group as it was may go on
-        for id in changed {
-            self.at(id, io, |group, lease, out| group.tick(now, lease, out));
+        for (id, config) in new {
+            self.run(now, id, config, &NEW, &[], io);
+        }
+        for (id, config) in changed {
+            self.at(now, id, io, |group, lease, out| {
+                group.configure(now, config, out);
+                // What it held back for the group as it was may go on
+                group.tick(now, lease, out);
+            });
         }
     }
 
@@ -174,7 +207,7 @@ impl Node {
         if lapsed && self.authority.holds_lease(now) {
             // What a primary held back for the lease goes on
             for id in self.groups.keys().copied().collect::<Vec<_>>() {
-                self.at(id, io, |group, lease, out| group.tick(now, lease, out));
+                self.at(now, id, io, |group, lease, out| group.tick(now, lease, out));
             }
         }
     }
@@ -185,7 +218,7 @@ impl Node {
                 self.govern(now, io, |authority, io| authority.step(now, from, message, io))
             }
             Message::Group { group, epoch, incarnation, body } => {
-                self.at(group, io, |replica, lease, out| {
+                self.at(now, group, io, |replica, lease, out| {
                     // Of an epoch that this node has yet to learn of, or has
                     // left behind
                     if replica.config().epoch == epoch {
@@ -216,7 +249,7 @@ impl Node {
         } else if named != Some(self.me()) {
             Error::NotPrimary { epoch: map.epoch() }
         } else if let Some(group) = group.filter(|group| self.group(*group).is_some()) {
-            return self.at(group, io, |replica, lease, out| replica.request(now, lease, id, op, out));
+            return self.at(now, group, io, |replica, lease, out| replica.request(now, lease, id, op, out));
         } else {
             Error::Busy
         };
@@ -227,7 +260,7 @@ impl Node {
         self.govern(now, io, |authority, io| authority.tick(now, io));
         let due = |(id, group): (&GroupId, &Group)| group.deadline().is_some_and(|at| at <= now).then_some(*id);
         for id in self.groups.iter().filter_map(due).collect::<Vec<_>>() {
-            self.at(id, io, |group, lease, out| group.tick(now, lease, out));
+            self.at(now, id, io, |group, lease, out| group.tick(now, lease, out));
         }
     }
 
@@ -239,27 +272,25 @@ impl Node {
     /// The store's word that of the appends and truncations asked of it for
     /// @id, the first @count are durable.
     pub fn flushed(&mut self, now: Instant, id: GroupId, count: u64, io: &mut Io) {
-        self.at(id, io, |group, lease, out| group.flushed(now, lease, count, out));
+        self.at(now, id, io, |group, lease, out| group.flushed(now, lease, count, out));
     }
 
     /// What the store answers to the request for @id that went under
     /// @asked.
     pub fn answered(&mut self, now: Instant, id: GroupId, asked: u64, answer: Answer, io: &mut Io) {
         if asked != OWN {
-            return self.at(id, io, |group, lease, out| group.answer(now, lease, asked, answer, out));
+            return self.at(now, id, io, |group, lease, out| group.answer(now, lease, asked, answer, out));
         }
-        let me = self.me();
         match (self.loading.get_mut(&id), answer) {
             (Some(loaded @ None), Answer::Loaded(found)) => {
                 io.ask.push((id, OWN, Request::ReadLog { after: found.base, upto: found.end, payloads: false }));
                 *loaded = Some(found);
             }
-            (Some(Some(loaded)), Answer::Log(log)) => {
+            (Some(Some(_)), Answer::Log(log)) => {
                 let log: Vec<_> = log.into_iter().map(|(entry, _)| entry).collect();
                 let config = config(self.authority.map(), id).expect("a group of the map");
-                let group = Group::new(self.cfg.group.clone(), me, config, now, loaded, &log);
-                self.loading.remove(&id);
-                self.groups.insert(id, group);
+                let loaded = self.loading.remove(&id).flatten().expect("what the store holds of it");
+                self.run(now, id, config, &loaded, &log, io);
             }
             _ => {}
         }
@@ -278,17 +309,18 @@ impl Node {
 mod tests {
     use alloc::collections::VecDeque;
     use alloc::string::String;
+    use alloc::vec;
 
     use super::*;
     use crate::authority::Fault;
     use crate::group::Body;
     use crate::ids::{Incarnation, Uuid};
-    use crate::map::{About, Apart, Kind, Policy, Role, Settings};
+    use crate::map::{About, Apart, Kind, Policy, Role, Settings, StoreState};
     use crate::model::Model;
     use crate::object::{Action, Done, HashKey, Version};
     use crate::raft;
     use crate::record::{Persist, RecordOp};
-    use crate::store::{Entry, Event};
+    use crate::store::{Event, Payload};
     use crate::time::Duration;
 
     const POOL: PoolId = PoolId(1);
@@ -337,7 +369,8 @@ mod tests {
     fn cfg() -> Config {
         let authority =
             authority::Config { election: ms(1000), round: ms(100), retain: 64, batch: 16, retry: ms(300), fills: 2 };
-        let group = group::Tuning { resend: ms(200), idle: ms(20), window: 8, bytes: 1 << 20, queue: 8 };
+        let (resend, idle, slow) = (ms(200), ms(20), ms(5000));
+        let group = group::Tuning { resend, idle, slow, window: 8, bytes: 1 << 20, queue: 8 };
         Config { authority, group, limits: Limits { payload: 16, ..Limits::default() } }
     }
 
@@ -448,7 +481,7 @@ mod tests {
 
         /// Everything that can happen at this moment.
         fn pump(&mut self) {
-            for _ in 0..100_000 {
+            for _ in 0..1000 {
                 let mut any = false;
                 for (key, host) in &mut self.hosts {
                     let Some(node) = host.node.as_mut() else { continue };
@@ -584,8 +617,94 @@ mod tests {
             assert_eq!(config.epoch, b.map(key).groups()[&g(1)].epoch);
             assert_eq!(config.primary, Some(Named { node: n(2), incarnation: Incarnation(1) }));
             assert_eq!(config.replicas, (1..=3).map(|id| (n(id), (Role::InSync, Incarnation(1)))).collect());
-            assert_eq!(config.min, 2);
+            assert_eq!((config.min, &config.down, config.leave), (2, &BTreeSet::new(), false));
         }
+    }
+
+    #[test]
+    fn a_replica_is_told_who_is_down_and_whether_the_group_is_to_go_to_another() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1]);
+        let with = |changes: &[Change]| {
+            let mut map = b.map(1).clone();
+            let results = map.apply(Epoch(map.epoch().0 + 1), changes).results;
+            assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
+            config(&map, g(0)).expect("a group of the map")
+        };
+        let on = |nodes: &[u32]| nodes.iter().map(|id| (n(*id), 1)).collect();
+        let target = |nodes: &[u32]| Change::Target { group: g(0), target: on(nodes) };
+        let down = |node: u32| Change::Down { node: n(node), primaries: BTreeMap::new() };
+        let epoch = b.map(1).groups()[&g(0)].epoch;
+
+        // 5: the target has no place for the primary,
+        assert!(with(&[target(&[2, 3])]).leave && !with(&[target(&[1, 2])]).leave);
+        // and has one for a member that is in sync and up
+        assert!(with(&[target(&[2, 3]), down(2)]).leave && !with(&[target(&[2]), down(2)]).leave);
+        assert!(!with(&[target(&[2]), Change::Shrink { group: g(0), epoch, node: n(2) }]).leave);
+        // A group that nobody leads has nobody to let it go
+        assert!(!with(&[target(&[2, 3]), Change::Release { group: g(0), epoch }]).leave);
+
+        let config = with(&[down(2), down(3)]);
+        assert_eq!((config.down, config.replicas.len()), ([n(2), n(3)].into(), 3));
+    }
+
+    #[test]
+    fn a_member_that_is_down_is_taken_out_on_the_word_of_the_primary() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1, 1]);
+        let written = b.written(0, 1);
+        b.crash(3);
+        b.ask(1, 1, put(&name(0), "x"));
+        assert_eq!(b.told(), []);
+
+        // 3.5: the authority is asked, and with its answer the entry is
+        // committed by those that are left
+        b.run(8000);
+        for index in 0..2 {
+            let group = &b.map(1).groups()[&g(index)];
+            assert_eq!((group.replicas[&n(3)].role, group.primary()), (Role::Learner, Some(n(1))));
+        }
+        assert_eq!(b.told(), [(1, reply(1, written))]);
+        assert_eq!((b.log(1, 0), b.log(2, 0).0), ((vec![1], 1), vec![1]));
+    }
+
+    #[test]
+    fn a_node_that_is_given_a_group_commits_the_entries_that_its_store_holds() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1]);
+        b.ask(1, 1, put("a", "x"));
+        b.told();
+        // An entry that the others have made durable, and the primary has not
+        b.hosts.get_mut(&1).unwrap().stuck = true;
+        b.ask(1, 2, put("a", "y"));
+        let written = b.written(0, 2);
+        assert_eq!((b.told(), b.log(2, 0), b.log(3, 0)), (vec![], (vec![1, 2], 1), (vec![1, 2], 1)));
+        b.crash(1);
+        b.run(10_000);
+
+        // G8: the node that the group goes to asks its store for the entry,
+        // and commits it with the member that is left
+        let heir = b.map(2).groups()[&g(0)].primary().expect("a primary").0;
+        assert_eq!(b.told(), [(heir, reply(2, written))]);
+        assert_eq!((b.log(2, 0), b.log(3, 0)), ((vec![1, 2], 2), (vec![1, 2], 2)));
+    }
+
+    #[test]
+    fn a_primary_lets_go_of_a_group_that_is_to_leave_its_node() {
+        let mut b = Bench::new(4);
+        let replicas: BTreeMap<NodeId, u8> = (1..=3).map(|id| (n(id), 1)).collect();
+        let policy = Policy { copies: 3, min: 2, apart: Apart::Host };
+        b.change(Change::CreatePool { name: "data".into(), key: KEY, policy, groups: vec![(replicas, n(1))] });
+        b.ask(1, 1, put("a", "x"));
+        b.told();
+
+        // 5, P2: the group goes to a member that stays, which serves it
+        b.change(Change::State { node: n(1), state: StoreState::Draining });
+        b.run(3000);
+        let next = b.map(1).groups()[&g(0)].primary().expect("a primary");
+        assert!(next == n(2) || next == n(3), "{next:?} leads");
+        b.ask(next.0, 2, put("a", "y"));
+        assert_eq!(b.told(), [(next.0, reply(2, b.written(0, 2)))]);
     }
 
     #[test]
@@ -718,6 +837,31 @@ mod tests {
         b.ask(1, 2, put("a", "y"));
         assert_eq!(b.told(), [(1, reply(2, b.written(0, 2)))]);
         assert_eq!(b.log(1, 0), (vec![1, 2], 2));
+    }
+
+    #[test]
+    fn a_primary_that_starts_again_commits_the_entries_that_its_store_holds() {
+        let mut b = Bench::new(1);
+        b.pool(1, &[1]);
+        b.ask(1, 1, put("a", "x"));
+        b.told();
+        // An entry that was durable when the node stopped, and not committed
+        let epoch = b.map(1).groups()[&g(0)].epoch;
+        let entry = Entry { epoch, request: rid(2), name: bytes("a"), action: Action::Put };
+        let store = &mut b.hosts.get_mut(&1).unwrap().store;
+        store.request(g(0), Request::Append { entries: vec![(entry, Payload::Inline(bytes("y")))] });
+        store.flush(store.asked());
+        b.crash(1);
+        b.start(1);
+        b.run(6000);
+
+        // G8: its store is asked for it, and with it committed the node
+        // serves the group
+        let written = reply(2, Ok(Done::Written { version: Version { epoch, seq: 2 } }));
+        assert_eq!((b.log(1, 0), b.told()), ((vec![1, 2], 2), vec![(1, written)]));
+        b.ask(1, 3, Op::Read { name: bytes("a"), at: 0, len: 9 });
+        let blob = Some((bytes("y"), 1, Version { epoch, seq: 2 }));
+        assert_eq!(b.told(), [(1, reply(3, Ok(Done::Read { blob })))]);
     }
 
     #[test]

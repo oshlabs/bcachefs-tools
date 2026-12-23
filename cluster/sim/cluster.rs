@@ -62,7 +62,8 @@ fn config() -> node::Config {
     let ms = Duration::from_millis;
     let authority =
         authority::Config { election: ms(400), round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
-    let group = Tuning { resend: ms(150), idle: ms(20), window: 4, bytes: 3 * PAYLOAD as usize, queue: 4 };
+    let (resend, idle, slow) = (ms(150), ms(20), ms(5000));
+    let group = Tuning { resend, idle, slow, window: 4, bytes: 3 * PAYLOAD as usize, queue: 4 };
     node::Config { authority, group, limits: limits() }
 }
 
