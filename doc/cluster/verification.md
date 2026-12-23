@@ -100,25 +100,51 @@ seed that fails.
   serves nothing while the other is away. Each has passed 50 000 seeds. In
   the second the store is lost while nothing else is wrong: two copies are
   for one fault at a time (protocol.md, 3.5).
+  The cores of a group, of a node and of a client run under it too
+  (`cluster.rs`): one to three stores, each a node on a store in memory
+  of its own, with a pool of two groups and three clients. The clients
+  write, delete and read blobs and maps while messages are late, lost and
+  repeated, and while nodes and clients crash and start again; a crash
+  leaves a store what it had flushed and a part of the rest. After every
+  event, what a primary has committed has to be durable on every member
+  of the in-sync set, with its bytes (I12); no replica may have applied
+  more, or hold another entry in its place (I3, I4); and only the node
+  that the map names may lead a group (I1). When the faults end, every
+  operation has to come to its outcome and the replicas to hold the same
+  objects (I8), and the history is checked (`history.rs`). The logs are
+  the order of the writes, so no order is searched for: every entry was
+  asked for, once (I6); a write was answered after its entry was
+  committed (G6); and a read was told its object as the entries left it
+  at some point between its being asked and its being answered (I5).
+  200 000 seeds have passed so. The configuration of a group does not
+  change here yet: the nodes that crash lead no group, none is away for
+  long enough to be marked down, and no lease runs out.
 - **Flaws.** As for the specification, a run that passes proves little if
   it could not fail. So the code of a core is changed into code that
   breaks a rule, and a unit test has to fail. A tool, cargo-mutants, makes
-  the changes that need no knowledge of the code, some nine hundred of
-  them: one operator for another, the body of a function for a value. What
-  it does not cover is written out in tables, each rule with the edit that
-  breaks it, mostly a statement taken out, a value in the place of another
-  or half of a condition. Those are about 200, most of them the authority's and
-  the map's. The unit tests catch every rule of the tables and every
-  change of the tool, but for a few of the tool's that break no rule and
-  are listed with the reason. Both are in `cluster/rules`, which says how
-  they are run, and both are run when a phase ends. The simulators are run
-  against the tables too, which shows what they can see: within five
-  thousand seeds they noticed more than half of the rules, and the map's
-  most. The authority's does not see stores that are copied or records
-  that are damaged, which it does not make; rules that only cost time; or
-  a wrong choice of voters or of targets, where it asks the code which
-  choice is right. The scenarios see some of those choices, since they say
-  where the copies and the votes are to be.
+  the changes that need no knowledge of the code, some fourteen hundred
+  of them: one operator for another, the body of a function for a value.
+  What it does not cover is written out in tables, each rule with the edit
+  that breaks it, mostly a statement taken out, a value in the place of
+  another or half of a condition. Those are about 300, most of them the
+  authority's, the map's and the group's. The unit tests catch every rule
+  of the tables and every change of the tool, but for a few of the tool's
+  that break no rule and are listed with the reason. Both are in
+  `cluster/rules`, which says how they are run, and both are run when a
+  phase ends. The simulators are run against the tables too, which shows
+  what they can see. Those of phase 1 noticed more than half of the rules
+  of their cores within five thousand seeds, and the map's most. The
+  authority's does not see stores that are copied or records that are
+  damaged, which it does not make; rules that only cost time; or a wrong
+  choice of voters or of targets, where it asks the code which choice is
+  right. The scenarios see some of those choices, since they say where
+  the copies and the votes are to be. The simulator of the cluster notices
+  27 of the 63 rules of the group, the node and the client. The others
+  are rules for a configuration that changes, for a learner or for a
+  lease that has run out, none of which it makes yet, or they only cost
+  time. Of the rules of the store in memory it notices those of flush and
+  crash, 5 of 36: the rest are for learners, and what a store answers is
+  held against a store of the same code.
 
 ## 3. The store
 
