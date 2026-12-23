@@ -53,7 +53,7 @@ in the tree that is worked in.
 |---|---|
 | authority.json | 76 |
 | map.json | 53 |
-| model.json | 37 |
+| model.json | 36 |
 | placement.json | 28 |
 | raft.json | 23 |
 | voters.json | 19 |

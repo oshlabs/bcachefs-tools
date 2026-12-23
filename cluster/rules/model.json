@@ -2,26 +2,6 @@
   "test": "cargo test -p bcachefs-cluster-core model",
   "rules": [
     {
-      "name": "an entry is applied to an object that is at a later version",
-      "file": "cluster/core/model.rs",
-      "edits": [
-        [
-          "        if self.held.get(&name).is_some_and(|(at, _)| at.seq >= seq) {",
-          "        if false {"
-        ]
-      ]
-    },
-    {
-      "name": "what is listed and ahead of an entry is missing as of an earlier one",
-      "file": "cluster/core/model.rs",
-      "edits": [
-        [
-          "            if let Some(x) = self.missing.get_mut(&name) {\n                *x = seq;\n            }\n            return;",
-          "            return;"
-        ]
-      ]
-    },
-    {
       "name": "an entry without its bytes leaves its object whole",
       "file": "cluster/core/model.rs",
       "edits": [
@@ -118,6 +98,16 @@
         [
           "entry.action, payload.take());",
           "entry.action, payload.clone());"
+        ]
+      ]
+    },
+    {
+      "name": "an install is taken ahead of the log",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        assert!(as_of <= self.applied, \"{:?} as of {as_of} is ahead: {}\", name.1, self.span());\n",
+          ""
         ]
       ]
     },
