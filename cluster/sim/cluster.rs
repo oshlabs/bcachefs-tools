@@ -133,9 +133,10 @@ impl Default for Disk {
     }
 }
 
-/// A store that holds the records which @ops make, and nothing else.
-fn disk(ops: Vec<RecordOp>, tries: u32) -> Disk {
-    let mut store = Model::default();
+/// A store of @disks disks that holds the records which @ops make, and
+/// nothing else.
+fn disk(ops: Vec<RecordOp>, tries: u32, disks: u8) -> Disk {
+    let mut store = Model::new(disks);
     store.persist(Persist { seq: 0, ops });
     store.flush(1);
     store.events();
@@ -416,9 +417,11 @@ pub struct Outcome {
     pub trims:      usize,
     pub backfilled: usize,
     /// How often a store was given a replica of a group that it had none
-    /// of, and how often one dropped a replica.
+    /// of, how often one dropped a replica, and how often one came to keep
+    /// more local copies of a group.
     pub added:      usize,
     pub dropped:    usize,
+    pub raised:     usize,
     pub asked:      usize,
     /// Committed entries, and the writes and reads that were answered.
     pub entries:    usize,
@@ -450,6 +453,7 @@ impl std::ops::AddAssign for Outcome {
         self.backfilled += o.backfilled;
         self.added += o.added;
         self.dropped += o.dropped;
+        self.raised += o.raised;
         self.asked += o.asked;
         self.entries += o.entries;
         self.written += o.written;
@@ -509,9 +513,10 @@ fn led(w: &World<Party>) -> bool {
 }
 
 struct Seen {
-    primary:  Option<NodeId>,
-    in_sync:  Vec<NodeId>,
-    replicas: usize,
+    primary: Option<NodeId>,
+    in_sync: Vec<NodeId>,
+    /// The local copies of each replica.
+    copies:  BTreeMap<NodeId, u8>,
 }
 
 /// What the entries that a group has committed make.
@@ -611,6 +616,8 @@ impl Checker {
                 assert!(lacks.is_empty(), "4.1: {member:?} is in sync in {group:?}, and is missing {lacks:?}");
                 let Answer::Loaded(loaded) = store.read(group, Request::Load) else { panic!("no replica") };
                 assert!(loaded.cursor.is_none(), "I14: {member:?} is in sync in {group:?}, and is being backfilled");
+                let (has, keeps) = (seen.copies[member], store.copies(group));
+                assert!(keeps >= has, "5: the map has {has} copies of {group:?} on {member:?}, which keeps {keeps}");
             }
         }
     }
@@ -627,7 +634,8 @@ impl Checker {
             } else {
                 let (in_sync, min) = (g.in_sync().collect::<Vec<_>>(), map.pools()[&group.pool].policy.min as usize);
                 assert!(in_sync.len() >= min, "I16: {group:?} has {in_sync:?} in sync, and its pool asks for {min}");
-                seen.insert(g.epoch, Seen { primary: g.primary(), in_sync, replicas: g.replicas.len() });
+                let copies = g.replicas.iter().map(|(node, r)| (*node, r.copies)).collect();
+                seen.insert(g.epoch, Seen { primary: g.primary(), in_sync, copies });
             }
         }
     }
@@ -899,8 +907,14 @@ fn about(number: u32) -> About {
         rack: format!("rack{number}"),
         addrs: Vec::new(),
         capacity: 1 << 40,
-        max_copies: 1,
+        max_copies: disks(number),
     }
+}
+
+/// How many disks the store of node @number has: the first and the third
+/// two, so that either keeps both copies of a pool of two by itself.
+fn disks(number: u32) -> u8 {
+    1 + (number % 2) as u8
 }
 
 /// The node @number starts, on what @via gives it, if the map of @via has
@@ -910,7 +924,7 @@ fn admit(w: &mut World<Party>, via: NodeId, number: u32, patient: u32, drift: i6
     let id = authority.map().node_of(uuid(number))?;
     let (snap, map) = authority.snapshot();
     let ops = Authority::joined(uuid(number), &snap, &map).expect("a member's snapshot, with the node that joins");
-    w.add_on(id, Records::new(), disk(ops, patient), drift);
+    w.add_on(id, Records::new(), disk(ops, patient, disks(number)), drift);
     w.start(id);
     Some(id)
 }
@@ -952,7 +966,7 @@ impl Cluster {
         let patient = tries.into_iter().max().expect("clients");
         let first = NodeId(1);
         let ops = Authority::bootstrap(Uuid([0xc1; 16]), seed, settings(), uuid(1), about(1));
-        w.add_on(first, Records::new(), disk(ops.expect("settings for leases"), patient), drift());
+        w.add_on(first, Records::new(), disk(ops.expect("settings for leases"), patient, disks(1)), drift());
         w.start(first);
         wait(&mut w, &mut check, "the first node has no lease", |w, _| {
             host(w, first).node.authority().holds_lease(w.local(first))
@@ -1045,13 +1059,16 @@ impl Cluster {
         panic!("{id:?} is not out of the map after a minute: {:?}", newest(&self.w).nodes()[&id]);
     }
 
-    /// Every group has @copies replicas, all in sync, and no store keeps
-    /// two more than another.
-    fn spread(&self, copies: usize) {
+    /// Every group has @replicas replicas, all in sync, with the copies
+    /// that its pool wants between them, and no store keeps two more than
+    /// another.
+    fn spread(&self, replicas: usize) {
         let map = newest(&self.w);
         let mut kept: BTreeMap<NodeId, usize> = self.hosts.iter().map(|id| (*id, 0)).collect();
         for (id, g) in map.groups() {
-            assert!(g.placed() && g.replicas.len() == copies, "{id:?} is not as {copies} copies would have it: {g:?}");
+            let copies = map.pools()[&id.pool].policy.copies as u32;
+            let whole = g.placed() && g.replicas.len() == replicas && g.copies(map.nodes()) == copies;
+            assert!(whole, "{id:?} is not {copies} copies on {replicas} stores: {g:?}");
             g.replicas.keys().for_each(|node| *kept.get_mut(node).expect("a store that runs") += 1);
         }
         let even = kept.values().max().zip(kept.values().min()).is_some_and(|(most, least)| most - least <= 1);
@@ -1115,10 +1132,13 @@ impl Cluster {
 
         let Cluster { mut w, mut check, hosts, .. } = self;
         wait(&mut w, &mut check, "a replica is not in sync", |w, _| whole(w));
-        wait(&mut w, &mut check, "a store holds other replicas than the map gives it", |w, _| {
+        wait(&mut w, &mut check, "a store holds other replicas than the map gives it, or in other copies", |w, _| {
             let map = newest(w);
-            let given = |id: NodeId| map.groups().iter().filter(move |(_, g)| g.replicas.contains_key(&id));
-            hosts.iter().all(|id| store(w, *id).groups().eq(given(*id).map(|(group, _)| *group)))
+            hosts.iter().all(|id| {
+                let given = map.groups().iter().filter_map(|(group, g)| Some((*group, g.replicas.get(id)?.copies)));
+                let store = store(w, *id);
+                store.groups().map(|group| (group, store.copies(group))).eq(given)
+            })
         });
         wait(&mut w, &mut check, "the members in sync are not level", |w, check| check.level(w));
         check.settled(&w);
@@ -1133,8 +1153,12 @@ impl Cluster {
             let sizes: Vec<usize> = epochs.values().map(|seen| seen.in_sync.len()).collect();
             out.shrunk += sizes.windows(2).filter(|pair| pair[1] < pair[0]).count();
             out.promoted += sizes.windows(2).filter(|pair| pair[1] > pair[0]).count();
-            let replicas: Vec<usize> = epochs.values().map(|seen| seen.replicas).collect();
-            out.added += replicas.windows(2).filter(|pair| pair[1] > pair[0]).count();
+            let replicas: Vec<&BTreeMap<NodeId, u8>> = epochs.values().map(|seen| &seen.copies).collect();
+            out.added += replicas.windows(2).filter(|pair| pair[1].len() > pair[0].len()).count();
+            let more = |pair: &&[&BTreeMap<NodeId, u8>]| {
+                pair[1].iter().any(|(node, copies)| pair[0].get(node).is_some_and(|was| was < copies))
+            };
+            out.raised += replicas.windows(2).filter(more).count();
         }
         out.asked = asked.len();
         out.entries = check.history.logs.values().map(Vec::len).sum();
@@ -1314,17 +1338,15 @@ pub fn refill(seed: u64) -> Outcome {
 }
 
 /// One run: a pool on one store, under load. A second store and a third
-/// join, and the third leaves again: after each step every group has its
-/// copies where placement has them, in sync, and no store keeps two more
-/// than another (doc/cluster/architecture.md, Placement). A pool of one
-/// copy then has the second store leave as well. One of two copies cannot:
-/// a store that drains keeps what has nowhere else to go, and lowering
-/// what the pool wants is not there yet.
+/// join, and they leave again: after each step every group has its copies
+/// where placement has them, in sync, and no store keeps two more than
+/// another (doc/cluster/architecture.md, Placement). The first store has
+/// two disks: while it is alone it keeps both copies of a pool of two.
 pub fn resize(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
     let copies = rng.range(1, 2) as usize;
     let mut c = Cluster::new(&mut rng, seed, 1, false, (copies as u8, 1), TRIES);
-    c.load(&mut rng, SEC);
+    c.load_until(&mut rng, "the store does not keep the copies of its pool", placed);
     c.spread(1);
     c.grow(&mut rng);
     c.spread(copies);
@@ -1332,12 +1354,12 @@ pub fn resize(seed: u64) -> Outcome {
     c.spread(copies);
     c.leave(&mut rng, NodeId(3));
     c.spread(copies);
-    if copies == 1 {
-        c.leave(&mut rng, NodeId(2));
-        c.spread(1);
-    }
+    c.leave(&mut rng, NodeId(2));
+    c.spread(1);
     let out = c.quiet(&mut rng);
     assert!(out.added >= 2 && out.dropped >= 2, "{} replicas were added, and {} dropped", out.added, out.dropped);
+    // Of either group, when the pool is made and when the second store goes
+    assert!(copies == 1 || out.raised >= 4, "a store came to keep more copies {} times", out.raised);
     out
 }
 
