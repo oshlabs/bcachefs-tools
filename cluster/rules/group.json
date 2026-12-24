@@ -635,8 +635,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        whole && self.answered() >= self.unsettled",
-          "        whole"
+          "        whole && self.answered() >= self.unsettled.min(self.matched)\n",
+          "        whole\n"
         ]
       ]
     },
@@ -1207,7 +1207,7 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                if (begins..=self.end).contains(&base) && self.epoch_at(base) == epoch {\n                    // G11: it holds that entry, and is sent what follows\n                    self.matched = self.matched.max(base);\n                    self.acknowledge(out);\n                } else if base > begins && self.commit <= base {",
+          "                if (begins..=self.end).contains(&base) && self.epoch_at(base) == epoch {\n                    // G11: it holds that entry, and is sent what follows. Of\n                    // one that is not durable yet the store has to say so\n                    // first: told now, the primary would offer it once more\n                    self.matched = self.matched.max(base);\n                    if self.durable >= base {\n                        self.acknowledge(out);\n                    }\n                } else if base > begins && self.commit <= base {",
           "                if base > begins && self.commit <= base {"
         ]
       ]
@@ -1473,6 +1473,36 @@
         [
           "        self.listed.iter().any(|object| !self.fetches.contains_key(object))",
           "        !self.listed.is_empty()"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that holds entries which it has not compared is not complete before it has applied them",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        whole && self.answered() >= self.unsettled.min(self.matched)\n",
+          "        whole && self.answered() >= self.unsettled\n"
+        ]
+      ]
+    },
+    {
+      "name": "a learner whose node the map has up again is not asked whether it is complete",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                } else if back(node) {\n                    peer.resend = Some(now);\n                }\n",
+          "                }\n"
+        ]
+      ]
+    },
+    {
+      "name": "a learner whose new log is not durable yet answers an offer that comes again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    if self.durable >= base {\n                        self.acknowledge(out);\n                    }\n",
+          "                    self.acknowledge(out);\n"
         ]
       ]
     }

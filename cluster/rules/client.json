@@ -117,8 +117,8 @@
       "file": "cluster/core/client.rs",
       "edits": [
         [
-          "        let Some(to) = from.or(any) else { return };",
-          "        let Some(to) = any.or(from) else { return };"
+          "        let Some(to) = from.or(next.copied()) else { return };",
+          "        let Some(to) = next.copied().or(from) else { return };"
         ]
       ]
     },
@@ -129,6 +129,16 @@
         [
           "        if pending.tries == self.cfg.tries || now >= pending.until {",
           "        if pending.tries == self.cfg.tries {"
+        ]
+      ]
+    },
+    {
+      "name": "a client asks the one node for a map again and again",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "        if from.is_none() {\n            self.turn = self.turn.wrapping_add(1);\n        }\n",
+          ""
         ]
       ]
     }

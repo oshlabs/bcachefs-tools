@@ -52,8 +52,8 @@ in the tree that is worked in.
 | Table | Rules |
 |---|---|
 | authority.json | 76 |
-| client.json | 13 |
-| group.json | 145 |
+| client.json | 14 |
+| group.json | 148 |
 | map.json | 63 |
 | model.json | 38 |
 | node.json | 38 |
