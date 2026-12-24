@@ -140,6 +140,7 @@ impl Node {
         }
         let change = |want| match want {
             Want::Shrink(node) => Change::Shrink { group: id, epoch, node },
+            Want::Promote(node) => Change::Promote { group: id, epoch, node },
             Want::Release => Change::Release { group: id, epoch },
         };
         let changes: Vec<Change> = out.want.into_iter().map(change).collect();
@@ -718,6 +719,28 @@ mod tests {
         }
         assert_eq!(b.told(), [(1, reply(1, written))]);
         assert_eq!((b.log(1, 0), b.log(2, 0).0), ((vec![1], 1), vec![1]));
+    }
+
+    #[test]
+    fn a_member_that_was_taken_out_is_in_sync_again_when_it_holds_what_the_others_do() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1]);
+        b.crash(3);
+        let names = ["a", "b", "c"];
+        (1..).zip(names).for_each(|(number, name)| b.ask(1, number, put(name, "x")));
+        b.run(8000);
+        assert_eq!((b.map(1).groups()[&g(0)].replicas[&n(3)].role, b.told().len()), (Role::Learner, 3));
+
+        // 4.3, 3.5: it is sent the entries that it missed, asks for their
+        // objects, and is promoted on the word of the primary
+        b.start(3);
+        b.run(8000);
+        assert_eq!(b.map(1).groups()[&g(0)].replicas[&n(3)].role, Role::InSync);
+        let read = |key: u32, name: &str| {
+            b.hosts[&key].store.read(g(0), Request::Read { name: bytes(name), at: 0, len: 9 })
+        };
+        names.iter().for_each(|name| assert_eq!(read(3, name), read(1, name)));
+        assert_eq!(b.log(3, 0), b.log(1, 0));
     }
 
     #[test]

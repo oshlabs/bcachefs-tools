@@ -390,11 +390,13 @@ impl Model {
             *counted += 1;
             *counted
         });
+        let told = self.events.len();
         let answer = self.now.change(group, request.clone(), &mut self.events);
         // A replica says that it is whole, or done with its backfill, only
         // of what a crash cannot take back. And one that is dropped is not
         // there to be told of: the next of its group counts from nothing.
-        let durably = answer == Answer::Installed(true) || matches!(request, Request::Scanned { .. } | Request::Drop);
+        let whole = matches!(request, Request::Apply { .. } | Request::Install { .. }) && self.events.len() > told;
+        let durably = whole || matches!(request, Request::Scanned { .. } | Request::Drop);
         let dropped = request == Request::Drop;
         self.asked.push_back(Asked::Change(group, request, counted));
         if durably {
@@ -578,6 +580,11 @@ mod tests {
         fn events(&mut self) -> Vec<Event> {
             self.0.events()
         }
+
+        /// What the store has said of objects.
+        fn told(&mut self) -> Vec<Event> {
+            self.events().into_iter().filter(|event| matches!(event, Event::Whole(..))).collect()
+        }
     }
 
     fn has(data: &str, seq: u64) -> Found<(Bytes, Version)> {
@@ -734,7 +741,7 @@ mod tests {
         // It is gone when that is answered, and nothing more is told of it
         b.0.request(H, put(Payload::Absent));
         b.0.request(H, Request::Apply { upto: 2 });
-        assert_eq!(b.events(), [Event::Whole(H, blob("a"), false)]);
+        assert_eq!(b.events(), [Event::Whole(H, blob("a"), false), Event::Flushed(H, 2)]);
         b.0.request(H, Request::Differs { object: blob("b") });
         b.0.request(H, Request::Drop);
         assert_eq!((b.0.groups().collect::<Vec<_>>(), b.0.asked(), b.events()), (vec![G], 0, vec![]));
@@ -778,7 +785,7 @@ mod tests {
         b.run("b", Action::Write { at: 0 }, None);
         b.run("m", Action::Batch, None);
         let lost = [blob("a"), blob("b"), map("m")];
-        assert_eq!(b.events(), lost.clone().map(|object| Event::Whole(G, object, false)));
+        assert_eq!(b.told(), lost.clone().map(|object| Event::Whole(G, object, false)));
         let mut listed = b.missing();
         listed.sort();
         assert_eq!(listed, lost);
@@ -804,7 +811,7 @@ mod tests {
         let mut b = Bench::new();
         b.put("a", "aaaa");
         let x = b.run("a", Action::Write { at: 0 }, None);
-        assert_eq!(b.events(), [Event::Whole(G, blob("a"), false)]);
+        assert_eq!(b.told(), [Event::Whole(G, blob("a"), false)]);
 
         // A write changes nothing, and is the last entry that the blob did not get
         b.run("a", Action::Write { at: 0 }, Some(bytes("bb")));
@@ -813,11 +820,11 @@ mod tests {
         assert!(!b.install("a", x, Content::Blob(Some((v(2), bytes("as of 2"))))));
 
         b.put("a", "new");
-        assert_eq!((b.events(), b.read("a")), (vec![Event::Whole(G, blob("a"), true)], has("new", 4)));
+        assert_eq!((b.told(), b.read("a")), (vec![Event::Whole(G, blob("a"), true)], has("new", 4)));
 
         b.run("a", Action::Write { at: 0 }, None);
         b.run("a", DELETE, None);
-        assert_eq!(b.events(), [Event::Whole(G, blob("a"), false), Event::Whole(G, blob("a"), true)]);
+        assert_eq!(b.told(), [Event::Whole(G, blob("a"), false), Event::Whole(G, blob("a"), true)]);
         assert_eq!((b.read("a"), b.missing()), (Ok(None), vec![]));
     }
 
@@ -827,7 +834,7 @@ mod tests {
         b.run("m", Action::Batch, Some(batch(&[("a", Some("1")), ("b", Some("2"))])));
         let x = b.run("m", Action::Batch, None);
         b.run("m", Action::Batch, Some(batch(&[("b", None), ("c", Some("3"))])));
-        assert_eq!(b.events(), [Event::Whole(G, map("m"), false)]);
+        assert_eq!(b.told(), [Event::Whole(G, map("m"), false)]);
         assert_eq!(b.group().held[&b.group().name(map("m"))], (v(3), Data::Map(keys(&[("a", 1, "1"), ("c", 3, "3")]))));
         assert_eq!(b.missing(), [map("m")]);
 
@@ -916,7 +923,7 @@ mod tests {
         b.run("b", Action::Write { at: 0 }, Some(bytes("new")));
         b.run("c", DELETE, None);
         b.run("m", Action::Batch, Some(batch(&[("k2", Some("new"))])));
-        assert_eq!(b.events(), [Event::Whole(G, blob("b"), false), Event::Whole(G, map("m"), false)]);
+        assert_eq!(b.told(), [Event::Whole(G, blob("b"), false), Event::Whole(G, map("m"), false)]);
         let held = |b: &Bench, object: ObjectId| b.group().held.get(&b.group().name(object)).cloned();
         assert_eq!(held(&b, blob("a")), Some((v(11), Data::Blob(bytes("new")))));
         assert_eq!(held(&b, blob("b")), Some((v(2), Data::Blob(bytes("old")))));
@@ -1037,7 +1044,8 @@ mod tests {
 
         // A crash takes what was to tell, and the count is of what the group
         // was asked for since the node started
-        b.run("b", Action::Put, None);
+        b.append("b", Action::Put, None);
+        b.ask(Request::Differs { object: blob("b") });
         b.0.crash();
         assert_eq!((b.group().end(), b.0.records().len(), b.events()), (2, 2, vec![]));
         b.append("a", Action::Put, Some(bytes("4")));
@@ -1066,15 +1074,23 @@ mod tests {
     }
 
     #[test]
-    fn an_install_and_a_move_of_the_cursor_are_durable_when_they_are_answered() {
+    fn what_tells_a_replica_that_it_is_whole_is_durable_when_it_is_answered() {
         let mut b = Bench::new();
-        b.run("a", Action::Put, None);
+        b.put("w", "whole");
         assert_eq!(b.0.asked(), 3);
-        assert!(b.install("a", 1, Content::Blob(Some((v(1), bytes("theirs"))))));
-        assert_eq!((b.0.asked(), b.events().last()), (0, Some(&Event::Flushed(G, 1))));
+        // An apply that leaves an object missing, or makes one whole,
+        b.run("a", Action::Put, None);
+        assert_eq!((b.0.asked(), b.events()), (0, vec![Event::Whole(G, blob("a"), false), Event::Flushed(G, 2)]));
+        b.put("a", "mine");
         b.0.crash();
-        assert_eq!(b.read("a"), has("theirs", 1));
+        assert_eq!((b.read("a"), b.missing()), (has("mine", 3), vec![]));
+        // an install,
+        let lost = b.run("a", Action::Put, None);
+        assert!(b.install("a", lost, Content::Blob(Some((v(lost), bytes("theirs"))))));
+        b.0.crash();
+        assert_eq!(b.read("a"), has("theirs", lost));
 
+        // and a move of the cursor
         b.ask(Request::Restart { base: 5, epoch: Epoch(1) });
         b.ask(Request::Scanned { upto: Some(NameHash(1 << 63)) });
         assert_eq!((b.0.asked(), b.events()), (0, vec![Event::Flushed(G, 1)]));
@@ -1083,7 +1099,7 @@ mod tests {
         assert_eq!((cursor(&mut b), b.group().end(), b.read("a")), (Some(NameHash(1 << 63)), 5, Err(Missing)));
         b.ask(Request::Scanned { upto: None });
         b.0.crash();
-        assert_eq!((cursor(&mut b), b.read("a"), b.read("b")), (None, has("theirs", 1), Ok(None)));
+        assert_eq!((cursor(&mut b), b.read("a"), b.read("b")), (None, has("theirs", lost), Ok(None)));
     }
 
     const H: GroupId = GroupId { pool: PoolId(1), index: 1 };

@@ -481,11 +481,12 @@ The contract:
 3. **Durability.** The store reports in order how many of the appends, tail
    drops and restarts that a replica asked for since the node started are
    durable. An install and a move of the cursor are answered when they are
-   durable: a replica says that it is whole, or done with its backfill,
-   only of what a crash cannot take back. A drop is answered when it is
-   durable, and the store reports nothing of the replica after that: one
-   that is made again in its place counts from nothing. Nothing waits for
-   an apply or a trim to be durable.
+   durable, and so is an apply that leaves an object missing or makes one
+   whole: a replica says that it is whole, or done with its backfill, only
+   of what a crash cannot take back. A drop is answered when it is durable,
+   and the store reports nothing of the replica after that: one that is
+   made again in its place counts from nothing. Nothing waits for another
+   apply, or for a trim, to be durable.
 4. **A crash** keeps the changes up to some point of their order, and at
    least those reported durable. Staged data that no durable entry names
    is gone.

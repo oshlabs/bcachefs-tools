@@ -12,8 +12,8 @@
 //!
 //! The rules are those of protocol.md, as cluster/spec/group.qnt checked
 //! them. A replica that is behind is sent the log from where it joins the
-//! primary's, and asks the primary for what its entries leave missing
-//! (4.3). No learner is promoted yet.
+//! primary's, asks the primary for what its entries leave missing (4.3),
+//! and is promoted when it holds every object (4.1).
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
@@ -35,8 +35,9 @@ pub enum Body {
     /// each with the bytes of its write; and the primary's commit point.
     Append { prev: u64, prev_epoch: Epoch, entries: Vec<(Entry, Option<Bytes>)>, commit: u64 },
     /// How far the replica's log is durable and equal to the primary's (G3),
-    /// and the commit point that it knows.
-    Ack { end: u64, commit: u64 },
+    /// the commit point that it knows, and whether it is complete as that
+    /// log leaves it (4.1).
+    Ack { end: u64, commit: u64, complete: bool },
     /// The answer to an append that the replica cannot take (4.3): where its
     /// log ends, as far as it is durable, and where each run of entries of
     /// one epoch begins in it. The first is the entry that it begins after.
@@ -51,7 +52,7 @@ pub enum Body {
 
 wire_sum!(Body {
     Append   = 1 { prev, prev_epoch, entries, commit },
-    Ack      = 2 { end, commit },
+    Ack      = 2 { end, commit, complete },
     Position = 3 { end, runs },
     Fetch    = 4 { object },
     Piece    = 5 { object, piece },
@@ -78,6 +79,11 @@ pub struct Config {
 impl Config {
     fn in_sync(&self, node: &NodeId) -> bool {
         self.replicas.get(node).is_some_and(|(role, _)| *role == Role::InSync)
+    }
+
+    /// A learner that can be promoted: its node is up (3.5).
+    fn learns(&self, node: &NodeId) -> bool {
+        self.replicas.get(node).is_some_and(|(role, _)| *role == Role::Learner) && !self.down.contains(node)
     }
 
     /// The members in sync whose nodes the map has up.
@@ -138,8 +144,10 @@ pub struct Out {
 /// A change of its group that a primary wants of the map (3.5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Want {
-    /// A member out of the in-sync set.
+    /// A member out of the in-sync set,
     Shrink(NodeId),
+    /// or a learner into it.
+    Promote(NodeId),
     Release,
 }
 
@@ -149,6 +157,9 @@ struct Peer {
     acked:   u64,
     /// and the commit point it has said it knows.
     commit:  u64,
+    /// The last entry of which it has said that it is complete as the log
+    /// up to there leaves it (4.1).
+    filled:  Option<u64>,
     /// Until it acknowledges an entry, the last that it is taken to hold as
     /// this log has it: what was committed when the epoch began, which a
     /// member in sync holds (I3), or less, if it has said so (4.3).
@@ -186,9 +197,10 @@ struct Lead {
     reads:   BTreeMap<u64, RequestId>,
     /// and the pieces, each with the replica that asked for it.
     fetches: BTreeMap<u64, (NodeId, ObjectId)>,
-    /// The authority was asked for a change of the group as it is in this
-    /// epoch. Its answer is the next one.
-    wanted:  bool,
+    /// The change of the group, as it is in this epoch, that the authority
+    /// was asked for. Its answer is the next epoch. A learner that it was
+    /// asked to promote counts from then on (3.5).
+    wanted:  Option<Want>,
 }
 
 /// A piece that the replica has asked the primary for (4.3).
@@ -233,6 +245,16 @@ pub struct Group {
     /// of them that the primary is asked for.
     listed:   BTreeSet<ObjectId>,
     fetches:  BTreeMap<ObjectId, Fetch>,
+    /// What the store says of an object is so for good when it has answered
+    /// the apply that was the cause (store.md, the seam). Here are the
+    /// applies that it has yet to answer, by the number each was asked
+    /// under, with the entry that each begins after; and the entry up to
+    /// which it has to have answered for the replica to know what it is
+    /// missing: the last that came without the bytes of its write, which
+    /// leaves its object missing when it is applied, or the last that was
+    /// to be applied when the store spoke of an object.
+    applying:  BTreeMap<u64, u64>,
+    unsettled: u64,
 
     lead:  Option<Lead>,
     asked: u64,
@@ -259,6 +281,10 @@ impl Group {
             applied: loaded.applied,
             listed: missing.iter().cloned().collect(),
             fetches: BTreeMap::new(),
+            applying: BTreeMap::new(),
+            // Which of its entries the store holds without their bytes is
+            // not asked: with all of them applied, it does not matter
+            unsettled: loaded.end,
             lead: None,
             asked: 0,
         };
@@ -299,7 +325,7 @@ impl Group {
             _ => None,
         });
         let Some(lead) = &self.lead else { return asks.min() };
-        let waited = |node: &NodeId| !lead.wanted && self.config.spares(node);
+        let waited = |node: &NodeId| lead.wanted.is_none() && self.config.spares(node);
         let slow = |node: &NodeId, peer: &Peer| peer.slow.filter(|_| waited(node)).map(|(_, at)| at);
         let peers = lead.peers.iter().flat_map(|(node, peer)| [peer.tell, peer.resend, slow(node, peer)]).flatten();
         peers.chain(asks).min()
@@ -327,15 +353,15 @@ impl Group {
         self.fetches.clear();
         self.apply(self.commit, out);
         let slow = (self.end > 0).then_some((self.end, now + self.tuning.slow));
-        let (holds, sent) = (self.commit, self.commit);
-        let peer = Peer { acked: 0, commit: 0, holds, sent, reading: None, tell: None, resend: Some(now), slow };
+        let (holds, sent, resend) = (self.commit, self.commit, Some(now));
+        let peer = Peer { acked: 0, commit: 0, filled: None, holds, sent, reading: None, tell: None, resend, slow };
         let peers = self.config.replicas.keys().filter(|node| **node != self.me.node);
         let mut lead = Lead {
             serving: self.commit == self.end,
             peers: peers.map(|node| (*node, peer.clone())).collect(),
             reads: BTreeMap::new(),
             fetches: BTreeMap::new(),
-            wanted: false,
+            wanted: None,
             ..was
         };
         if !lead.serving && lead.held.is_empty() && lead.loading.is_none() {
@@ -380,7 +406,12 @@ impl Group {
     }
 
     fn push(&mut self, entries: Vec<(Entry, Option<Bytes>)>, out: &mut Out) {
-        entries.iter().for_each(|(entry, _)| self.grow(entry));
+        for (entry, bytes) in &entries {
+            self.grow(entry);
+            if bytes.is_none() && !matches!(entry.action, Action::Delete { .. }) {
+                self.unsettled = self.end;
+            }
+        }
         self.pending.push_back(self.end);
         let payload = |bytes: Option<Bytes>| bytes.map_or(Payload::Absent, Payload::Inline);
         let entries = entries.into_iter().map(|(entry, bytes)| (entry, payload(bytes))).collect();
@@ -398,6 +429,7 @@ impl Group {
         self.pending.push_back(end);
         self.durable = self.durable.min(end);
         self.matched = self.matched.min(end);
+        self.unsettled = self.unsettled.min(end);
         self.ask(store::Request::Truncate { end }, out);
     }
 
@@ -428,13 +460,22 @@ impl Group {
 
     fn apply_to(&mut self, upto: u64, out: &mut Out) {
         if upto > self.applied {
-            self.applied = upto;
-            self.ask(store::Request::Apply { upto }, out);
+            let asked = self.ask(store::Request::Apply { upto }, out);
+            self.applying.insert(asked, mem::replace(&mut self.applied, upto));
         }
+    }
+
+    /// 4.1: whether the replica holds every object as the entries of its
+    /// log leave it, and a crash would leave it so. The store lists none as
+    /// missing and takes no piece, and it has answered as far as it has to.
+    fn complete(&self) -> bool {
+        let answered = self.applying.first_key_value().map_or(self.applied, |(_, after)| *after);
+        self.listed.is_empty() && self.fetches.is_empty() && answered >= self.unsettled
     }
 
     /// The store's word that @object is not whole, or is whole again (4.1).
     pub fn whole(&mut self, now: Instant, object: ObjectId, whole: bool, out: &mut Out) {
+        self.unsettled = self.unsettled.max(self.applied);
         if !whole {
             self.listed.insert(object);
         } else if self.listed.remove(&object) && !matches!(self.fetches.get(&object), Some(Fetch::Installing(_))) {
@@ -484,7 +525,7 @@ impl Group {
     fn acknowledge(&mut self, out: &mut Out) {
         let Some(primary) = self.primary() else { return };
         self.told = self.matched.min(self.durable);
-        out.send.push((primary.node, Body::Ack { end: self.told, commit: self.commit }));
+        out.send.push((primary.node, Body::Ack { end: self.told, commit: self.commit, complete: self.complete() }));
     }
 
     /// A message of the epoch that the group is in, from @from in the start
@@ -506,8 +547,10 @@ impl Group {
                     self.appended(prev, prev_epoch, entries, commit, out);
                 }
             }
-            Body::Ack { end, commit } => {
-                let Some(peer) = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&from)) else { return };
+            Body::Ack { end, commit, complete } => {
+                let Some(lead) = &mut self.lead else { return };
+                let learns = self.config.learns(&from) && lead.wanted != Some(Want::Promote(from));
+                let Some(peer) = lead.peers.get_mut(&from) else { return };
                 // What it has not compared with this log it cannot speak of
                 if !known || end > self.end {
                     return;
@@ -515,8 +558,11 @@ impl Group {
                 peer.acked = peer.acked.max(end);
                 peer.sent = peer.sent.max(peer.acked);
                 peer.commit = peer.commit.max(commit);
+                peer.filled = peer.filled.max(complete.then_some(end));
+                // 4.1: a learner is asked until it is to be promoted. That
+                // it is complete it does not say unasked
                 let behind = peer.acked < self.end || peer.commit < self.commit;
-                peer.resend = behind.then_some(now + self.tuning.resend);
+                peer.resend = (behind || learns).then_some(now + self.tuning.resend);
                 if peer.slow.is_some_and(|(seq, _)| peer.acked >= seq) {
                     peer.slow = (peer.acked < self.end).then_some((self.end, now + self.tuning.slow));
                 }
@@ -631,7 +677,10 @@ impl Group {
         if members < config.min as usize || lead.loading.is_some() {
             return;
         }
-        let others = lead.peers.iter().filter(|(node, _)| config.in_sync(node)).map(|(_, peer)| peer.acked);
+        // 3.5: with the learner that is to be promoted, which is a member
+        // as soon as the map has it so
+        let counts = |node: &NodeId| config.in_sync(node) || lead.wanted == Some(Want::Promote(*node));
+        let others = lead.peers.iter().filter(|(node, _)| counts(node)).map(|(_, peer)| peer.acked);
         let point = others.fold(self.durable, u64::min);
         // G8: with the log that it started with committed, the primary serves
         lead.serving |= point == self.end;
@@ -660,8 +709,10 @@ impl Group {
 
     /// 3.5: one change of the group at a time. A member that the map has
     /// down, or that has kept an entry waiting for too long, is to leave the
-    /// in-sync set if the group commits without it; and a primary that is
-    /// to let the group go does so when it has nothing left to commit.
+    /// in-sync set if the group commits without it; a learner that is
+    /// complete as what is committed leaves it is to come in; and a primary
+    /// that is to let the group go does so when it has nothing left to
+    /// commit.
     fn want(&mut self, now: Instant, out: &mut Out) {
         let idle = self.commit == self.end;
         let Group { config, lead, .. } = self;
@@ -669,10 +720,15 @@ impl Group {
         let late = |peer: &Peer| peer.slow.is_some_and(|(_, at)| at <= now);
         let lost = |node: &NodeId, peer: &Peer| config.spares(node) && (config.down.contains(node) || late(peer));
         let shrink = lead.peers.iter().find(|(node, peer)| lost(node, peer)).map(|(node, _)| Want::Shrink(*node));
+        // A primary that has yet to serve may know a lower commit point
+        // than the one before it reached
+        let upto = if lead.serving { self.commit } else { self.end };
+        let filled = |node: &NodeId, peer: &Peer| config.learns(node) && peer.filled.is_some_and(|at| at >= upto);
+        let promote = lead.peers.iter().find(|(node, peer)| filled(node, peer)).map(|(node, _)| Want::Promote(*node));
         let release = (config.leave && idle).then_some(Want::Release);
-        if let Some(want) = shrink.or(release).filter(|_| !lead.wanted) {
-            lead.wanted = true;
-            out.want.push(want);
+        if lead.wanted.is_none() {
+            lead.wanted = shrink.or(promote).or(release);
+            out.want.extend(lead.wanted);
         }
     }
 
@@ -762,6 +818,9 @@ impl Group {
 
     /// What the store answers to the request that was asked under @asked.
     pub fn answer(&mut self, now: Instant, lease: Instant, asked: u64, answer: Answer, out: &mut Out) {
+        if self.applying.remove(&asked).is_some() {
+            return;
+        }
         if let Answer::Installed(_) = answer {
             // Taken or not, the piece is done with: an object that is still
             // missing is asked for again
@@ -903,6 +962,11 @@ mod tests {
 
     fn append(prev: u64, prev_epoch: u64, entries: Vec<(Entry, Option<Bytes>)>, commit: u64) -> Body {
         Body::Append { prev, prev_epoch: Epoch(prev_epoch), entries, commit }
+    }
+
+    /// From a replica that is complete.
+    fn ack(end: u64, commit: u64) -> Body {
+        Body::Ack { end, commit, complete: true }
     }
 
     fn blob(name: &str) -> ObjectId {
@@ -1076,6 +1140,30 @@ mod tests {
             }
         }
 
+        /// The group as @config has it, the third replica a learner that the
+        /// primary has yet to hear from: one that it has heard, and that is
+        /// complete, is to be promoted.
+        fn learner(&mut self, config: Config) {
+            (1..=3).for_each(|node| self.at(node, |group, now, _, out| group.configure(now, config.clone(), out)));
+            self.pass(ms(0));
+            self.take(3);
+            self.run();
+        }
+
+        /// The node of @node starts again: its replica is what the store
+        /// holds of it.
+        fn restart(&mut self, node: u32, config: Config) {
+            let now = self.now;
+            let replica = self.replicas.get_mut(&n(node)).expect("a replica");
+            replica.store.crash();
+            replica.answers.clear();
+            let Answer::Loaded(loaded) = replica.store.request(GROUP, Request::Load) else { panic!("not loaded") };
+            let read = Request::ReadLog { after: loaded.base, upto: loaded.end, payloads: false };
+            let Answer::Log(log) = replica.store.request(GROUP, read) else { panic!("no log") };
+            let held = held(loaded, log.into_iter().map(|(entry, _)| entry).collect());
+            replica.group = Group::new(tuning(), start(node), config, now, &held, &mut Out::default());
+        }
+
         /// An entry on its way to being committed: every store has it, and
         /// none has said so.
         fn written(&mut self, number: u64) {
@@ -1118,6 +1206,17 @@ mod tests {
         fn appends(&self, to: u32) -> Vec<Body> {
             let sent = self.sent.iter().filter(|(_, node, body)| *node == n(to) && matches!(body, Body::Append { .. }));
             sent.map(|(.., body)| body.clone()).collect()
+        }
+
+        /// Whether @node says that it is complete, when the primary tells it
+        /// that the entries up to @commit are committed, of which it holds
+        /// @prev as the last.
+        fn complete(&mut self, node: u32, prev: u64, commit: u64) -> Option<bool> {
+            self.tell(node, append(prev, 1, vec![], commit));
+            self.take(1).into_iter().rev().find_map(|body| match body {
+                Body::Ack { complete, .. } => Some(complete),
+                _ => None,
+            })
         }
 
         /// The objects that @to is asked for, which are taken off their way
@@ -1167,9 +1266,9 @@ mod tests {
         b.deliver();
         b.deliver();
         // G3: it has the entry, and says so only of what a crash would keep
-        assert_eq!(b.take(1), [Body::Ack { end: 0, commit: 0 }, Body::Ack { end: 0, commit: 0 }]);
+        assert_eq!(b.take(1), [ack(0, 0), ack(0, 0)]);
         b.flush(2);
-        assert_eq!(b.take(1), [Body::Ack { end: 1, commit: 0 }]);
+        assert_eq!(b.take(1), [ack(1, 0)]);
         // ... and once
         b.flush(2);
         assert_eq!(b.take(1), []);
@@ -1180,9 +1279,9 @@ mod tests {
         b.flush(3);
         assert_eq!((b.group(3).durable(), b.take(1)), (1, vec![]));
         b.at(3, |group, now, lease, out| group.step(now, lease, n(1), Incarnation(1), append(0, 0, vec![], 0), out));
-        assert_eq!(b.take(1), [Body::Ack { end: 0, commit: 0 }]);
+        assert_eq!(b.take(1), [ack(0, 0)]);
         b.at(3, |group, now, lease, out| group.step(now, lease, n(1), Incarnation(1), append(1, 1, vec![], 0), out));
-        assert_eq!(b.take(1), [Body::Ack { end: 1, commit: 0 }]);
+        assert_eq!(b.take(1), [ack(1, 0)]);
     }
 
     #[test]
@@ -1275,14 +1374,14 @@ mod tests {
             (b.log(2).0, b.take(1))
         };
         let both = append(0, 0, vec![entry(1, 1), entry(1, 2)], 0);
-        assert_eq!(step(&mut b, both.clone()), (vec![1, 2], vec![Body::Ack { end: 0, commit: 0 }]));
+        assert_eq!(step(&mut b, both.clone()), (vec![1, 2], vec![ack(0, 0)]));
         b.flush(2);
         b.take(1);
         // The primary may not have heard, so it is told again
-        assert_eq!(step(&mut b, both), (vec![1, 2], vec![Body::Ack { end: 2, commit: 0 }]));
+        assert_eq!(step(&mut b, both), (vec![1, 2], vec![ack(2, 0)]));
         // What follows is appended, and what was there stays
         let more = append(1, 1, vec![entry(1, 2), entry(1, 3)], 0);
-        assert_eq!(step(&mut b, more), (vec![1, 2, 3], vec![Body::Ack { end: 2, commit: 0 }]));
+        assert_eq!(step(&mut b, more), (vec![1, 2, 3], vec![ack(2, 0)]));
         assert_eq!(b.group(2).end(), 3);
     }
 
@@ -1302,10 +1401,10 @@ mod tests {
         // second entry, it has from there on. The tail was durable, and
         // what took its place is not yet
         let (log, acks) = step(&mut b, append(1, 1, vec![entry(2, 4)], 1));
-        assert_eq!((log, acks), ((vec![1, 4], 1), vec![Body::Ack { end: 1, commit: 1 }]));
+        assert_eq!((log, acks), ((vec![1, 4], 1), vec![ack(1, 1)]));
         assert_eq!((b.group(2).end(), b.group(2).durable()), (2, 1));
         b.flush(2);
-        assert_eq!((b.group(2).durable(), b.take(1)), (2, vec![Body::Ack { end: 2, commit: 1 }]));
+        assert_eq!((b.group(2).durable(), b.take(1)), (2, vec![ack(2, 1)]));
 
         // 3.7: the requests of the tail are no entries any more
         let lost = b.group(2).requests.keys().map(|request| request.number).collect::<Vec<_>>();
@@ -1328,7 +1427,7 @@ mod tests {
         // The third entry is the first of its epoch, and the last that is
         // left: it is still of that epoch when it is asked for
         let next = append(3, 2, vec![entry(3, 5)], 0);
-        let (kept, whole) = (Body::Ack { end: 3, commit: 0 }, Body::Ack { end: 4, commit: 0 });
+        let (kept, whole) = (ack(3, 0), ack(4, 0));
         assert_eq!(step(&mut b, next.clone()), (vec![1, 2, 3, 5], vec![kept, whole.clone()]));
         assert_eq!(step(&mut b, next), (vec![1, 2, 3, 5], vec![whole]));
     }
@@ -1367,9 +1466,9 @@ mod tests {
             b.at(2, |group, now, lease, out| group.flushed(now, lease, count, out));
             (b.group(2).durable(), b.take(1))
         };
-        assert_eq!(flushed(&mut b, 1), (1, vec![Body::Ack { end: 1, commit: 0 }]));
+        assert_eq!(flushed(&mut b, 1), (1, vec![ack(1, 0)]));
         assert_eq!(flushed(&mut b, 2), (1, vec![]));
-        assert_eq!(flushed(&mut b, 3), (2, vec![Body::Ack { end: 2, commit: 0 }]));
+        assert_eq!(flushed(&mut b, 3), (2, vec![ack(2, 0)]));
         // What the store says twice, or of more than it was asked, changes
         // nothing
         assert_eq!(flushed(&mut b, 2), (2, vec![]));
@@ -1425,7 +1524,7 @@ mod tests {
         b.take(3);
         b.run();
         b.at(1, |group, now, lease, out| {
-            group.step(now, lease, n(3), Incarnation(1), Body::Ack { end: 2, commit: 1 }, out)
+            group.step(now, lease, n(3), Incarnation(1), ack(2, 1), out)
         });
         assert_eq!((b.log(2).1, b.log(3).1, b.group(1).deadline()), (2, 1, Some(b.now + ms(100))));
         b.pass(ms(100));
@@ -1501,7 +1600,7 @@ mod tests {
         b.flush(2);
         b.run();
         let ack = |b: &mut Bench, incarnation: u64| {
-            let body = Body::Ack { end: 2, commit: 1 };
+            let body = ack(2, 1);
             b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(incarnation), body, out));
             b.group(1).commit()
         };
@@ -1517,7 +1616,7 @@ mod tests {
         b.flush(2);
         b.run();
         let ack = |b: &mut Bench, from: u32, end: u64| {
-            let body = Body::Ack { end, commit: 0 };
+            let body = ack(end, 0);
             b.at(1, |group, now, lease, out| group.step(now, lease, n(from), Incarnation(1), body, out));
             b.group(1).commit()
         };
@@ -1552,9 +1651,7 @@ mod tests {
     #[test]
     fn a_learner_is_sent_the_entries_and_is_not_waited_for() {
         let mut b = Bench::new();
-        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns(2), out)));
-        b.pass(ms(0));
-        b.run();
+        b.learner(learns(2));
 
         b.ask(1, put("a", "x"));
         assert_eq!(b.take(3).len(), 1);
@@ -1571,9 +1668,7 @@ mod tests {
     fn behind() -> Bench {
         let mut b = Bench::new();
         b.committed(1);
-        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns(2), out)));
-        b.pass(ms(0));
-        b.run();
+        b.learner(learns(2));
         for number in 2..=4 {
             b.ask(number, put("a", "x"));
             b.take(3);
@@ -1601,18 +1696,16 @@ mod tests {
         // 4.3: a few entries at a time, and without the bytes of their
         // writes, which the primary's store has applied
         assert_eq!(b.appends(3), [append(1, 1, vec![bare(2), bare(3)], 4)]);
-        // The next when it has made those durable
-        b.run();
-        b.hand(1);
-        assert_eq!(b.appends(3), []);
-        b.flush(3);
+        // The next when it has made those durable: its word that it has
+        // them asks the primary's store for nothing
+        b.deliver();
+        b.deliver();
+        assert_eq!(b.replicas[&n(1)].answers.len(), 0);
         b.run();
         b.hand(1);
         assert_eq!(b.appends(3), [append(3, 2, vec![bare(4)], 4)]);
         b.run();
-        b.flush(3);
-        b.run();
-        assert_eq!((b.log(3), b.group(1).deadline()), ((vec![1, 2, 3, 4], 4), None));
+        assert_eq!(b.log(3), (vec![1, 2, 3, 4], 4));
     }
 
     #[test]
@@ -1667,7 +1760,7 @@ mod tests {
         assert_eq!((says(&mut b, 1, 2), says(&mut b, 1, 2)), (1, 1));
         // What it has acknowledged since, it holds
         b.hand(1);
-        let ack = Body::Ack { end: 3, commit: 0 };
+        let ack = ack(3, 0);
         b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), ack, out));
         assert_eq!(says(&mut b, 1, 1), 0);
     }
@@ -1799,6 +1892,75 @@ mod tests {
         // 3.4: what a primary reads has every entry that is committed
         b.at(2, |group, now, _, out| group.configure(now, Config { primary: Some(start(2)), ..config(2) }, out));
         assert_eq!(b.log(2).1, 2);
+    }
+
+    #[test]
+    fn a_replica_is_complete_when_it_holds_every_object_as_its_log_leaves_it() {
+        let mut b = Bench::new();
+        // 4.1: an entry that came without the bytes of its write leaves its
+        // object missing, which the store says when it has applied the
+        // entry. A delete has no bytes to come without
+        let gone = (Entry { action: Action::Delete { kind: Kind::Blob }, ..write(1, "c", None).0 }, None);
+        b.tell(3, append(0, 0, vec![gone, write(2, "a", Some("x"))], 0));
+        assert_eq!(b.complete(3, 2, 0), Some(true));
+        b.tell(3, append(2, 1, vec![write(3, "b", None)], 0));
+        assert_eq!((b.complete(3, 3, 0), b.complete(3, 3, 3)), (Some(false), Some(false)));
+        b.hand(3);
+        // Nor is it with an object missing, or with a piece on its way into
+        // the store, where a crash could take it back
+        assert_eq!(b.complete(3, 3, 3), Some(false));
+        b.tell(3, piece("b", 3));
+        assert_eq!((b.missing(3), b.complete(3, 3, 3)), (vec![], Some(false)));
+        b.hand(3);
+        assert_eq!(b.complete(3, 3, 3), Some(true));
+    }
+
+    #[test]
+    fn what_an_entry_makes_whole_is_so_for_good_when_the_store_has_answered_the_apply() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        b.tell(3, append(1, 1, vec![write(2, "a", Some("y"))], 1));
+        b.hand(3);
+        // The piece is as of the entry that puts the object, and the store
+        // has no use for it
+        b.tell(3, piece("a", 2));
+        b.tell(3, append(2, 1, vec![], 2));
+        let answers = &mut b.replicas.get_mut(&n(3)).expect("a replica").answers;
+        let (asked, refused) = answers.pop_back().expect("an answer");
+        assert_eq!(refused, Answer::Installed(false));
+        b.at(3, |group, now, lease, out| group.answer(now, lease, asked, refused, out));
+        // 4.1: a crash could take back what the store has yet to answer
+        assert_eq!((b.missing(3), b.complete(3, 2, 2)), (vec![], Some(false)));
+        b.hand(3);
+        assert_eq!(b.complete(3, 2, 2), Some(true));
+
+        // Its answers come in no order: it has answered as far as the first
+        // apply that it has yet to answer
+        let mut b = Bench::new();
+        let other = |number: u64| write(number, "b", Some("z"));
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "a", Some("y")), other(3), other(4)], 2));
+        (3..=4).for_each(|commit| b.tell(3, append(4, 1, vec![], commit)));
+        let answers = &mut b.replicas.get_mut(&n(3)).expect("a replica").answers;
+        let (asked, second) = answers.remove(2).expect("the answer to the second of three applies");
+        b.at(3, |group, now, lease, out| group.answer(now, lease, asked, second, out));
+        assert_eq!((b.missing(3), b.complete(3, 4, 4)), (vec![], Some(false)));
+        b.hand(3);
+        assert_eq!(b.complete(3, 4, 4), Some(true));
+    }
+
+    #[test]
+    fn what_a_replica_says_that_it_is_complete_of_is_so_when_its_node_starts_again() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        b.flush(3);
+        b.tell(3, append(1, 1, vec![write(2, "a", Some("y"))], 2));
+        b.tell(3, piece("a", 2));
+        b.hand(3);
+        assert_eq!(b.complete(3, 2, 2), Some(true));
+        // The store has made durable no more than it had to (store.md, the
+        // seam)
+        b.restart(3, config(1));
+        assert_eq!((b.missing(3), b.log(3)), (vec![], (vec![1, 2], 2)));
     }
 
     #[test]
@@ -2030,25 +2192,40 @@ mod tests {
 
         // What was durable is there after a crash, and of the commit point
         // what the store had applied
-        let replica = b.replicas.get_mut(&n(2)).expect("a replica");
-        replica.store.crash();
-        let Answer::Loaded(loaded) = replica.store.request(GROUP, Request::Load) else { panic!("not loaded") };
-        let read = Request::ReadLog { after: loaded.base, upto: loaded.end, payloads: false };
-        let Answer::Log(log) = replica.store.request(GROUP, read) else { panic!("no log") };
-        let held = held(loaded, log.into_iter().map(|(entry, _)| entry).collect());
-        replica.group = Group::new(tuning(), start(2), config(1), b.now, &held, &mut Out::default());
+        b.restart(2, config(1));
         let g = b.group(2);
         assert_eq!((g.end(), g.durable(), g.commit(), g.matched), (2, 2, 1, 0));
         assert_eq!(g.requests, BTreeMap::from([(rid(1), 1), (rid(2), 2)]));
 
         // It joins where the primary sends from, and acknowledges what it
         // had: the store counts its changes from the start of the node
-        b.at(2, |group, now, lease, out| group.step(now, lease, n(1), Incarnation(1), append(1, 1, vec![], 1), out));
-        assert_eq!((b.log(2).1, b.take(1)), (1, vec![Body::Ack { end: 1, commit: 1 }]));
-        let more = append(2, 1, vec![(Entry { request: rid(3), ..entry(1, 3).0 }, None)], 1);
-        b.at(2, |group, now, lease, out| group.step(now, lease, n(1), Incarnation(1), more, out));
+        b.tell(2, append(1, 1, vec![], 1));
+        // 4.1: which of its entries came without their bytes it knows no
+        // more, so it is complete when the store has applied them all
+        let lacks = |end: u64, commit: u64| Body::Ack { end, commit, complete: false };
+        assert_eq!((b.log(2).1, b.take(1)), (1, vec![lacks(1, 1)]));
+        b.tell(2, append(2, 1, vec![(Entry { request: rid(3), ..entry(1, 3).0 }, Some(bytes("z")))], 1));
         b.flush(2);
-        assert_eq!(b.take(1), [Body::Ack { end: 2, commit: 1 }, Body::Ack { end: 3, commit: 1 }]);
+        assert_eq!(b.take(1), [lacks(2, 1), lacks(3, 1)]);
+        b.tell(2, append(3, 1, vec![], 2));
+        b.hand(2);
+        b.tell(2, append(3, 1, vec![], 2));
+        assert_eq!(b.take(1), [lacks(3, 2), ack(3, 2)]);
+    }
+
+    #[test]
+    fn a_replica_that_starts_again_does_not_wait_for_what_the_primary_cuts_from_its_log() {
+        let mut b = Bench::new();
+        b.committed(1);
+        b.ask(2, put("a", "y"));
+        b.run();
+        b.flush(2);
+        b.sent.clear();
+        b.restart(2, config(1));
+        // 4.1: it is complete as the log leaves it that it has now
+        let other = (Entry { request: rid(3), ..entry(2, 3).0 }, Some(bytes("z")));
+        b.tell(2, append(1, 1, vec![other], 1));
+        assert_eq!((b.log(2).0, b.take(1)), (vec![1, 3], vec![ack(1, 1)]));
     }
 
     /// The group with the second and the third replica learners.
@@ -2300,12 +2477,10 @@ mod tests {
     #[test]
     fn a_learner_and_the_time_without_a_lease_keep_no_primary_waiting() {
         let mut b = Bench::new();
-        let learns = Config { min: 1, ..learns(2) };
-        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns.clone(), out)));
-        b.pass(ms(0));
+        b.learner(Config { min: 1, ..learns(2) });
+        b.ask(1, put("a", "x"));
+        b.take(3);
         b.run();
-        b.written(1);
-        b.sent.clear();
 
         // 3.5: a member is slow that keeps the primary waiting, not one that
         // the primary could send nothing
@@ -2340,14 +2515,116 @@ mod tests {
         // A member that is up and slow stays as well while it is needed,
         let mut b = Bench::new();
         let mut pair = config(2);
-        pair.replicas.insert(n(3), (Role::Learner, Incarnation(1)));
-        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, pair.clone(), out)));
+        pair.replicas.remove(&n(3));
+        (1..=2).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, pair.clone(), out)));
         b.pass(ms(0));
         b.run();
         b.written(1);
         b.pass(ms(5000));
         // and the primary does not wake for it
         assert_eq!((&b.wants, b.group(1).deadline() > Some(b.now)), (&vec![], true));
+    }
+
+    #[test]
+    fn a_learner_that_is_complete_as_what_is_committed_leaves_it_is_to_come_into_the_in_sync_set() {
+        let mut b = Bench::new();
+        b.committed(1);
+        b.learner(learns(2));
+        b.ask(2, put("a", "y"));
+        b.take(3);
+        b.run();
+        b.flush(1);
+        b.flush(2);
+        b.run();
+        let says = |b: &mut Bench, end: u64, complete: bool| {
+            let body = Body::Ack { end, commit: 0, complete };
+            b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), body, out));
+            b.wants.clone()
+        };
+        // 3.5: not one that lacks an entry that is committed, or that has yet
+        // to hold every object (4.1),
+        assert_eq!((b.group(1).commit(), says(&mut b, 1, true), says(&mut b, 2, false)), (2, vec![], vec![]));
+        // nor one whose node the map has down, until it has it up again
+        let down = Config { down: BTreeSet::from([n(3)]), ..learns(2) };
+        b.at(1, |group, now, _, out| group.configure(now, down, out));
+        assert_eq!(says(&mut b, 2, true), []);
+        b.at(1, |group, now, _, out| group.configure(now, learns(2), out));
+        b.pass(ms(0));
+        assert_eq!(b.wants, [(n(1), Want::Promote(n(3)))]);
+    }
+
+    #[test]
+    fn a_learner_counts_from_when_its_promotion_is_asked_for() {
+        let mut b = Bench::new();
+        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns(2), out)));
+        b.pass(ms(0));
+        b.run();
+        assert_eq!(b.wants, [(n(1), Want::Promote(n(3)))]);
+        // G4: the map may have it in sync at any time from now
+        b.ask(1, put("a", "x"));
+        b.run();
+        b.flush(1);
+        b.flush(2);
+        b.run();
+        assert_eq!((b.group(1).commit(), b.replies.len()), (0, 0));
+        b.flush(3);
+        b.run();
+        assert_eq!((b.group(1).commit(), &b.replies), (1, &vec![(rid(1), written(2, 1))]));
+    }
+
+    #[test]
+    fn a_learner_is_asked_until_it_is_to_be_promoted() {
+        let mut b = Bench::new();
+        b.learner(learns(2));
+        b.pass(ms(40));
+        let says = |b: &mut Bench, complete: bool| {
+            let body = Body::Ack { end: 0, commit: 0, complete };
+            b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), body, out));
+            b.group(1).deadline()
+        };
+        // 4.1: that it is complete it does not say unasked
+        assert_eq!(says(&mut b, false), Some(b.now + ms(100)));
+        says(&mut b, true);
+        b.pass(ms(100));
+        b.run();
+        assert_eq!((&b.wants, b.group(1).deadline()), (&vec![(n(1), Want::Promote(n(3)))], None));
+    }
+
+    #[test]
+    fn a_primary_that_has_yet_to_serve_promotes_a_learner_that_holds_its_whole_log() {
+        let mut b = Bench::new();
+        b.written(1);
+        b.learner(learns(2));
+        let says = |b: &mut Bench, end: u64| {
+            b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), ack(end, 0), out));
+            b.wants.clone()
+        };
+        // 3.5: the primary before it may have committed what this one has
+        // yet to
+        assert_eq!((b.group(1).commit(), says(&mut b, 0)), (0, vec![]));
+        assert_eq!(says(&mut b, 1), [(n(1), Want::Promote(n(3)))]);
+    }
+
+    #[test]
+    fn a_member_goes_out_before_a_learner_comes_in_and_the_group_is_let_go_last() {
+        let mut b = Bench::new();
+        b.learner(Config { min: 1, ..learns(2) });
+        b.ask(1, put("a", "x"));
+        b.take(3);
+        b.run();
+        // 3.5: one change of the group at a time. The second has kept an
+        // entry waiting for too long when the learner is heard
+        b.now = b.now + ms(1000);
+        b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), ack(0, 0), out));
+        assert_eq!(b.wants, [(n(1), Want::Shrink(n(2)))]);
+
+        // The learner is up again as the group is to go to another node
+        let mut b = Bench::new();
+        b.learner(Config { down: BTreeSet::from([n(3)]), ..learns(2) });
+        b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), ack(0, 0), out));
+        b.at(1, |group, now, _, out| group.configure(now, Config { leave: true, ..learns(2) }, out));
+        b.pass(ms(0));
+        assert_eq!(b.wants, [(n(1), Want::Promote(n(3)))]);
     }
 
     #[test]
@@ -2400,7 +2677,7 @@ mod tests {
         let keys = Keys::from([(bytes("k"), (version, bytes("v")))]);
         let bodies = [
             append(3, 2, vec![entry(2, 1), (entry(2, 2).0, None)], 1),
-            Body::Ack { end: 3, commit: 2 },
+            ack(3, 2),
             Body::Position { end: 3, runs: runs(&[(0, 0), (2, 2)]) },
             fetch("a"),
             piece("a", 3),

@@ -10,8 +10,9 @@
 //! links, for a moment or for longer than the map waits for them, and an
 //! operator drains a store and takes it back. So the groups change: a group
 //! goes to another node, and a member is taken out of the in-sync set where
-//! the group commits without it. A member that was taken out stays out,
-//! since nothing brings it up to date yet.
+//! the group commits without it. A member that was taken out is sent what
+//! it missed when it is back, asks for the objects that this leaves it
+//! without, and is in sync again when it holds them.
 //!
 //! After every event the checker holds the replicas against what the
 //! primaries have committed: an entry is committed when every member in
@@ -954,8 +955,9 @@ pub fn run(seed: u64) -> Outcome {
 /// One run: two stores with a pool of two copies that asks for one of them
 /// in sync, and a witness, under load. The store that leads the groups is
 /// lost. The map has it down, the other store has it taken out of the
-/// in-sync sets and serves the groups alone (doc/cluster/protocol.md, 3.5),
-/// and when the first is back it is a learner of them.
+/// in-sync sets and serves the groups alone (doc/cluster/protocol.md, 3.5).
+/// When the first is back it is a learner of them, and in sync again when
+/// it holds what it missed (4.3).
 pub fn failover(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
     let mut c = Cluster::new(&mut rng, seed, 2, true, 1);
