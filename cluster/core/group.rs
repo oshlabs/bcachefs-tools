@@ -471,8 +471,14 @@ impl Group {
             // 4.2: a replica that has started again knows the commit point
             // no more, and may have lost entries that were on their way
             let started = |node: &NodeId| before.replicas.get(node) != self.config.replicas.get(node);
-            for (_, peer) in lead.peers.iter_mut().filter(|(node, _)| started(node)) {
-                (peer.commit, peer.resend) = (0, Some(now));
+            // 4.1: a learner whose node was down was not asked meanwhile
+            let back = |node: &NodeId| self.config.learns(node) && !before.learns(node);
+            for (node, peer) in &mut lead.peers {
+                if started(node) {
+                    (peer.commit, peer.resend) = (0, Some(now));
+                } else if back(node) {
+                    peer.resend = Some(now);
+                }
             }
         }
     }
@@ -2948,6 +2954,24 @@ mod tests {
         b.pass(ms(100));
         b.run();
         assert_eq!((&b.wants, b.group(1).deadline()), (&vec![(n(1), Want::Promote(n(3)))], None));
+    }
+
+    #[test]
+    fn a_learner_whose_node_the_map_has_up_again_is_asked_again() {
+        let mut b = Bench::new();
+        b.learner(learns(2));
+        b.pass(ms(40));
+        // 4.1: one whose node the map has down, and that lacks no entry, is
+        // not asked. It may be complete since, and does not say so unasked
+        let down = Config { down: BTreeSet::from([n(3)]), ..learns(2) };
+        b.at(1, |group, now, _, out| group.configure(now, down, out));
+        let lacks = Body::Ack { end: 0, commit: 0, complete: false };
+        b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), lacks, out));
+        assert_eq!(b.group(1).deadline(), None);
+        b.at(1, |group, now, _, out| group.configure(now, learns(2), out));
+        b.pass(ms(0));
+        b.run();
+        assert_eq!(b.wants, [(n(1), Want::Promote(n(3)))]);
     }
 
     #[test]
