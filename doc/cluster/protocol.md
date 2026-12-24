@@ -47,14 +47,18 @@ personality's state btree. A witness keeps it in a file.
 | Shrink a group's in-sync set | the group's primary | 3.5. |
 | Promote a learner | the group's primary | 3.5. |
 | Release and name a primary | the leader | 3.5. |
-| Add a learner, remove a replica, set local copies, set the target | the leader's balancer | Section 5. |
+| Add a learner, remove a replica, lower local copies, set the target | the leader's balancer | Section 5. |
+| Raise local copies | the store that has made them | Section 5. |
 | Change the voters | the leader | 2.5. |
 | Settings, feature level | the operator | |
 
 Every command about a group names the group epoch it was computed against
-and is refused if the group has changed since. The leader may put many
-group changes into one epoch, for example all the groups of a node that
-went down.
+and is refused if the group has changed since. A new target names none: it
+is the leader's own, made over the group as it is. The group is at a new
+epoch with it all the same, since its members act on the target, and what
+one of them proposed for the target before is refused. The leader may put
+many group changes into one epoch, for example all the groups of a node
+that went down.
 
 The epoch of the map is the index, in the authority's log, of the entry
 that made it. So a delta of the map is an entry of that log, and an entry
@@ -340,13 +344,14 @@ at other replicas are not in the first version.
   had nothing left to commit when it started (3.6). When enough of them
   are up again the group goes on, without those that are still down, and
   a member that returns needs no recovery: it is in sync, and the stream
-  (4.2) brings it what the primary holds. So a shrink never leaves *S*
-  smaller than the minimum (I16): whatever fails, the map goes on naming
-  that many nodes that have every acknowledged write in their logs, and
-  that hold its data or know that they have yet to fetch it (4.1). A
-  group whose *S* is smaller all the same, as in a pool made on fewer
-  stores than it asks for, commits nothing (G4): no entry is committed,
-  answered or read with fewer copies than the minimum.
+  (4.2) brings it what the primary holds. So neither a shrink nor a step
+  of placement (5) leaves *S* smaller than the minimum (I16): whatever
+  fails, the map goes on naming that many nodes that have every
+  acknowledged write in their logs, and that hold its data or know that
+  they have yet to fetch it (4.1). A group whose *S* is smaller all the
+  same, as in a pool made on fewer stores than it asks for, commits
+  nothing (G4): no entry is committed, answered or read with fewer copies
+  than the minimum.
 
 ### 3.6 Starting as primary
 
@@ -645,8 +650,11 @@ is made by whoever can tell that it is due:
    replica beyond its copies.
 2. The primary fills the learner (4.3 or 4.4), and proposes its promotion
    when the learner is complete (4.1).
-3. A store to which the target gives more copies raises its count itself,
-   once it has them on its disks.
+3. A store to which the target gives more copies makes them, and proposes
+   the higher count itself when they are on its disks. The proposal names
+   the epoch at which the store was asked for them. A store that was asked
+   for fewer since was asked at a later epoch, so that the map never counts
+   a copy that is not there.
 4. The leader removes a replica that the target does not name, and lowers
    the count of one to which it gives fewer, as soon as the group keeps the
    copies its pool wants without them, in sync and on stores that are up.
@@ -656,9 +664,13 @@ is made by whoever can tell that it is due:
    member, as it does when a primary fails.
 
 No step lowers the number of in-sync copies on stores that are up below
-what the pool wants; only a failure does. The leader gives a store only a
-few groups to fill at a time, and counts only those that have a primary to
-fill them. Recovery traffic yields to client traffic.
+what the pool wants; only a failure does. Nor does a step take a member
+from a group that would be left with fewer members in sync and up than its
+pool's minimum (3.5): where stores keep several copies each, the copies of
+a pool are on fewer stores than it commits with, and a store that drains
+keeps its replica. The leader gives a store only a few groups to fill at a
+time, and counts only those that have a primary to fill them. Recovery
+traffic yields to client traffic.
 
 The leader reads the targets again when it begins to lead, and after every
 change that they depend on: a store that comes up, changes state or is
@@ -706,7 +718,8 @@ For the specification and the simulator's checkers.
   it, except those in its missing set.
 - **I9.** A replica never returns data from its missing set.
 - **I10.** Map epochs only increase, and every group change was made
-  against the epoch it replaced.
+  against the epoch it replaced. A group is at a new epoch whenever its
+  replicas, its primary or its target change.
 - **I11.** A placement step does not lower the number of in-sync copies on
   nodes that are up.
 - **I12.** When an entry is committed, at least the pool's minimum number
@@ -717,8 +730,8 @@ For the specification and the simulator's checkers.
 - **I15.** When an entry that changes part of a blob is committed, every
   replica that was counted for it is complete for the blob, or has lost it
   since it took the entry.
-- **I16.** A shrink leaves a group's in-sync set no smaller than the
-  pool's minimum.
+- **I16.** Neither a shrink nor the removal of a replica leaves a group's
+  in-sync set smaller than the pool's minimum.
 
 ## 8. Messages
 
@@ -756,7 +769,7 @@ Defaults to start the simulation with; none is settled.
 | Log retention | 10 000 entries per group, and none younger than twice the retry limit | For recovery from the log; the floor is for request ids (3.7). |
 | Objects under way | 4 for a replica, 16 for a node | Missing objects that are asked for and have yet to come (4.3). |
 | Groups per pool | 256 | Fixed at creation in the first version. |
-| Minimum in-sync copies | 1 of 2, 2 of 3 | With fewer in sync and up a group commits nothing, and no shrink leaves fewer. |
+| Minimum in-sync copies | 1 of 2, 2 of 3 | With fewer in sync and up a group commits nothing, and neither a shrink nor placement leaves fewer. |
 
 ## 10. Open points
 

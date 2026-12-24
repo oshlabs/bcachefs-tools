@@ -305,7 +305,8 @@ settings are small records in `cluster_state`.
 
 When a group's local copy count changes, the store sets a scan cookie for
 the group's range and reconcile rewrites the data, as it does for an inode
-whose options changed.
+whose options changed. Where the node asks for it, the store says when
+that is done.
 
 ## Ordered maps
 
@@ -474,8 +475,8 @@ What a group replica asks:
   names and versions in a range of hashes; the names that are missing.
 
 What the store tells unasked: how much of the log is durable; that an
-object stopped or started being whole; that local copies are in place; a
-device changing state; capacity.
+object stopped or started being whole; that the local copies it was asked
+for are in place; a device changing state; capacity.
 
 The node's own state, bytes that the store does not interpret, is put,
 deleted and read back as records.
@@ -524,7 +525,13 @@ The contract:
    it answers that change. A core keeps its replica's missing set in memory
    from that, and reads it once when the node starts: with the answer to
    an apply, it knows the set as the entries up to there leave it.
-7. **Failure.** A change that the store cannot make is the end of the node.
+7. **Local copies.** A change of the count may come with an epoch. The
+   store then says, once, when the bytes of every blob that the replica
+   holds are in that many copies, and gives the epoch back; where they are
+   so already it says it at once. Of a count that a later change has
+   replaced it says nothing. The node takes the word for the count that it
+   asked at that epoch, and for no other (protocol.md, 5).
+8. **Failure.** A change that the store cannot make is the end of the node.
    Staging can fail: no space, no device to write to.
 
 The rules of point 5 hold an entry or an install against the data it
