@@ -207,6 +207,12 @@ impl Group {
         self.replicas.iter().filter(counts).map(|(_, r)| r.copies as u32).sum()
     }
 
+    /// The members that the group is left to commit with when @node is one no
+    /// more: those in sync on stores that are up (3.5).
+    pub fn without(&self, nodes: &BTreeMap<NodeId, Node>, node: NodeId) -> usize {
+        self.in_sync().filter(|n| *n != node && nodes.get(n).is_some_and(|n| n.up)).count()
+    }
+
     /// Whether the group is where placement is taking it.
     pub fn placed(&self) -> bool {
         let there = |(n, copies): (&NodeId, &u8)| {
@@ -685,8 +691,7 @@ impl Map {
                 // then the map does not know that it holds what was acknowledged. That is worth it only
                 // for a group that commits without it (3.5). The last member stays by this too: no pool
                 // asks for none.
-                let stays = |n: &NodeId| n != node && self.nodes.get(n).is_some_and(|n| n.up);
-                if g.in_sync().filter(stays).count() < self.pools[&group.pool].policy.min as usize {
+                if g.without(&self.nodes, *node) < self.pools[&group.pool].policy.min as usize {
                     return Err(Refused::BelowMinimum);
                 }
                 g.replicas.insert(*node, Replica { role: Role::Learner, ..g.replicas[node] });
@@ -760,6 +765,11 @@ impl Map {
                 let gives = if self.nodes[node].up { r.copies as u32 } else { 0 };
                 if r.role == Role::InSync && g.copies(&self.nodes) < wanted + gives {
                     return Err(Refused::Fewer);
+                }
+                // The copies may be on fewer stores than the group needs to commit (3.5)
+                let policy = self.pools[&group.pool].policy;
+                if r.role == Role::InSync && g.without(&self.nodes, *node) < policy.min as usize {
+                    return Err(Refused::BelowMinimum);
                 }
                 g.replicas.remove(node);
                 g.epoch = now;
@@ -1421,6 +1431,24 @@ mod tests {
         assert_eq!(set(&mut b, 1, 1), Err(Refused::Fewer));
         assert_eq!(set(&mut b, 2, 1), Ok(()));
         assert_eq!(remove(&mut b, 2), Ok(()));
+    }
+
+    #[test]
+    fn no_member_goes_that_the_group_needs_to_commit() {
+        let mut b = Bench::new(3);
+        let replicas: BTreeMap<NodeId, u8> = [(n(1), 2), (n(2), 1), (n(3), 1)].into();
+        let policy = Policy { copies: 2, min: 2, apart: Apart::Host };
+        b.one(Change::CreatePool { name: "data".into(), key: KEY, policy, groups: vec![(replicas, n(1))] }).unwrap();
+        let remove = |b: &mut Bench, node: u32| {
+            b.one(Change::RemoveReplica { group: g(0), epoch: b.at(0), node: n(node) })
+        };
+
+        // 1 keeps the copies that the pool wants by itself. A group commits with the members that are up, and
+        // this one with two of them.
+        b.down(3);
+        assert_eq!(remove(&mut b, 2), Err(Refused::BelowMinimum));
+        assert_eq!(remove(&mut b, 3), Ok(()));
+        assert_eq!(remove(&mut b, 2), Err(Refused::BelowMinimum));
     }
 
     #[test]

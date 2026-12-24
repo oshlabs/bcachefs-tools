@@ -147,12 +147,16 @@ impl Checker {
                     let kept = !gave || has >= wanted;
                     ensure!(kept, "5: {node:?} gave up copies, and the group keeps {has} without them");
                 }
-                if let Change::Shrink { node, .. } = change {
-                    let role = now.replicas.get(node).map(|r| r.role);
-                    ensure!(role == Some(Role::Learner), "3.5: the member that was removed is {role:?}");
+                if let Change::Shrink { node, .. } | Change::RemoveReplica { node, .. } = change
+                    && was.is_in_sync(*node)
+                {
                     let left = now.in_sync().filter(|n| after.nodes()[n].up).count();
                     let min = after.pools()[&group.pool].policy.min as usize;
                     ensure!(left >= min, "3.5: without the member, {left} are in sync and up of a minimum of {min}");
+                }
+                if let Change::Shrink { node, .. } = change {
+                    let role = now.replicas.get(node).map(|r| r.role);
+                    ensure!(role == Some(Role::Learner), "3.5: the member that was removed is {role:?}");
                 }
                 match change {
                     Change::Name { .. } => {

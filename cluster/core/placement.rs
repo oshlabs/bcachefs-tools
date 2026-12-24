@@ -198,13 +198,15 @@ pub fn step(map: &Map, group: GroupId, fills: impl Fn(NodeId) -> bool) -> Option
         return Some(Change::AddLearner { group, epoch, node: *node, copies: *copies });
     }
 
-    let kept = g.copies(map.nodes());
+    let (kept, min) = (g.copies(map.nodes()), map.pools()[&group.pool].policy.min as usize);
     g.replicas.iter().find_map(|(node, r)| {
         let (node, to) = (*node, on(&g.target, *node) as u8);
         let gives = if map.nodes()[&node].up { r.copies.saturating_sub(to) as u32 } else { 0 };
         match to {
             _ if r.copies <= to || (r.role == Role::InSync && kept < wanted + gives) => None,
             0 if g.primary() == Some(node) => None,
+            // 3.5: the copies may be on fewer stores than the group needs to commit
+            0 if r.role == Role::InSync && g.without(map.nodes(), node) < min => None,
             0 => Some(Change::RemoveReplica { group, epoch, node }),
             _ => Some(Change::SetCopies { group, epoch, node, copies: to }),
         }
@@ -573,6 +575,24 @@ mod tests {
         // I11: where the target has fewer copies than the pool wants, the
         // group keeps what it has beyond the target
         let group = b.group(3, &[(1, 1), (2, 1), (3, 1)], &[(1, 1), (2, 1)]);
+        assert_eq!(b.step(group), None);
+        assert!(!b.map.groups()[&group].placed());
+    }
+
+    #[test]
+    fn no_member_goes_that_the_group_needs_to_commit() {
+        let mut b = Bench::new(&[("", 1, 2); 3]);
+        let on = |store: u32, copies: u8| (NodeId(store), copies);
+        let policy = Policy { copies: 2, min: 2, apart: Apart::Disk };
+        let groups = alloc::vec![(Target::from([on(1, 2), on(2, 1), on(3, 1)]), NodeId(1))];
+        b.change(Change::CreatePool { name: "pool".into(), key: HashKey([0; 16]), policy, groups });
+        let group = *b.map.groups().keys().next_back().unwrap();
+        b.change(Change::Target { group, target: Target::from([on(1, 2)]) });
+
+        // The store that is down is none to commit with. It goes, and the
+        // second stays: the group commits with two
+        b.change(Change::Down { node: NodeId(3), primaries: BTreeMap::new() });
+        assert_eq!(b.step(group), Some(Gone(3)));
         assert_eq!(b.step(group), None);
         assert!(!b.map.groups()[&group].placed());
     }
