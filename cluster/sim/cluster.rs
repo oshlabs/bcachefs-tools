@@ -29,8 +29,10 @@
 //! left with fewer members in sync than its pool asks for (I16), and a node
 //! has asked for no more objects at a time than it may (4.3).
 //!
-//! Then the faults end. Every group does whatever is asked now and comes to
-//! be where placement has it, every replica comes to be in sync and to hold
+//! Then the faults end. With nothing asked of them the groups come to be
+//! where placement has them, and every replica comes to be in sync: what
+//! only a write would bring about is missing in a group that nobody writes
+//! to. Then every group does whatever is asked, every replica comes to hold
 //! the same, which is what the committed entries make, no store keeps a
 //! replica that the map does not give it, and what the clients were told is
 //! held against those entries (history.rs).
@@ -1086,11 +1088,13 @@ impl Cluster {
         }
     }
 
-    /// The quiet end: nothing is very late or comes twice, and every
-    /// machine is up. What was asked comes to its outcome, every group does
-    /// what is asked now, and with that its replicas come to be in sync and
-    /// level: a member may hold entries of a primary that is one no more
-    /// until the next entry takes their place.
+    /// The quiet end: nothing is very late or comes twice, and every machine
+    /// is up. What was asked comes to its outcome. Then nothing is asked,
+    /// and the groups come to be where they are to be, with their replicas
+    /// in sync: what only a write would bring about does not happen in a
+    /// group that nobody writes to. Then every group does what is asked, and
+    /// its replicas come to be level: a member may hold entries of a primary
+    /// that is one no more until the next entry takes their place.
     fn quiet(mut self, rng: &mut Rng) -> Outcome {
         let Cluster { w, check, hosts, users, .. } = &mut self;
         w.net.twice = 0;
@@ -1103,13 +1107,13 @@ impl Cluster {
         wait(w, check, "a node is not well, a group is not led, or an operation has no outcome", |w, check| {
             check.healthy(w, hosts) && led(w) && check.idle(w, users)
         });
+        let whole = |w: &World<Party>| newest(w).groups().values().all(|g| g.in_sync().count() == g.replicas.len());
+        wait(w, check, "a group is not where it is to be, with nothing asked of it", |w, _| placed(w));
+        wait(w, check, "a replica is not in sync, with nothing asked of its group", |w, _| whole(w));
         self.serves(rng);
 
         let Cluster { mut w, mut check, hosts, .. } = self;
-        wait(&mut w, &mut check, "a group is not where it is to be", |w, _| placed(w));
-        wait(&mut w, &mut check, "a replica is not in sync", |w, _| {
-            newest(w).groups().values().all(|g| g.in_sync().count() == g.replicas.len())
-        });
+        wait(&mut w, &mut check, "a replica is not in sync", |w, _| whole(w));
         wait(&mut w, &mut check, "a store holds other replicas than the map gives it", |w, _| {
             let map = newest(w);
             let given = |id: NodeId| map.groups().iter().filter(move |(_, g)| g.replicas.contains_key(&id));
