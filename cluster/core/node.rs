@@ -658,9 +658,14 @@ mod tests {
         b.run(8000);
         assert_eq!((b.map(3).groups()[&g(0)].replicas[&n(3)].role, b.told().len()), (Role::Learner, 2));
 
-        // The leader, whose target names the store, gives it the group again
-        let epoch = b.map(1).groups()[&g(0)].epoch;
-        b.change(Change::RemoveReplica { group: g(0), epoch, node: n(3) });
+        // A store that drains keeps no learner. Its replica is told that the
+        // group has it no more,
+        b.change(Change::State { node: n(3), state: StoreState::Draining });
+        b.run(2000);
+        let (map, told) = (&b.map(3).groups()[&g(0)].replicas, &b.group(3, 0).config().replicas);
+        assert!(!map.contains_key(&n(3)) && !told.contains_key(&n(3)));
+        // and is there when the leader gives the store the group again
+        b.change(Change::State { node: n(3), state: StoreState::In });
         b.run(2000);
         assert_eq!(b.map(3).groups()[&g(0)].replicas[&n(3)].role, Role::Learner);
         let asks = &b.hosts[&3].io.ask;
@@ -945,6 +950,7 @@ mod tests {
         b.pool(2, &[1]);
         let names = ["a", "b", "c"];
         (1..).zip(names).for_each(|(number, name)| b.ask(1, number, put(name, "x")));
+        b.run(1000);
         // Objects that are not as the others have them: more than the store
         // names at a time
         let missing = Request::Missing { from: NameHash(0), limit: u32::MAX };

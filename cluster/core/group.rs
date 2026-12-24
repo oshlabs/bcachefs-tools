@@ -587,7 +587,7 @@ impl Group {
             Body::Fetch { object } => {
                 // The store has the object as entries that are committed
                 // left it, lease or no lease
-                if known && self.lead.as_ref().is_some_and(|lead| lead.peers.contains_key(&from)) {
+                if known && self.lead.is_some() {
                     let asked = self.ask(store::Request::Fetch { object: object.clone() }, out);
                     self.lead.as_mut().expect("it leads").fetches.insert(asked, (from, object));
                 }
@@ -828,6 +828,7 @@ impl Group {
             self.apply(self.commit, out);
             return self.fetch(now, out);
         }
+        let acts = self.acts(now, lease);
         let Some(lead) = &mut self.lead else { return };
         if lead.loading == Some(asked) {
             let Answer::Log(log) = answer else { return };
@@ -840,7 +841,7 @@ impl Group {
         let reads = |peer: &Peer| peer.reading.is_some_and(|(read, _)| read == asked);
         if let Some((to, peer)) = lead.peers.iter_mut().find(|(_, peer)| reads(peer)) {
             let (Some((_, prev)), Answer::Log(entries)) = (peer.reading.take(), answer) else { return };
-            if now < lease {
+            if acts {
                 peer.sent = peer.sent.max(prev + entries.len() as u64);
                 let (to, prev_epoch) = (*to, self.epoch_at(prev));
                 out.send.push((to, Body::Append { prev, prev_epoch, entries, commit: self.commit }));
@@ -870,8 +871,8 @@ impl Group {
     /// has, a few entries at a time, and without the bytes of their writes:
     /// it is applied (4.3).
     fn feed(&mut self, now: Instant, lease: Instant, to: NodeId, out: &mut Out) {
-        let (commit, end) = (self.commit, self.end);
-        let Some(lead) = self.lead.as_mut().filter(|lead| now < lease && lead.loading.is_none()) else { return };
+        let (commit, end, acts) = (self.commit, self.end, self.acts(now, lease));
+        let Some(lead) = self.lead.as_mut().filter(|lead| acts && lead.loading.is_none()) else { return };
         let peer = lead.peers.get_mut(&to).expect("a peer");
         let prev = peer.sent;
         if prev >= commit {
@@ -1114,9 +1115,13 @@ mod tests {
 
         /// Messages arrive until none is on its way.
         fn run(&mut self) {
-            while !self.sent.is_empty() {
+            for _ in 0..10_000 {
+                if self.sent.is_empty() {
+                    return;
+                }
                 self.deliver();
             }
+            panic!("the replicas send each other messages without end");
         }
 
         /// The store of @node makes durable all that it was asked for.
@@ -1743,26 +1748,45 @@ mod tests {
     }
 
     #[test]
+    fn what_the_store_has_read_for_a_replica_is_sent_by_a_primary_that_has_its_lease() {
+        let mut b = behind();
+        b.run();
+        let held = mem::replace(&mut b.lease, b.now);
+        b.hand(1);
+        // P1; and it is read again when the replica has stayed silent
+        assert_eq!(b.sent.len(), 0);
+        b.lease = held;
+        b.pass(ms(100));
+        b.hand(1);
+        assert_eq!(b.appends(3), [append(1, 1, vec![bare(2), bare(3)], 4)]);
+    }
+
+    #[test]
     fn a_position_counts_only_if_the_replica_holds_less_than_it_was_taken_to() {
         let mut b = behind();
-        b.sent.clear();
         b.hand(1);
-        // How many times the primary's store is asked for entries
+        // How many times the primary's store is asked for entries, and how
+        // many messages the replica is sent
         let says = |b: &mut Bench, incarnation: u64, end: u64| {
+            b.sent.clear();
             let body = Body::Position { end, runs: runs(&[(0, 0), (1, 1), (2, 2)]) };
             b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(incarnation), body, out));
-            b.replicas[&n(1)].answers.len()
+            (b.replicas[&n(1)].answers.len(), b.sent.len())
         };
         // Not what another start of its node said. And one that holds what
         // is committed lacks an entry that is on its way, or will come again
-        assert_eq!((says(&mut b, 2, 2), says(&mut b, 1, 4), says(&mut b, 1, 6)), (0, 0, 0));
-        // 4.3: what follows comes from the store, and is asked for once
-        assert_eq!((says(&mut b, 1, 2), says(&mut b, 1, 2)), (1, 1));
+        assert_eq!((says(&mut b, 2, 2), says(&mut b, 1, 4), says(&mut b, 1, 6)), ((0, 0), (0, 0), (0, 0)));
+        // 4.3: what follows comes from the store, and is asked for once,
+        // whatever the replica says before the store has answered
+        assert_eq!((says(&mut b, 1, 2), says(&mut b, 1, 2)), ((1, 0), (1, 0)));
+        let acks = |b: &mut Bench, end: u64| {
+            b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), ack(end, 0), out));
+            b.replicas[&n(1)].answers.len()
+        };
+        assert_eq!(acks(&mut b, 2), 1);
         // What it has acknowledged since, it holds
         b.hand(1);
-        let ack = ack(3, 0);
-        b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), ack, out));
-        assert_eq!(says(&mut b, 1, 1), 0);
+        assert_eq!((acks(&mut b, 3), says(&mut b, 1, 1)), (0, (0, 0)));
     }
 
     #[test]
@@ -1803,6 +1827,12 @@ mod tests {
         // An object that is missing here as well
         b.store(1, Request::Differs { object: blob("a") });
         assert_eq!(asks(&mut b, 1, 3, 1, "a"), [Body::Piece { object: blob("a"), piece: None }]);
+        // What it was asked for in the epoch before it leaves unanswered: the
+        // replica asks again
+        b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), fetch("a"), out));
+        b.at(1, |group, now, _, out| group.configure(now, config(2), out));
+        b.hand(1);
+        assert_eq!(b.take(3), []);
     }
 
     #[test]
@@ -1852,6 +1882,9 @@ mod tests {
         // and at once of the primary of another epoch
         b.at(3, |group, now, _, out| group.configure(now, Config { primary: Some(start(2)), ..config(2) }, out));
         assert_eq!(b.asked(2), [fetch("a")]);
+        // whose piece alone it takes
+        b.tell(3, piece("a", 1));
+        assert_eq!(b.missing(3), [blob("a")]);
         // With no primary there is nobody to ask
         b.at(3, |group, now, _, out| group.configure(now, Config { primary: None, ..config(3) }, out));
         b.pass(ms(100));
