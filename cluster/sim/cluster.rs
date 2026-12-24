@@ -237,6 +237,7 @@ impl Host {
                 }
                 Event::Flushed(group, count) => self.node.flushed(now, group, count, &mut self.io),
                 Event::Whole(group, object, whole) => self.node.whole(now, group, object, whole, &mut self.io),
+                Event::Copies(..) => {}
             }
         }
     }
@@ -678,7 +679,7 @@ impl Checker {
         assert!(members.len() >= min, "3.5: {group:?} commits with {members:?} in sync, and its pool asks for {min}");
         let made = self.made.entry(group).or_insert_with(|| {
             let mut store = Model::default();
-            store.request(group, Request::Create { key: pools[&group.pool].key });
+            store.request(group, Request::Create { key: pools[&group.pool].key, copies: 1 });
             Made { store, was: BTreeMap::new() }
         });
         for (seq, (entry, _)) in (have + 1..).zip(new) {

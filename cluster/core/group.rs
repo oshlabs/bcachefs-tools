@@ -1330,7 +1330,7 @@ mod tests {
             let now = Instant::from_nanos(1_000_000_000);
             let replica = |node: u32| {
                 let mut store = Model::default();
-                store.request(GROUP, Request::Create { key: KEY });
+                store.request(GROUP, Request::Create { key: KEY, copies: 1 });
                 let new = held(NEW, Vec::new());
                 let group = Group::new(tuning.clone(), start(node), KEY, config(1), now, &new, &mut Out::default());
                 (n(node), Replica { group, store, answers: VecDeque::new() })
@@ -1378,7 +1378,7 @@ mod tests {
                     Event::Whole(_, object, whole) => {
                         self.at(node, |group, now, _, out| group.whole(now, object, whole, out));
                     }
-                    Event::Persisted(_) => {}
+                    Event::Persisted(_) | Event::Copies(..) => {}
                 }
             }
         }

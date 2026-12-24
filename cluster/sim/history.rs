@@ -121,7 +121,7 @@ impl History {
         mut each: impl FnMut(&Model, Option<(&ObjectId, usize)>),
     ) -> Model {
         let mut store = Model::default();
-        store.request(group, Request::Create { key: of.key });
+        store.request(group, Request::Create { key: of.key, copies: 1 });
         each(&store, None);
         let mut entries: BTreeMap<ObjectId, usize> = BTreeMap::new();
         for (seq, (entry, _)) in (1..).zip(log) {

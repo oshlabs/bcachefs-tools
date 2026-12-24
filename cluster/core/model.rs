@@ -7,6 +7,11 @@
 //! Nothing is durable before flush() makes it so, and crash() takes what is
 //! not. A request that the contract does not allow is a bug of the core that
 //! made it, and panics.
+//!
+//! A store has disks. The bytes of a blob are on as many of them as its group
+//! keeps local copies, and are lost with the last of those. All else is
+//! metadata, which a store keeps on two disks and does not lose
+//! (doc/cluster/store.md, Dead disks and media errors).
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -25,13 +30,16 @@ type Name = (NameHash, ObjectId);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Data {
-    Blob(Bytes),
+    /// With the disks that its bytes are on, a bit each.
+    Blob(Bytes, u8),
     Map(Keys),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Group {
     key:        HashKey,
+    /// The local copies that the bytes of a blob are kept in.
+    copies:     u8,
     base:       u64,
     base_epoch: Epoch,
     /// An entry keeps the bytes of its write until it is applied.
@@ -49,6 +57,20 @@ struct Group {
 
 fn first(hash: NameHash) -> Name {
     (hash, ObjectId { kind: Kind::Blob, name: Bytes(Vec::new()) })
+}
+
+/// The disks for the bytes of a blob that are on @on: those of them that
+/// work, @copies at the most, and of the others that work as many as that
+/// leaves room for, from where the blob hashes on.
+fn spread(on: u8, disks: u8, copies: u8, hash: NameHash) -> u8 {
+    let mut on = on & disks;
+    while on.count_ones() > copies as u32 {
+        on &= on - 1;
+    }
+    let free: Vec<u8> = (0..8).map(|disk| 1 << disk).filter(|disk| disks & !on & disk != 0).collect();
+    let more = disks.count_ones().min(copies as u32) - on.count_ones();
+    let first = (hash.0 >> 16) as usize % free.len().max(1);
+    free.iter().cycle().skip(first).take(more as usize).fold(on, |on, disk| on | disk)
 }
 
 /// The first @limit of @names, and then those that hash as the last of them
@@ -95,24 +117,46 @@ impl Group {
         }
     }
 
-    fn apply(&mut self, id: GroupId, seq: u64, events: &mut Vec<Event>) {
+    /// The bytes of each blob go to the disks that work. A blob that is on
+    /// none of them is lost: it is missing as of what is applied, as one
+    /// that was found to differ (4.5).
+    fn place(&mut self, id: GroupId, disks: u8, events: &mut Vec<Event>) {
+        let (copies, mut gone) = (self.copies, Vec::new());
+        for (name, (_, data)) in &mut self.held {
+            match data {
+                Data::Blob(_, on) if *on & disks != 0 => *on = spread(*on, disks, copies, name.0),
+                Data::Blob(..) => gone.push(name.clone()),
+                Data::Map(_) => {}
+            }
+        }
+        for name in gone {
+            self.held.remove(&name);
+            self.lost(id, name, self.applied, events);
+        }
+        if disks.count_ones() >= copies as u32 {
+            events.push(Event::Copies(id, copies));
+        }
+    }
+
+    fn apply(&mut self, id: GroupId, seq: u64, disks: u8, events: &mut Vec<Event>) {
         let (entry, payload) = &mut self.log[(seq - self.base - 1) as usize];
         let (object, action, payload) = (entry.object(), entry.action, payload.take());
         let version = Version { epoch: entry.epoch, seq };
         let name = self.name(object);
         let whole = self.whole(&name);
+        let on = spread(0, disks, self.copies, name.0);
         match (action, payload) {
             (Action::Delete { .. }, _) => {
                 self.held.remove(&name);
                 self.found(id, name, events);
             }
             (Action::Put, Some(bytes)) => {
-                self.held.insert(name.clone(), (version, Data::Blob(bytes)));
+                self.held.insert(name.clone(), (version, Data::Blob(bytes, on)));
                 self.found(id, name, events);
             }
             (Action::Write { at }, Some(bytes)) if whole => {
-                let blob = self.held.entry(name).or_insert((version, Data::Blob(Bytes(Vec::new()))));
-                let Data::Blob(Bytes(data)) = &mut blob.1 else { unreachable!("a blob") };
+                let blob = self.held.entry(name).or_insert((version, Data::Blob(Bytes(Vec::new()), on)));
+                let Data::Blob(Bytes(data), _) = &mut blob.1 else { unreachable!("a blob") };
                 let (at, end) = (at as usize, at as usize + bytes.0.len());
                 data.resize(data.len().max(end), 0);
                 data[at..end].copy_from_slice(&bytes.0);
@@ -139,12 +183,25 @@ impl Group {
         }
     }
 
-    fn install(&mut self, id: GroupId, name: Bytes, as_of: u64, content: Content, events: &mut Vec<Event>) -> bool {
-        let (kind, held) = match content {
-            Content::Blob(blob) => (Kind::Blob, blob.map(|(version, bytes)| (version, Data::Blob(bytes)))),
-            Content::Map(map) => (Kind::Map, map.map(|(version, keys)| (version, Data::Map(keys)))),
+    fn install(
+        &mut self,
+        id: GroupId,
+        name: Bytes,
+        as_of: u64,
+        content: Content,
+        disks: u8,
+        events: &mut Vec<Event>,
+    ) -> bool {
+        let kind = match content {
+            Content::Blob(_) => Kind::Blob,
+            Content::Map(_) => Kind::Map,
         };
         let name = self.name(ObjectId { kind, name });
+        let on = spread(0, disks, self.copies, name.0);
+        let held = match content {
+            Content::Blob(blob) => blob.map(|(version, bytes)| (version, Data::Blob(bytes, on))),
+            Content::Map(map) => map.map(|(version, keys)| (version, Data::Map(keys))),
+        };
         assert!(as_of <= self.applied, "{:?} as of {as_of} is ahead: {}", name.1, self.span());
         if self.missing.get(&name).is_none_or(|x| as_of < *x) {
             return false;
@@ -162,8 +219,12 @@ impl Group {
         true
     }
 
-    fn change(&mut self, id: GroupId, request: Request, events: &mut Vec<Event>) -> Answer {
+    fn change(&mut self, id: GroupId, request: Request, disks: u8, events: &mut Vec<Event>) -> Answer {
         match request {
+            Request::Copies { copies } => {
+                self.copies = copies;
+                self.place(id, disks, events);
+            }
             Request::Append { entries } => {
                 for (entry, payload) in entries {
                     let bytes = match payload {
@@ -190,7 +251,7 @@ impl Group {
                 assert!(upto <= self.end(), "no entry {upto} to apply: {}", self.span());
                 while self.applied < upto {
                     self.applied += 1;
-                    self.apply(id, self.applied, events);
+                    self.apply(id, self.applied, disks, events);
                 }
             }
             Request::Differs { object } => {
@@ -198,7 +259,7 @@ impl Group {
                 self.lost(id, name, self.applied, events);
             }
             Request::Install { name, as_of, content } => {
-                return Answer::Installed(self.install(id, name, as_of, content, events));
+                return Answer::Installed(self.install(id, name, as_of, content, disks, events));
             }
             Request::Scanned { upto } => {
                 let cursor = self.cursor.expect("a backfill");
@@ -241,14 +302,14 @@ impl Group {
             }
             Request::Read { name, at, len } => Answer::Read(self.find(Kind::Blob, name).map(|blob| {
                 blob.map(|(version, data)| {
-                    let Data::Blob(Bytes(data)) = data else { unreachable!("a blob") };
+                    let Data::Blob(Bytes(data), _) = data else { unreachable!("a blob") };
                     let within = |at: u64| data.len().min(at as usize);
                     (Bytes(data[within(at)..within(at.saturating_add(len))].to_vec()), data.len() as u64, *version)
                 })
             })),
             Request::Stat { object } => Answer::Stat(self.find(object.kind, object.name).map(|held| {
                 held.map(|(version, data)| match data {
-                    Data::Blob(bytes) => (*version, bytes.0.len() as u64),
+                    Data::Blob(bytes, _) => (*version, bytes.0.len() as u64),
                     Data::Map(keys) => (*version, keys.len() as u64),
                 })
             })),
@@ -268,7 +329,7 @@ impl Group {
             })),
             Request::Fetch { object } => Answer::Fetched(self.find(object.kind, object.name).map(|held| {
                 let content = match (object.kind, held.cloned()) {
-                    (_, Some((version, Data::Blob(bytes)))) => Content::Blob(Some((version, bytes))),
+                    (_, Some((version, Data::Blob(bytes, _)))) => Content::Blob(Some((version, bytes))),
                     (_, Some((version, Data::Map(keys)))) => Content::Map(Some((version, keys))),
                     (Kind::Blob, None) => Content::Blob(None),
                     (Kind::Map, None) => Content::Map(None),
@@ -291,18 +352,27 @@ impl Group {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct State {
     groups:  BTreeMap<GroupId, Group>,
     records: BTreeMap<RecordKey, Vec<u8>>,
+    /// The disks that work, a bit each.
+    disks:   u8,
 }
 
 impl State {
+    fn place(&mut self, events: &mut Vec<Event>) {
+        let disks = self.disks;
+        self.groups.iter_mut().for_each(|(id, group)| group.place(*id, disks, events));
+    }
+
     fn change(&mut self, id: GroupId, request: Request, events: &mut Vec<Event>) -> Answer {
+        let disks = self.disks;
         match request {
-            Request::Create { key } => {
+            Request::Create { key, copies } => {
                 let group = Group {
                     key,
+                    copies,
                     base: 0,
                     base_epoch: Epoch(0),
                     log: VecDeque::new(),
@@ -318,7 +388,7 @@ impl State {
                 self.groups.remove(&id).expect("a replica to drop");
                 Answer::Done
             }
-            request => self.groups.get_mut(&id).expect("a replica").change(id, request, events),
+            request => self.groups.get_mut(&id).expect("a replica").change(id, request, disks, events),
         }
     }
 }
@@ -330,7 +400,6 @@ enum Asked {
     Persist(Persist),
 }
 
-#[derive(Default)]
 pub struct Model {
     now:     State,
     durable: State,
@@ -347,7 +416,29 @@ pub struct Model {
     full:    bool,
 }
 
+impl Default for Model {
+    fn default() -> Model {
+        Model::new(1)
+    }
+}
+
 impl Model {
+    /// A store of so many disks, eight at the most.
+    pub fn new(disks: u8) -> Model {
+        assert!((1..=8).contains(&disks), "a store of {disks} disks");
+        let state = State { groups: BTreeMap::new(), records: BTreeMap::new(), disks: u8::MAX >> (8 - disks) };
+        Model {
+            now:     state.clone(),
+            durable: state,
+            asked:   VecDeque::new(),
+            staged:  BTreeMap::new(),
+            data:    0,
+            counted: BTreeMap::new(),
+            events:  Vec::new(),
+            full:    false,
+        }
+    }
+
     pub fn request(&mut self, group: GroupId, mut request: Request) -> Answer {
         match &mut request {
             Request::Stage { object, payload } => {
@@ -392,18 +483,22 @@ impl Model {
         });
         let told = self.events.len();
         let answer = self.now.change(group, request.clone(), &mut self.events);
-        // A replica says that it is whole, or done with its backfill, only
-        // of what a crash cannot take back. And one that is dropped is not
-        // there to be told of: the next of its group counts from nothing.
+        // A replica says that it is whole, or done with its backfill, or
+        // that it keeps more copies, only of what a crash cannot take back.
+        // And one that is dropped is not there to be told of: the next of
+        // its group counts from nothing.
         let whole = matches!(request, Request::Apply { .. } | Request::Install { .. }) && self.events.len() > told;
-        let durably = whole || matches!(request, Request::Scanned { .. } | Request::Drop);
+        let durably = whole || matches!(request, Request::Scanned { .. } | Request::Copies { .. } | Request::Drop);
         let dropped = request == Request::Drop;
         self.asked.push_back(Asked::Change(group, request, counted));
         if durably {
             self.flush(self.asked.len());
         }
         if dropped {
-            self.events.retain(|event| !matches!(event, Event::Flushed(of, _) | Event::Whole(of, ..) if *of == group));
+            let of_it = |event: &Event| {
+                matches!(event, Event::Flushed(of, _) | Event::Whole(of, ..) | Event::Copies(of, _) if *of == group)
+            };
+            self.events.retain(|event| !of_it(event));
         }
         answer
     }
@@ -469,6 +564,49 @@ impl Model {
         self.events.clear();
     }
 
+    /// The disks that work, a bit each.
+    pub fn disks(&self) -> u8 {
+        self.now.disks
+    }
+
+    /// What a fault does is one step with all that was asked before it: the
+    /// store records a loss in a transaction of its own, and no crash brings
+    /// the bytes back.
+    fn fault(&mut self, does: impl FnOnce(&mut State, &mut Vec<Event>)) {
+        self.flush(self.asked.len());
+        does(&mut self.now, &mut self.events);
+        self.durable = self.now.clone();
+    }
+
+    /// A disk dies. What it held is copied again from the disks that work,
+    /// which here takes no time.
+    pub fn fail(&mut self, disk: u8) {
+        self.fault(|state, events| {
+            state.disks &= !(1 << disk);
+            assert!(state.disks != 0, "a store that has lost its last disk is a node that is gone");
+            state.place(events);
+        });
+    }
+
+    /// An empty disk takes the place of one that died.
+    pub fn replace(&mut self, disk: u8) {
+        self.fault(|state, events| {
+            state.disks |= 1 << disk;
+            state.place(events);
+        });
+    }
+
+    /// A media error in a blob of which the store has no good copy.
+    pub fn lose(&mut self, group: GroupId, name: Bytes) {
+        self.fault(|state, events| {
+            let replica = state.groups.get_mut(&group).expect("a replica");
+            let (name, applied) = (replica.name(ObjectId { kind: Kind::Blob, name }), replica.applied);
+            if replica.held.remove(&name).is_some() {
+                replica.lost(group, name, applied, events);
+            }
+        });
+    }
+
     /// While it is full, the store stages nothing.
     pub fn full(&mut self, full: bool) {
         self.full = full;
@@ -523,7 +661,7 @@ mod tests {
     impl Bench {
         fn new() -> Bench {
             let mut model = Model::default();
-            model.request(G, Request::Create { key: KEY });
+            model.request(G, Request::Create { key: KEY, copies: 1 });
             Bench(model)
         }
 
@@ -729,7 +867,7 @@ mod tests {
     #[test]
     fn a_replica_is_dropped_with_all_it_has() {
         let mut b = Bench::new();
-        b.0.request(H, Request::Create { key: KEY });
+        b.0.request(H, Request::Create { key: KEY, copies: 1 });
         assert_eq!(b.0.groups().collect::<Vec<_>>(), [G, H]);
         let staged = b.stage("a", "mine").unwrap();
         let put = |payload| Request::Append { entries: vec![(entry(1, "a", Action::Put), payload)] };
@@ -750,7 +888,7 @@ mod tests {
         assert_eq!(b.read("a"), has("mine", 1));
 
         // One that is made again has nothing, and counts from nothing
-        b.0.request(H, Request::Create { key: KEY });
+        b.0.request(H, Request::Create { key: KEY, copies: 1 });
         let empty = Loaded { base: 0, base_epoch: Epoch(0), end: 0, applied: 0, cursor: None };
         assert_eq!(b.0.request(H, Request::Load), Answer::Loaded(empty));
         assert_eq!(b.0.request(H, Request::Fetch { object: blob("a") }), Answer::Fetched(Ok((0, Content::Blob(None)))));
@@ -769,7 +907,7 @@ mod tests {
         let mut b = Bench::new();
         let data = b.stage("a", "one").unwrap();
         b.ask(Request::Drop);
-        b.ask(Request::Create { key: KEY });
+        b.ask(Request::Create { key: KEY, copies: 1 });
         b.ask(Request::Append { entries: vec![(entry(1, "a", Action::Put), Payload::Staged(data))] });
     }
 
@@ -815,7 +953,7 @@ mod tests {
 
         // A write changes nothing, and is the last entry that the blob did not get
         b.run("a", Action::Write { at: 0 }, Some(bytes("bb")));
-        assert_eq!(b.group().held[&b.group().name(blob("a"))], (v(1), Data::Blob(bytes("aaaa"))));
+        assert_eq!(b.group().held[&b.group().name(blob("a"))], (v(1), Data::Blob(bytes("aaaa"), 1)));
         assert_eq!((b.events(), b.read("a")), (vec![], Err(Missing)));
         assert!(!b.install("a", x, Content::Blob(Some((v(2), bytes("as of 2"))))));
 
@@ -925,8 +1063,8 @@ mod tests {
         b.run("m", Action::Batch, Some(batch(&[("k2", Some("new"))])));
         assert_eq!(b.told(), [Event::Whole(G, blob("b"), false), Event::Whole(G, map("m"), false)]);
         let held = |b: &Bench, object: ObjectId| b.group().held.get(&b.group().name(object)).cloned();
-        assert_eq!(held(&b, blob("a")), Some((v(11), Data::Blob(bytes("new")))));
-        assert_eq!(held(&b, blob("b")), Some((v(2), Data::Blob(bytes("old")))));
+        assert_eq!(held(&b, blob("a")), Some((v(11), Data::Blob(bytes("new"), 1))));
+        assert_eq!(held(&b, blob("b")), Some((v(2), Data::Blob(bytes("old"), 1))));
         assert_eq!(held(&b, blob("c")), None);
         assert_eq!(held(&b, map("m")), Some((v(14), Data::Map(keys(&[("k", 5, "old"), ("k2", 14, "new")])))));
 
@@ -1056,7 +1194,7 @@ mod tests {
     #[test]
     fn what_a_crash_would_leave_is_read_without_one() {
         let mut model = Model::default();
-        model.request(G, Request::Create { key: KEY });
+        model.request(G, Request::Create { key: KEY, copies: 1 });
         assert_eq!(model.read_durable(G, Request::Load), None);
         model.flush(1);
 
@@ -1102,11 +1240,161 @@ mod tests {
         assert_eq!((cursor(&mut b), b.read("a"), b.read("b")), (None, has("theirs", lost), Ok(None)));
     }
 
+    const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+    /// A store of @disks disks. Its replica of G keeps @copies local copies,
+    /// and has a blob of each name and a map.
+    fn stocked(disks: u8, copies: u8) -> Bench {
+        let mut model = Model::new(disks);
+        model.request(G, Request::Create { key: KEY, copies });
+        let mut b = Bench(model);
+        NAMES.into_iter().for_each(|name| {
+            b.put(name, name);
+        });
+        b.run("m", Action::Batch, Some(batch(&[("k", Some("1"))])));
+        b.events();
+        b
+    }
+
+    /// The blobs that the store has no more.
+    fn gone(b: &mut Bench) -> Vec<&'static str> {
+        NAMES.into_iter().filter(|name| b.read(name) == Err(Missing)).collect()
+    }
+
+    fn copies(b: &mut Bench) -> Vec<Event> {
+        b.events().into_iter().filter(|event| matches!(event, Event::Copies(..))).collect()
+    }
+
+    #[test]
+    fn a_blob_in_one_local_copy_goes_with_the_disk_that_it_is_on() {
+        // Each is on one disk of the three, and they are not all on one
+        let took = [0, 1, 2].map(|disk| {
+            let mut b = stocked(3, 1);
+            b.0.fail(disk);
+            gone(&mut b)
+        });
+        let mut all = took.concat();
+        all.sort();
+        assert_eq!(all, NAMES);
+        assert!(took.iter().all(|took| took.len() < NAMES.len()));
+
+        let mut b = stocked(3, 1);
+        let applied = b.group().applied;
+        b.0.fail(0);
+        let lost: Vec<ObjectId> = took[0].iter().map(|name| blob(name)).collect();
+        let mut told: Vec<ObjectId> = b.told().into_iter().map(|event| match event {
+            Event::Whole(G, object, false) => object,
+            other => panic!("{other:?} of a disk that died"),
+        }).collect();
+        told.sort();
+        assert_eq!(told, lost);
+        let mut listed = b.missing();
+        listed.sort();
+        assert_eq!(listed, lost);
+        for object in lost {
+            assert_eq!(b.ask(Request::Stat { object: object.clone() }), Answer::Stat(Err(Missing)));
+            assert_eq!(b.ask(Request::Fetch { object }), Answer::Fetched(Err(Missing)));
+        }
+        // A map is no bytes on a disk
+        let got = Answer::Got(Ok(Some(vec![Some((v(applied), bytes("1")))])));
+        assert_eq!(b.ask(Request::Get { name: bytes("m"), keys: vec![bytes("k")] }), got);
+
+        // What is lost is missing as of what was applied then (4.5): a part
+        // of it changes nothing, and it takes an install as of there or later
+        let name = took[0][0];
+        let part = b.run(name, Action::Write { at: 0 }, Some(bytes("x")));
+        assert_eq!((b.read(name), b.told()), (Err(Missing), vec![]));
+        assert!(!b.install(name, applied, Content::Blob(Some((v(1), bytes("theirs"))))));
+        assert!(b.install(name, part, Content::Blob(Some((v(part), bytes("theirs"))))));
+        assert_eq!((b.read(name), b.told()), (has("theirs", part), vec![Event::Whole(G, blob(name), true)]));
+        // And it is on a disk that works: the one that died held nothing of
+        // it, and neither does the disk that takes its place
+        b.0.replace(0);
+        b.0.fail(0);
+        assert!(!gone(&mut b).contains(&name));
+    }
+
+    #[test]
+    fn a_blob_in_two_local_copies_outlives_a_disk_and_is_copied_again() {
+        let mut b = stocked(3, 2);
+        b.0.fail(0);
+        assert_eq!((gone(&mut b), copies(&mut b)), (vec![], vec![Event::Copies(G, 2)]));
+        // With one disk left there is nowhere to keep a second copy
+        b.0.fail(1);
+        assert_eq!((gone(&mut b), copies(&mut b)), (vec![], vec![]));
+        b.put("new", "new");
+        b.0.replace(0);
+        assert_eq!(copies(&mut b), [Event::Copies(G, 2)]);
+        b.0.fail(2);
+        assert_eq!((gone(&mut b), b.read("new")), (vec![], has("new", 10)));
+    }
+
+    #[test]
+    fn a_disk_takes_what_it_held_for_good_and_nothing_that_was_asked_before() {
+        let mut b = stocked(2, 1);
+        b.put("late", "late");
+        assert!(b.0.asked() > 0);
+        b.0.fail(0);
+        assert_eq!(b.0.asked(), 0);
+        let (took, late) = (gone(&mut b), b.read("late"));
+        assert!(!took.is_empty() && took.len() < NAMES.len());
+        b.0.crash();
+        assert_eq!((gone(&mut b), b.read("late")), (took, late));
+        assert_eq!(b.0.now, b.0.durable);
+    }
+
+    #[test]
+    #[should_panic(expected = "its last disk")]
+    fn a_store_does_not_outlive_its_last_disk() {
+        let mut b = stocked(2, 2);
+        b.0.fail(1);
+        b.0.fail(0);
+    }
+
+    #[test]
+    fn a_media_error_takes_the_one_blob() {
+        let mut b = stocked(1, 1);
+        b.0.lose(G, bytes("c"));
+        assert_eq!((gone(&mut b), b.told()), (vec!["c"], vec![Event::Whole(G, blob("c"), false)]));
+        // Where there are no bytes there is nothing to lose
+        b.0.lose(G, bytes("c"));
+        b.0.lose(G, bytes("none"));
+        assert_eq!((b.told(), b.missing()), (vec![], vec![blob("c")]));
+        b.put("c", "again");
+        assert_eq!(gone(&mut b), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn the_store_says_when_the_local_copies_are_in_place() {
+        let mut b = stocked(1, 1);
+        b.ask(Request::Copies { copies: 2 });
+        assert_eq!((copies(&mut b), b.0.asked()), (vec![], 0));
+        b.0.replace(1);
+        assert_eq!(copies(&mut b), [Event::Copies(G, 2)]);
+        // It is so for good when the store says it
+        b.0.crash();
+        b.0.fail(0);
+        assert_eq!(gone(&mut b), Vec::<&str>::new());
+
+        b.0.replace(0);
+        b.ask(Request::Copies { copies: 1 });
+        assert_eq!(copies(&mut b), [Event::Copies(G, 2), Event::Copies(G, 1)]);
+        b.0.fail(0);
+        b.0.replace(0);
+        let took = gone(&mut b);
+        b.0.fail(1);
+        assert_eq!(gone(&mut b).len(), NAMES.len());
+        assert!(took.len() < NAMES.len());
+    }
+
     const H: GroupId = GroupId { pool: PoolId(1), index: 1 };
 
     enum Op {
         Ask(GroupId, Request),
         Persist(Persist),
+        Fail(u8),
+        Replace(u8),
+        Lose(GroupId, Bytes),
     }
 
     fn act(model: &mut Model, op: &Op) {
@@ -1115,6 +1403,9 @@ mod tests {
                 model.request(*group, request.clone());
             }
             Op::Persist(persist) => model.persist(persist.clone()),
+            Op::Fail(disk) => model.fail(*disk),
+            Op::Replace(disk) => model.replace(*disk),
+            Op::Lose(group, name) => model.lose(*group, name.clone()),
         }
     }
 
@@ -1144,8 +1435,18 @@ mod tests {
             return Op::Persist(Persist { seq: *persists, ops: vec![op] });
         }
         let id = if r.chance(1, 5) { H } else { G };
-        let Some(group) = model.now.groups.get(&id) else { return Op::Ask(id, Request::Create { key: KEY }) };
-        let request = match r.below(14) {
+        let Some(group) = model.now.groups.get(&id) else {
+            return Op::Ask(id, Request::Create { key: KEY, copies: r.range(1, 2) as u8 });
+        };
+        if r.chance(1, 12) {
+            let disk = r.below(3) as u8;
+            return match (model.disks() & (1 << disk) != 0, r.chance(1, 2)) {
+                (true, true) if model.disks().count_ones() > 1 => Op::Fail(disk),
+                (false, _) => Op::Replace(disk),
+                _ => Op::Lose(id, written(r, 1).0.name),
+            };
+        }
+        let request = match r.below(15) {
             0..=3 => {
                 let (entry, payload) = written(r, 1);
                 let payload = payload.filter(|_| r.chance(3, 4)).map_or(Payload::Absent, Payload::Inline);
@@ -1173,6 +1474,7 @@ mod tests {
                 }
                 None => Request::Restart { base: group.end() + r.below(3), epoch: Epoch(1) },
             },
+            13 => Request::Copies { copies: r.range(1, 3) as u8 },
             _ if id == H => Request::Drop,
             _ => Request::Restart { base: group.end() + r.below(3), epoch: Epoch(1) },
         };
@@ -1184,7 +1486,7 @@ mod tests {
         let (mut crashed_with, mut kept) = (0, 0);
         for seed in 0..500 {
             let mut r = Rng::new(seed);
-            let (mut model, mut ops, mut persists) = (Model::default(), Vec::new(), 0);
+            let (mut model, mut ops, mut persists) = (Model::new(3), Vec::new(), 0);
             let (mut persisted, mut flushed) = (None, None);
             for _ in 0..r.range(1, 80) {
                 let op = allowed(&model, &mut r, &mut persists);
@@ -1197,7 +1499,7 @@ mod tests {
                     match event {
                         Event::Persisted(seq) => persisted = Some(seq),
                         Event::Flushed(G, counted) => flushed = Some(counted),
-                        Event::Flushed(..) | Event::Whole(..) => {}
+                        Event::Flushed(..) | Event::Whole(..) | Event::Copies(..) => {}
                     }
                 }
             }
@@ -1206,7 +1508,7 @@ mod tests {
             kept += durable;
             model.crash();
 
-            let mut prefix = Model::default();
+            let mut prefix = Model::new(3);
             ops[..durable].iter().for_each(|op| act(&mut prefix, op));
             prefix.flush(prefix.asked());
             assert_eq!(model.now, prefix.now, "seed {seed}");
@@ -1215,7 +1517,7 @@ mod tests {
             // What was told is of that prefix, and all that was to tell of it
             let mut last = ops[..durable].iter().filter_map(|op| match op {
                 Op::Persist(persist) => Some(persist.seq),
-                Op::Ask(..) => None,
+                _ => None,
             });
             let counted = ops[..durable].iter().filter(|op| {
                 matches!(op, Op::Ask(G, Request::Append { .. } | Request::Truncate { .. } | Request::Restart { .. }))

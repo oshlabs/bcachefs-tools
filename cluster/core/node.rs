@@ -245,7 +245,8 @@ impl Node {
                     loading.insert(*id, None);
                 }
             } else if !dropping.contains(id) {
-                io.ask.push((*id, OWN, Request::Create { key: map.pools()[&id.pool].key }));
+                let copies = map.groups()[id].replicas[&me].copies;
+                io.ask.push((*id, OWN, Request::Create { key: map.pools()[&id.pool].key, copies }));
                 held.insert(*id);
                 new.push((*id, config));
             }
@@ -612,6 +613,7 @@ mod tests {
                                 }
                                 Event::Flushed(group, count) => node.flushed(self.now, group, count, io),
                                 Event::Whole(group, object, whole) => node.whole(self.now, group, object, whole, io),
+                                Event::Copies(..) => {}
                             }
                         }
                         !events.is_empty()
