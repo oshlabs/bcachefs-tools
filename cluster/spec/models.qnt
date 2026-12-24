@@ -131,19 +131,46 @@ module three {
       .then(markDownTo("b", Map("g" -> "c")))
       .then(markDownTo("c", Map("g" -> "a")))
 
-  /// The first to fail returns first. It is named, has the others taken out
-  /// of the set, and holds what the three had committed.
-  run allDownTest =
+  /// The first to fail returns first. It is named, and holds what the three
+  /// had committed.
+  run alone =
     allDown
       .expect(cfgNow("g").primary == NoNode and cfgNow("g").insync == Set("a", "b", "c"))
       .then(restartTo("a", Map("g" -> "a")))
       .then(markUp("a"))
       .then(name("g", "a"))
       .then(heartbeat("a"))
-      .then(shrink("g", "b"))
-      .then(shrink("g", "c"))
-      .expect(cfgNow("g").primary == "a" and cfgNow("g").insync == Set("a"))
+      .expect(cfgNow("g").primary == "a")
       .expect(at("a").log == ghost.committed.get("g") and at("a").log.length() == 1)
+
+  /// It has neither of the others taken out: the pool asks for two in sync,
+  /// and one would be left.
+  run aloneTest = alone.then(shrink("g", "b")).fail()
+
+  /// When a second is back the third is taken out, and the two go on.
+  run secondTest =
+    alone
+      .then(restartTo("b", Map("g" -> "a")))
+      .then(markUp("b"))
+      .then(shrink("g", "c"))
+      .expect(cfgNow("g").insync == Set("a", "b"))
+      .then(heartbeat("a"))
+      .then(heartbeat("b"))
+      .then(sendFrom("a", "g", "b", 0, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w2"))
+      .then(flush("a", "g"))
+      .then(sendFrom("a", "g", "b", 1, false))
+      .then(extend("b"))
+      .then(hear("b", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(reply("a", "g", "w2"))
+      .expect(ghost.replied == Set(("g", "w2")) and ghost.fewest == 2)
 
   /// c is away for a write to x, returns, gets the entry without its
   /// payload and is promoted: in sync, and without x.
@@ -287,6 +314,58 @@ module grow {
     LeaseForWrites = true,
     Flaws = Set()
   ).* from "./group"
+}
+
+/// One node of a pool that asks for two in sync, and a second that is
+/// added: a group that starts below its minimum.
+module under {
+  import group(
+    Nodes = Set("a", "b"),
+    Groups = Set("g"),
+    Reqs = Set("w1", "w2"),
+    ObjOf = Map("w1" -> "x", "w2" -> "y"),
+    Partial = Set(),
+    Deletes = Set(),
+    InitInSync = Set("a"),
+    InitPrimary = "a",
+    Replicas = 2,
+    MinInSync = 2,
+    MaxEpoch = 10,
+    LeaseForWrites = true,
+    Flaws = Set()
+  ).* from "./group"
+
+  /// 3.5: alone, the node takes no write.
+  run aloneTest =
+    init
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .fail()
+
+  /// With the second in sync the group writes, and commits on both.
+  run joinedTest =
+    init
+      .then(heartbeat("a"))
+      .then(addLearner("g", "b"))
+      .then(heartbeat("a"))
+      .then(heartbeat("b"))
+      .then(sendFrom("a", "g", "b", 0, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .then(propose("a", "g", "b"))
+      .then(promote)
+      .expect(cfgNow("g").insync == Set("a", "b"))
+      .then(heartbeat("a"))
+      .then(heartbeat("b"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .then(flush("a", "g"))
+      .then(sendFrom("a", "g", "b", 0, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .then(commit("a", "g"))
+      .expect(ghost.committed.get("g").length() == 1 and ghost.fewest == 2)
 }
 
 /// One node, and a second that is added when the first has trimmed its

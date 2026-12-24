@@ -59,7 +59,7 @@ breaks() {
 }
 
 expect "types" "$quint" typecheck models.qnt
-for module in three fill gone; do
+for module in three under fill gone; do
     expect "$module: the scenarios" \
         "$quint" test models.qnt --main=$module --max-samples=20
 done
@@ -67,6 +67,7 @@ done
 holds three calm 120
 holds two calm 120
 holds grow calm 120
+holds under calm 120
 holds fill calm 120
 holds gone calm 120
 holds groups calm 120
@@ -80,15 +81,15 @@ done
 
 if [ "${1:-}" = all ]; then
     # Each flaw in the bound where the simulator reaches it soonest.
-    for flaw in ack-log-end old-epoch uncounted commit-below serve-early \
-            reply-early retry lease fence drop-last heir-down \
-            stale-proposal propose-early propose-behind strip-any \
-            remove-needed; do
+    for flaw in ack-log-end old-epoch uncounted serve-early reply-early \
+            retry lease fence shrink-below heir-down stale-proposal \
+            propose-early propose-behind strip-any remove-needed; do
         breaks three $flaw calm 120
     done
     for flaw in unflushed resume; do
         breaks two $flaw calm 120
     done
+    breaks under commit-below calm 120
     for flaw in fetch-ahead fetch-old fetch-missing take-short write-short; do
         breaks grow $flaw calm 120
     done

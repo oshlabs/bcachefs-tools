@@ -331,14 +331,15 @@ module group {
   }
 
   /// 3.5. Who asks, and why, does not matter to safety: the authority may
-  /// take any member but the primary out of the in-sync set, at any time.
+  /// take any member but the primary out of the in-sync set, at any time
+  /// that leaves the minimum in sync and up. So the last member stays too.
   action shrink(g: Group, m: Node): bool = {
     val c = cfgNow(g)
     all {
       canChange,
       c.insync.contains(m),
       m != c.primary,
-      c.insync.size() > 1 or flaw("drop-last"),
+      upInSync(cur, g).exclude(Set(m)).size() >= MinInSync or flaw("shrink-below"),
       decides(g, demoted(c, epoch + 1, m), "shrink"),
     }
   }
@@ -521,7 +522,7 @@ module group {
       me.phase == "serving",
       held.select(x => x.req == r).length() == 0 or flaw("retry"),
       not(ghost.expired.contains((g, r))),
-      c.insync.size() >= MinInSync,
+      upInSync(maps[nodes.get(p).applied], g).size() >= MinInSync or flaw("commit-below"),
       Partial.contains(r) implies
         (wholeBefore(me, ObjOf.get(r), me.log.length() + 1) or flaw("write-short")),
       stores(p, g, { ...me, log: me.log.append({ epoch: c.epoch, req: r }) }),
@@ -1218,6 +1219,15 @@ module group {
   /// I14: a replica that is being backfilled is not in sync (4.1).
   invariant inSyncAreFilled =
     Groups.forall(g => cfgNow(g).insync.forall(m => replicas.get((m, g)).unscanned == Set()))
+
+  /// I16: no change makes an in-sync set smaller than the minimum. With I3,
+  /// a group that has the minimum in sync keeps that many nodes, known to
+  /// the map, whose logs hold what was committed.
+  invariant minimumStays =
+    maps.indices().forall(e => Groups.forall(g => {
+      val members = maps[e].groups.get(g).insync.size()
+      e == 0 or members >= MinInSync or members >= maps[e - 1].groups.get(g).insync.size()
+    }))
 
   // ----------------------------------------------------------- observations
 

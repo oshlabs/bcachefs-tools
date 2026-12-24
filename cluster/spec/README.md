@@ -15,7 +15,8 @@ here first. Rule and invariant numbers are the protocol's.
 
 - **The authority** is one sequence of maps. A command makes the next map in
   one step, so Raft is not modelled. Every command of protocol 2.2 that
-  touches a group is there; a shrink may happen at any time, whoever asks.
+  touches a group is there; a shrink may happen whenever it leaves the
+  group its minimum in sync and up, whoever asks.
 - **A lease** is, in `group.qnt`, a flag. A node gets it with a heartbeat,
   which also brings it the current map, and loses it when its own clock says
   so, at the latest when the authority marks the node down. That last part
@@ -81,6 +82,7 @@ beyond.
 | I14 | `inSyncAreFilled` | No in-sync member is being backfilled. |
 | G6 | `repliedIsCommitted` | An answered request is committed. |
 | I15 | `partsMeetWholes` | When a change to part of an object is committed, every replica that counted for it holds the object whole, or lost it since it took the change. |
+| I16 | `minimumStays` | No change of a group makes its in-sync set smaller than the minimum. |
 | Claim A | `downHasNoLease`, in `lease.qnt` | A node the map says is down holds no lease. |
 
 I5 is linearizability, which these models do not state as such. Its parts
@@ -97,7 +99,9 @@ column says which it finds. Most flaws are tried in the bound `three`;
 `unflushed` and `resume` in `two`, the three about fetching and the two
 of G9 in `grow`, and those about trimming and backfill in `fill`, where
 the simulator reaches them far sooner. `confirm-ahead` needs an object
-that is deleted, which the bound `gone` has.
+that is deleted, which the bound `gone` has, and `commit-below` a group
+below its minimum. No shrink leaves one there, so the bound `under`
+starts with one.
 
 | Flaw | The rule it switches off | Breaks |
 |---|---|---|
@@ -107,14 +111,14 @@ that is deleted, which the bound `gone` has.
 | `write-short` | G9: so does the primary that appends it | I15 |
 | `unflushed` | G4: the commit point is durable on the primary | I3, I4, I12 |
 | `uncounted` | 3.5: a learner counts in G4 once its promotion is proposed | I3 |
-| `commit-below` | 3.5: nothing is committed below the minimum | I12 |
+| `commit-below` | 3.5: nothing is written or committed below the minimum | I12 |
 | `serve-early` | G8: a new primary commits its log before it serves | I5 |
 | `reply-early` | G6 | G6 |
 | `retry` | 3.7: a request that is in the log is not appended again | I6 |
 | `resume` | 2.4: a start gives the groups the node led a new epoch | I1, I2 |
 | `lease` | Claim A | I1 |
 | `fence` | P2 | I1 |
-| `drop-last` | 3.5: the last in-sync member stays | I7 |
+| `shrink-below` | 3.5: a member is taken out only if the minimum stays in sync and up | I16 |
 | `heir-down` | 3.5: a group goes only to a member that the map says is up | I13 |
 | `stale-proposal` | 2.2: a command names the epoch it was computed against | I3 |
 | `propose-early` | 3.5: a primary that is still starting proposes only a learner that holds its whole log | I3 |
@@ -140,7 +144,9 @@ also to the groups that it does not lead, and the authority promotes no
 learner that is down. With a node that is marked down staying in the
 in-sync sets, neither keeps an invariant. They keep a group from waiting
 for a member it need not have, which is progress, and the models check
-safety only.
+safety only. The same goes for half of the rule about a shrink: I16
+counts the members that stay, up or down, and that they are up is what
+lets the group go on.
 
 In `lease.qnt`: `unconfirmed` (L2: a leader that was replaced
 acknowledges a heartbeat that reached it afterwards), `acks-while-pending`
@@ -152,7 +158,7 @@ Each breaks claim A.
 ## Running
 
     npm ci
-    ./check.sh          # about two minutes on 32 cores
+    ./check.sh          # about three minutes on 32 cores
     ./check.sh all      # every flaw, and Apalache: about an hour
 
 Apalache needs the `java` on the path to be Java 17 or later; `JAVA_HOME`
