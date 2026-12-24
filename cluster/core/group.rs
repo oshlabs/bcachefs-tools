@@ -50,7 +50,8 @@ pub struct Config {
     pub replicas: BTreeMap<NodeId, (Role, Incarnation)>,
     /// Those of them whose nodes the map has down.
     pub down:     BTreeSet<NodeId>,
-    /// Of the pool: with fewer in sync the group commits nothing (3.5).
+    /// Of the pool: with fewer in sync the group commits nothing, and with
+    /// fewer of them up it takes no write and lets no member go (3.5).
     pub min:      u8,
     /// The group is to go to another member: its target has no place for
     /// its primary, and has one for a member that is in sync and up (5).
@@ -60,6 +61,17 @@ pub struct Config {
 impl Config {
     fn in_sync(&self, node: &NodeId) -> bool {
         self.replicas.get(node).is_some_and(|(role, _)| *role == Role::InSync)
+    }
+
+    /// The members in sync whose nodes the map has up.
+    fn up(&self) -> impl Iterator<Item = &NodeId> {
+        self.replicas.keys().filter(|node| self.in_sync(node) && !self.down.contains(*node))
+    }
+
+    /// 3.5: whether the group commits without @node, a member of it: as
+    /// many others as the pool asks for are in sync and up.
+    fn spares(&self, node: &NodeId) -> bool {
+        self.in_sync(node) && self.up().filter(|other| *other != node).count() >= self.min as usize
     }
 }
 
@@ -227,17 +239,13 @@ impl Group {
 
     pub fn deadline(&self) -> Option<Instant> {
         let lead = self.lead.as_ref()?;
-        let waited = |node: &NodeId| !lead.wanted && self.config.in_sync(node);
+        let waited = |node: &NodeId| !lead.wanted && self.config.spares(node);
         let slow = |node: &NodeId, peer: &Peer| peer.slow.filter(|_| waited(node)).map(|(_, at)| at);
         lead.peers.iter().flat_map(|(node, peer)| [peer.tell, peer.resend, slow(node, peer)]).flatten().min()
     }
 
     fn epoch_at(&self, seq: u64) -> Epoch {
         *self.epochs.range(..=seq).next_back().expect("an entry that the log has, or begins after").1
-    }
-
-    fn below_minimum(&self) -> bool {
-        self.config.replicas.values().filter(|(role, _)| *role == Role::InSync).count() < self.config.min as usize
     }
 
     /// The replica takes its role in a new epoch (P1). A primary that stays
@@ -436,12 +444,12 @@ impl Group {
     /// G4 and G6: what every member of the in-sync set has made durable is
     /// committed, and whoever asked for it is told.
     fn settle(&mut self, now: Instant, out: &mut Out) {
-        if self.below_minimum() {
-            return;
-        }
         let Group { config, lead, .. } = self;
         let lead = lead.as_mut().expect("it leads");
-        if lead.loading.is_some() {
+        // The minimum of G4 is of the members, up or down: one that the map
+        // has down and that acknowledges holds the entry all the same
+        let members = config.replicas.keys().filter(|node| config.in_sync(node)).count();
+        if members < config.min as usize || lead.loading.is_some() {
             return;
         }
         let others = lead.peers.iter().filter(|(node, _)| config.in_sync(node)).map(|(_, peer)| peer.acked);
@@ -473,14 +481,14 @@ impl Group {
 
     /// 3.5: one change of the group at a time. A member that the map has
     /// down, or that has kept an entry waiting for too long, is to leave the
-    /// in-sync set; and a primary that is to let the group go does so when
-    /// it has nothing left to commit.
+    /// in-sync set if the group commits without it; and a primary that is
+    /// to let the group go does so when it has nothing left to commit.
     fn want(&mut self, now: Instant, out: &mut Out) {
         let idle = self.commit == self.end;
         let Group { config, lead, .. } = self;
         let lead = lead.as_mut().expect("it leads");
         let late = |peer: &Peer| peer.slow.is_some_and(|(_, at)| at <= now);
-        let lost = |node: &NodeId, peer: &Peer| config.in_sync(node) && (config.down.contains(node) || late(peer));
+        let lost = |node: &NodeId, peer: &Peer| config.spares(node) && (config.down.contains(node) || late(peer));
         let shrink = lead.peers.iter().find(|(node, peer)| lost(node, peer)).map(|(node, _)| Want::Shrink(*node));
         let release = (config.leave && idle).then_some(Want::Release);
         if let Some(want) = shrink.or(release).filter(|_| !lead.wanted) {
@@ -489,11 +497,13 @@ impl Group {
         }
     }
 
-    /// Whether the primary may write another entry: it serves (G8), and has
-    /// room for one among those that are not committed.
+    /// Whether the primary may write another entry: it serves (G8), the
+    /// members are up that it takes to commit one (3.5), and it has room for
+    /// one among those that are not committed.
     fn room(&self) -> bool {
         let fits = |lead: &Lead| lead.held.len() < self.tuning.window && lead.bytes < self.tuning.bytes;
-        self.lead.as_ref().is_some_and(|lead| lead.serving && fits(lead))
+        let enough = self.config.up().count() >= self.config.min as usize;
+        self.lead.as_ref().is_some_and(|lead| lead.serving && enough && fits(lead))
     }
 
     /// G1: an entry of this epoch after the last, sent at once to every
@@ -546,7 +556,8 @@ impl Group {
             return;
         }
         let entry = Entry { epoch: self.config.epoch, request: id, name, action };
-        if self.below_minimum() {
+        if self.config.up().count() < self.config.min as usize {
+            // It could not commit it, and has no member taken out for it
             out.reply.push((id, Err(Error::BelowMinimum)));
         } else if self.config.leave {
             // It takes on nothing more, so that it can let the group go
@@ -1572,6 +1583,25 @@ mod tests {
     }
 
     #[test]
+    fn a_write_that_waits_is_not_written_while_too_few_members_are_up() {
+        let mut b = Bench::new();
+        (1..=5).for_each(|number| b.ask(number, put("a", "x")));
+        b.sent.clear();
+        // The map has the others down, and they acknowledge all the same
+        let down = |nodes: &[u32]| Config { down: nodes.iter().map(|node| n(*node)).collect(), ..config(2) };
+        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, down(&[2, 3]), out)));
+        b.pass(ms(0));
+        b.run();
+        (1..=3).for_each(|node| b.flush(node));
+        b.run();
+        assert_eq!((b.group(1).commit(), b.log(1).0), (4, vec![1, 2, 3, 4]));
+
+        b.at(1, |group, now, _, out| group.configure(now, down(&[3]), out));
+        b.pass(ms(0));
+        assert_eq!(b.log(1).0, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
     fn what_waited_for_a_primary_is_told_to_come_again_when_the_epoch_changes() {
         let mut b = Bench::new();
         (1..=5).for_each(|number| b.ask(number, put("a", "x")));
@@ -1590,8 +1620,9 @@ mod tests {
     #[test]
     fn a_member_that_the_map_has_down_is_to_leave_the_in_sync_set() {
         let mut b = Bench::new();
+        // Of a pool that asks for one in sync: the primary commits alone
         let down = |epoch: u64, learners: &[u32]| {
-            let mut config = Config { down: [n(2), n(3)].into(), ..config(epoch) };
+            let mut config = Config { down: [n(2), n(3)].into(), min: 1, ..config(epoch) };
             config.replicas.extend(learners.iter().map(|node| (n(*node), (Role::Learner, Incarnation(1)))));
             config
         };
@@ -1673,7 +1704,7 @@ mod tests {
     #[test]
     fn a_learner_and_the_time_without_a_lease_keep_no_primary_waiting() {
         let mut b = Bench::new();
-        let mut learns = config(2);
+        let mut learns = Config { min: 1, ..config(2) };
         learns.replicas.insert(n(3), (Role::Learner, Incarnation(1)));
         (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns.clone(), out)));
         b.pass(ms(0));
@@ -1691,6 +1722,37 @@ mod tests {
         // ... and a learner is waited for by nobody
         b.pass(ms(1));
         assert_eq!(b.wants, [(n(1), Want::Shrink(n(2)))]);
+    }
+
+    #[test]
+    fn a_member_that_the_group_would_not_commit_without_stays_in_the_in_sync_set() {
+        let mut b = Bench::new();
+        let down = |nodes: &[u32]| Config { down: nodes.iter().map(|node| n(*node)).collect(), ..config(2) };
+        // 3.5: the pool asks for two in sync, and without either of the two
+        // that are down the primary would be alone
+        b.at(1, |group, now, _, out| group.configure(now, down(&[2, 3]), out));
+        b.pass(ms(5000));
+        assert_eq!(b.wants, []);
+        // It takes no write, which it could not commit
+        b.ask(1, put("a", "x"));
+        assert_eq!((b.group(1).end(), &b.replies), (0, &vec![(rid(1), Err(Error::BelowMinimum))]));
+
+        // With the second up again, in the same epoch, the third is to go
+        b.at(1, |group, now, _, out| group.configure(now, down(&[3]), out));
+        b.pass(ms(0));
+        assert_eq!(b.wants, [(n(1), Want::Shrink(n(3)))]);
+
+        // A member that is up and slow stays as well while it is needed,
+        let mut b = Bench::new();
+        let mut pair = config(2);
+        pair.replicas.insert(n(3), (Role::Learner, Incarnation(1)));
+        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, pair.clone(), out)));
+        b.pass(ms(0));
+        b.run();
+        b.written(1);
+        b.pass(ms(5000));
+        // and the primary does not wake for it
+        assert_eq!((&b.wants, b.group(1).deadline() > Some(b.now)), (&vec![], true));
     }
 
     #[test]

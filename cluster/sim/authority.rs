@@ -514,10 +514,10 @@ impl Shells {
 
     /// What the stores do for their groups, one change for a group at a
     /// time: a node that leads a group has a member that is down taken out
-    /// of the in-sync set, asks for a learner to be in sync that is up and
-    /// that the group is to keep, and lets go of a group that another
-    /// member is to lead; and a store says that it keeps the copies that it
-    /// is to.
+    /// of the in-sync set where that leaves the group its minimum, asks for
+    /// a learner to be in sync that is up and that the group is to keep,
+    /// and lets go of a group that another member is to lead; and a store
+    /// says that it keeps the copies that it is to.
     pub(crate) fn serve(&mut self, w: &mut World<Node>, check: &mut Checker) {
         for id in self.alive(w) {
             let Some(n) = w.machine(id).filter(|n| n.a.fault().is_none()) else { continue };
@@ -529,7 +529,8 @@ impl Shells {
             let up = |n: &NodeId| map.nodes().get(n).is_some_and(|n| n.up);
             let wish = |(group, g): (&GroupId, &Group)| {
                 let (group, epoch, leads) = (*group, g.epoch, n.a.leads(*group, now));
-                if leads && let Some(node) = g.in_sync().find(|m| !up(m)) {
+                let spare = g.in_sync().filter(up).count() >= map.pools()[&group.pool].policy.min as usize;
+                if leads && spare && let Some(node) = g.in_sync().find(|m| !up(m)) {
                     return Some(Change::Shrink { group, epoch, node });
                 }
                 let kept = |m: &NodeId| g.target.contains_key(m) && up(m);

@@ -336,7 +336,7 @@ refused! {
     NoCopy        = 18, "a replica keeps a copy";
     NotInSync     = 19, "the node is not in sync";
     Primary       = 20, "the node is the group's primary";
-    LastMember    = 21, "the last in-sync member stays";
+    BelowMinimum  = 21, "the group would have fewer members in sync and up than its pool's minimum";
     NotLearner    = 22, "the node is not a learner of the group";
     LearnerDown   = 23, "the learner is down";
     NoPrimary     = 24, "the group has no primary";
@@ -681,8 +681,13 @@ impl Map {
                 if g.primary() == Some(*node) {
                     return Err(Refused::Primary);
                 }
-                if g.in_sync().count() == 1 {
-                    return Err(Refused::LastMember);
+                // A member that is out has to be filled and promoted before it counts again, and until
+                // then the map does not know that it holds what was acknowledged. That is worth it only
+                // for a group that commits without it (3.5). The last member stays by this too: no pool
+                // asks for none.
+                let stays = |n: &NodeId| n != node && self.nodes.get(n).is_some_and(|n| n.up);
+                if g.in_sync().filter(stays).count() < self.pools[&group.pool].policy.min as usize {
+                    return Err(Refused::BelowMinimum);
                 }
                 g.replicas.insert(*node, Replica { role: Role::Learner, ..g.replicas[node] });
                 g.epoch = now;
@@ -1253,8 +1258,34 @@ mod tests {
         assert_eq!(b.one(Change::Shrink { group: g(0), epoch: b.at(0), node: n(2) }), Err(Refused::NotInSync));
 
         b.one(Change::Release { group: g(0), epoch: b.at(0) }).unwrap();
-        assert_eq!(b.one(Change::Shrink { group: g(0), epoch: b.at(0), node: n(1) }), Err(Refused::LastMember));
+        assert_eq!(b.one(Change::Shrink { group: g(0), epoch: b.at(0), node: n(1) }), Err(Refused::BelowMinimum));
         assert_eq!(b.one(Change::RemoveReplica { group: g(0), epoch: b.at(0), node: n(1) }), Err(Refused::Fewer));
+    }
+
+    #[test]
+    fn a_member_leaves_the_in_sync_set_only_if_the_minimum_stays_in_sync_and_up() {
+        let mut b = Bench::new(3);
+        let replicas: BTreeMap<NodeId, u8> = (1..=3).map(|id| (n(id), 1)).collect();
+        let policy = Policy { copies: 3, min: 2, apart: Apart::Host };
+        b.one(Change::CreatePool { name: "data".into(), key: KEY, policy, groups: vec![(replicas, n(1))] }).unwrap();
+        let shrink = |b: &mut Bench, node: u32| b.one(Change::Shrink { group: g(0), epoch: b.at(0), node: n(node) });
+
+        // With two of the three down, taking out either leaves one that is up.
+        b.down(2);
+        b.down(3);
+        assert_eq!(shrink(&mut b, 2), Err(Refused::BelowMinimum));
+        assert_eq!(shrink(&mut b, 3), Err(Refused::BelowMinimum));
+
+        // With one of them back it commits without the other, and that one goes: not the one that is back.
+        b.one(Change::Up { node: n(2) }).unwrap();
+        assert_eq!(shrink(&mut b, 2), Err(Refused::BelowMinimum));
+        assert_eq!(shrink(&mut b, 3), Ok(()));
+        assert_eq!((b.role(0, 2), b.role(0, 3)), (Some(Role::InSync), Some(Role::Learner)));
+
+        // The two that are left stay, up or down.
+        assert_eq!(shrink(&mut b, 2), Err(Refused::BelowMinimum));
+        b.down(2);
+        assert_eq!(shrink(&mut b, 2), Err(Refused::BelowMinimum));
     }
 
     #[test]
