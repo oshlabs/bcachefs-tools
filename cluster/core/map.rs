@@ -1441,17 +1441,23 @@ mod tests {
         let mut b = Bench::new(3);
         let replicas: BTreeMap<NodeId, u8> = [(n(1), 2), (n(2), 1), (n(3), 1)].into();
         let policy = Policy { copies: 2, min: 2, apart: Apart::Host };
-        b.one(Change::CreatePool { name: "data".into(), key: KEY, policy, groups: vec![(replicas, n(1))] }).unwrap();
-        let remove = |b: &mut Bench, node: u32| {
-            b.one(Change::RemoveReplica { group: g(0), epoch: b.at(0), node: n(node) })
+        let groups = vec![(replicas.clone(), n(1)), (replicas, n(1))];
+        b.one(Change::CreatePool { name: "data".into(), key: KEY, policy, groups }).unwrap();
+        let remove = |b: &mut Bench, group: u32, node: u32| {
+            b.one(Change::RemoveReplica { group: g(group), epoch: b.at(group), node: n(node) })
         };
 
         // 1 keeps the copies that the pool wants by itself. A group commits with the members that are up, and
         // this one with two of them.
         b.down(3);
-        assert_eq!(remove(&mut b, 2), Err(Refused::BelowMinimum));
-        assert_eq!(remove(&mut b, 3), Ok(()));
-        assert_eq!(remove(&mut b, 2), Err(Refused::BelowMinimum));
+        assert_eq!(remove(&mut b, 0, 2), Err(Refused::BelowMinimum));
+        assert_eq!(remove(&mut b, 0, 3), Ok(()));
+        assert_eq!(remove(&mut b, 0, 2), Err(Refused::BelowMinimum));
+
+        // A learner is none of them, and goes from a group that waits for a member
+        b.one(Change::Shrink { group: g(1), epoch: b.at(1), node: n(3) }).unwrap();
+        b.down(2);
+        assert_eq!(remove(&mut b, 1, 3), Ok(()));
     }
 
     #[test]

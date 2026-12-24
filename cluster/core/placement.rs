@@ -206,7 +206,7 @@ pub fn step(map: &Map, group: GroupId, fills: impl Fn(NodeId) -> bool) -> Option
             _ if r.copies <= to || (r.role == Role::InSync && kept < wanted + gives) => None,
             0 if g.primary() == Some(node) => None,
             // 3.5: the copies may be on fewer stores than the group needs to commit
-            0 if r.role == Role::InSync && g.without(map.nodes(), node) < min => None,
+            0 if g.without(map.nodes(), node) < min => None,
             0 => Some(Change::RemoveReplica { group, epoch, node }),
             _ => Some(Change::SetCopies { group, epoch, node, copies: to }),
         }
