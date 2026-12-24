@@ -18,14 +18,16 @@
 //! primaries have committed: an entry is committed when every member in
 //! sync holds it durably, with its bytes (I12), a replica knows of no commit
 //! point that a primary has not announced, has the entries below it as they
-//! were committed (I3) and has applied none beyond it (I4), no two nodes
-//! lead a group at one time (I1), and no group is left with fewer members
-//! in sync than its pool asks for (I16).
+//! were committed (I3) and has applied none beyond it (I4), what it holds
+//! of an object is what the entries that it has applied make of it (I8), a
+//! member in sync is missing nothing (4.1), no two nodes lead a group at
+//! one time (I1), and no group is left with fewer members in sync than its
+//! pool asks for (I16).
 //!
-//! Then the faults end. Every group does whatever is asked now, its members
-//! in sync come to hold the same, which is what the committed entries make
-//! (I8), and what the clients were told is held against those entries
-//! (history.rs).
+//! Then the faults end. Every group does whatever is asked now, every
+//! replica comes to be in sync and to hold the same, which is what the
+//! committed entries make, and what the clients were told is held against
+//! those entries (history.rs).
 
 use std::collections::BTreeMap;
 use std::mem;
@@ -42,7 +44,7 @@ use bcachefs_cluster_core::node::{self, Node};
 use bcachefs_cluster_core::object::{self, HashKey, Limits, NameHash, ObjectId, Op, RequestId};
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::record::{Persist, RecordOp};
-use bcachefs_cluster_core::store::{Answer, Event, Request};
+use bcachefs_cluster_core::store::{Answer, Content, Event, Request};
 use bcachefs_cluster_core::time::{Duration, Instant};
 use bcachefs_cluster_core::wire::Bytes;
 
@@ -370,9 +372,13 @@ pub struct Outcome {
     pub strikes:    usize,
     pub stopped:    usize,
     pub crashes:    usize,
-    /// How often a group went to another node, and lost a member in sync.
+    /// How often a group went to another node, lost a member in sync, and
+    /// had a learner come in; and how often a replica came to hold an
+    /// object that it was missing.
     pub moved:      usize,
     pub shrunk:     usize,
+    pub promoted:   usize,
+    pub mended:     usize,
     pub asked:      usize,
     /// Committed entries, and the writes and reads that were answered.
     pub entries:    usize,
@@ -398,6 +404,8 @@ impl std::ops::AddAssign for Outcome {
         self.crashes += o.crashes;
         self.moved += o.moved;
         self.shrunk += o.shrunk;
+        self.promoted += o.promoted;
+        self.mended += o.mended;
         self.asked += o.asked;
         self.entries += o.entries;
         self.written += o.written;
@@ -430,6 +438,13 @@ fn objects(store: &Model, group: GroupId) -> Vec<(ObjectId, Answer)> {
     objects.into_iter().map(fetch).collect()
 }
 
+/// The objects that a replica lists as missing.
+fn missing(store: &Model, group: GroupId) -> Vec<ObjectId> {
+    let all = Request::Missing { from: NameHash(0), limit: u32::MAX };
+    let Answer::Missing(names, None) = store.read(group, all) else { panic!("all that is missing") };
+    names
+}
+
 fn newest(w: &World<Party>) -> &Map {
     let maps = w.machines().filter_map(|(_, party)| Some(party.host()?.node.authority().map()));
     maps.max_by_key(|map| map.epoch()).expect("a node that is up")
@@ -454,6 +469,26 @@ struct Seen {
     in_sync: Vec<NodeId>,
 }
 
+/// What the entries that a group has committed make.
+struct Made {
+    /// A store that has applied them all,
+    store: Model,
+    /// and each object as it was after every entry on it.
+    was:   BTreeMap<ObjectId, Vec<(u64, Content)>>,
+}
+
+/// What was looked at of a replica.
+#[derive(Default)]
+struct Held {
+    /// The start of its node,
+    born:    u64,
+    /// how far its log was found to be what was committed,
+    log:     u64,
+    /// and what it had applied and listed as missing when its objects were
+    /// held against that.
+    objects: Option<(u64, Vec<ObjectId>)>,
+}
+
 /// What must hold at every moment.
 #[derive(Default)]
 pub struct Checker {
@@ -468,9 +503,8 @@ pub struct Checker {
     read:        BTreeMap<u64, usize>,
     open:        BTreeMap<u64, usize>,
     maps:        BTreeMap<u64, Option<Epoch>>,
-    /// Of each replica, the start that was looked at, and how far its log
-    /// was found to be what was committed.
-    held:        BTreeMap<(NodeId, GroupId), (u64, u64)>,
+    made:        BTreeMap<GroupId, Made>,
+    held:        BTreeMap<(NodeId, GroupId), Held>,
     out:         Outcome,
 }
 
@@ -504,6 +538,13 @@ impl Checker {
                     }
                     self.out.led += 1;
                 }
+            }
+            // A member whose store has yet to make the replica has nothing
+            let (_, seen) = self.groups[&group].last_key_value().expect("an epoch of the group");
+            for member in &seen.in_sync {
+                let store = store(w, *member);
+                let lacks = if store.groups().any(|held| held == group) { missing(store, group) } else { Vec::new() };
+                assert!(lacks.is_empty(), "4.1: {member:?} is in sync in {group:?}, and is missing {lacks:?}");
             }
         }
     }
@@ -568,15 +609,29 @@ impl Checker {
             config.replicas.iter().filter(|(_, (role, _))| *role == Role::InSync).map(|(id, _)| *id).collect();
         let min = pools[&group.pool].policy.min as usize;
         assert!(members.len() >= min, "3.5: {group:?} commits with {members:?} in sync, and its pool asks for {min}");
+        let made = self.made.entry(group).or_insert_with(|| {
+            let mut store = Model::default();
+            store.request(group, Request::Create { key: pools[&group.pool].key });
+            Made { store, was: BTreeMap::new() }
+        });
         for (seq, (entry, _)) in (have + 1..).zip(new) {
             let op = &asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}")).op;
             let bytes = history::write(op).and_then(|(.., bytes)| bytes);
             let one = Request::ReadLog { after: seq - 1, upto: seq, payloads: true };
             let whole = Some(Answer::Log(vec![(entry.clone(), bytes)]));
             for member in &members {
-                let held = store(w, *member).read_durable(group, one.clone());
+                let store = store(w, *member);
+                // What its log does not reach it does not hold
+                let ends = store.read_durable(group, Request::Load);
+                let reaches = matches!(ends, Some(Answer::Loaded(loaded)) if loaded.end >= seq);
+                let held = reaches.then(|| store.read_durable(group, one.clone())).flatten();
                 assert_eq!(held, whole, "I12: entry {seq} of {group:?} is committed, and {member:?} holds this of it");
             }
+            history::apply(asked, &mut made.store, group, seq, &entry);
+            let object = entry.object();
+            let fetched = made.store.read(group, Request::Fetch { object: object.clone() });
+            let Answer::Fetched(Ok((_, content))) = fetched else { panic!("{object:?} is {fetched:?}") };
+            made.was.entry(object).or_default().push((seq, content));
             log.push((entry, self.events));
         }
     }
@@ -589,21 +644,44 @@ impl Checker {
         assert!(loaded.applied <= commit, "I4: {id:?} has applied {group:?} up to {}, beyond {commit}", loaded.applied);
 
         let held = self.held.entry((id, group)).or_default();
-        if held.0 != host.born {
-            *held = (host.born, 0);
+        if held.born != host.born {
+            *held = Held { born: host.born, ..Held::default() };
         }
-        assert!(held.1 <= commit, "{id:?} had {group:?} committed up to {}, and has it up to {commit}", held.1);
-        if held.1 < commit {
-            let new = Request::ReadLog { after: held.1, upto: commit, payloads: false };
+        assert!(held.log <= commit, "{id:?} had {group:?} committed up to {}, and has it up to {commit}", held.log);
+        if held.log < commit {
+            let new = Request::ReadLog { after: held.log, upto: commit, payloads: false };
             let Answer::Log(new) = host.store.read(group, new) else { panic!("no log") };
-            let committed = &log[held.1 as usize..commit as usize];
+            let committed = &log[held.log as usize..commit as usize];
             assert!(
                 new.iter().map(|(entry, _)| entry).eq(committed.iter().map(|(entry, _)| entry)),
                 "I3: {id:?} has other entries of {group:?} after {} than were committed: {new:?}",
-                held.1
+                held.log
             );
-            held.1 = commit;
+            held.log = commit;
         }
+
+        let now = Some((loaded.applied, missing(&host.store, group)));
+        if held.objects == now {
+            return;
+        }
+        let (applied, lacks) = now.as_ref().expect("what it is now");
+        if let Some((_, lacked)) = &held.objects {
+            self.out.mended += lacked.iter().filter(|object| !lacks.contains(object)).count();
+        }
+        let whole = |(object, fetched): &(ObjectId, Answer)| match fetched {
+            Answer::Fetched(Ok((_, content))) => Some((object.clone(), content.clone())),
+            _ => None,
+        };
+        let holds: BTreeMap<ObjectId, Content> = objects(&host.store, group).iter().filter_map(whole).collect();
+        let was = |(object, was): (&ObjectId, &Vec<(u64, Content)>)| {
+            let (_, content) = was[..was.partition_point(|(seq, _)| seq <= applied)].last()?;
+            let is = !matches!(content, Content::Blob(None) | Content::Map(None)) && !lacks.contains(object);
+            is.then(|| (object.clone(), content.clone()))
+        };
+        let made = self.made.get(&group).into_iter().flat_map(|made| &made.was);
+        let made: BTreeMap<ObjectId, Content> = made.filter_map(was).collect();
+        assert_eq!(holds, made, "I8: what {id:?} holds of {group:?} with {applied} entries applied, but for {lacks:?}");
+        held.objects = now;
     }
 
     /// How many operations of this client have no outcome yet.
@@ -643,15 +721,12 @@ impl Checker {
         })
     }
 
-    /// I8, once it is quiet: every member in sync holds what the committed
+    /// Once it is quiet, every member in sync holds what the committed
     /// entries make, and nothing else.
     fn settled(&self, w: &World<Party>) {
         assert!(self.level(w), "a member in sync is not level with what was committed, once it is quiet");
-        let map = newest(w);
-        for (id, g) in map.groups() {
-            let log = self.history.logs.get(id).map_or(&[][..], |log| &log[..]);
-            let made = self.history.replay(*id, &map.pools()[&id.pool], log, |_, _| {});
-            let made = objects(&made, *id);
+        for (id, g) in newest(w).groups() {
+            let made = self.made.get(id).map_or_else(Vec::new, |made| objects(&made.store, *id));
             for member in g.in_sync() {
                 assert_eq!(objects(store(w, member), *id), made, "I8: what {member:?} holds of {id:?}");
             }
@@ -835,9 +910,9 @@ impl Cluster {
 
     /// The quiet end: nothing is very late or comes twice, and every
     /// machine is up. What was asked comes to its outcome, every group does
-    /// what is asked now, and with that its members in sync come level: a
-    /// member may hold entries of a primary that is one no more until the
-    /// next entry takes their place.
+    /// what is asked now, and with that its replicas come to be in sync and
+    /// level: a member may hold entries of a primary that is one no more
+    /// until the next entry takes their place.
     fn quiet(mut self, rng: &mut Rng) -> Outcome {
         let Cluster { w, check, hosts, users, .. } = &mut self;
         w.net.twice = 0;
@@ -853,6 +928,9 @@ impl Cluster {
         self.serves(rng);
 
         let Cluster { mut w, mut check, .. } = self;
+        wait(&mut w, &mut check, "a replica is not in sync", |w, _| {
+            newest(w).groups().values().all(|g| g.in_sync().count() == g.replicas.len())
+        });
         wait(&mut w, &mut check, "the members in sync are not level", |w, check| check.level(w));
         check.settled(&w);
         let map = newest(&w);
@@ -865,6 +943,7 @@ impl Cluster {
             out.moved += primaries.windows(2).filter(|pair| pair[0] != pair[1]).count();
             let sizes: Vec<usize> = epochs.values().map(|seen| seen.in_sync.len()).collect();
             out.shrunk += sizes.windows(2).filter(|pair| pair[1] < pair[0]).count();
+            out.promoted += sizes.windows(2).filter(|pair| pair[1] > pair[0]).count();
         }
         out.asked = asked.len();
         out.entries = check.history.logs.values().map(Vec::len).sum();
@@ -971,7 +1050,7 @@ pub fn failover(seed: u64) -> Outcome {
     }
     c.serves(&mut rng);
     let out = c.quiet(&mut rng);
-    assert_eq!((out.moved, out.shrunk), (2, 2));
+    assert_eq!((out.moved, out.shrunk, out.promoted), (2, 2, 2));
     out
 }
 

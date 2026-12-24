@@ -64,6 +64,16 @@ pub(crate) fn write(op: &Op) -> Option<(&Bytes, Action, Option<Bytes>)> {
     }
 }
 
+/// @store, which has applied the entries before @seq, takes @entry with the
+/// bytes that its request brought, and applies it.
+pub(crate) fn apply(asked: &BTreeMap<RequestId, Asked>, store: &mut Model, group: GroupId, seq: u64, entry: &Entry) {
+    let asked = asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}"));
+    let bytes = write(&asked.op).and_then(|(.., bytes)| bytes);
+    let payload = bytes.map_or(Payload::Absent, Payload::Inline);
+    store.request(group, Request::Append { entries: vec![(entry.clone(), payload)] });
+    store.request(group, Request::Apply { upto: seq });
+}
+
 /// What a read gives of a store that has applied the entries up to some
 /// point.
 fn read(store: &Model, group: GroupId, op: &Op) -> Done {
@@ -115,11 +125,7 @@ impl History {
         each(&store, None);
         let mut entries: BTreeMap<ObjectId, usize> = BTreeMap::new();
         for (seq, (entry, _)) in (1..).zip(log) {
-            let asked = self.asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}"));
-            let bytes = write(&asked.op).and_then(|(.., bytes)| bytes);
-            let payload = bytes.map_or(Payload::Absent, Payload::Inline);
-            store.request(group, Request::Append { entries: vec![(entry.clone(), payload)] });
-            store.request(group, Request::Apply { upto: seq });
+            apply(&self.asked, &mut store, group, seq, entry);
             let object = entry.object();
             let count = entries.entry(object.clone()).or_default();
             *count += 1;
