@@ -427,7 +427,7 @@ impl Checker {
 /// A change that takes @id nearer to its target, and that the map would
 /// make: so one that the leader, the group's primary or a store has not
 /// asked for.
-fn undone(model: &Map, id: GroupId, dead: &BTreeSet<NodeId>) -> Option<Change> {
+pub(crate) fn undone(model: &Map, id: GroupId, dead: &BTreeSet<NodeId>) -> Option<Change> {
     let g = &model.groups()[&id];
     let (group, epoch) = (id, g.epoch);
     let kept = |n: &NodeId| g.target.contains_key(n) && !dead.contains(n);

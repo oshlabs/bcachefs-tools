@@ -163,6 +163,9 @@ pub struct Out {
     pub reply: Vec<(RequestId, Result<Done, Error>)>,
     /// For the authority.
     pub want:  Vec<Want>,
+    /// From the node: for how many pieces it has room. The replica has no
+    /// more under way than that (4.3).
+    pub room:  usize,
 }
 
 /// A change of its group that a primary wants of the map (3.5).
@@ -633,11 +636,9 @@ impl Group {
         self.fetch(now, out);
     }
 
-    /// The primary, for a replica that is not it and that the group has. One
-    /// that the map has taken away runs on, and has nobody to speak to.
+    /// The primary, for a replica that is not it.
     fn primary(&self) -> Option<Named> {
-        let has = self.config.replicas.contains_key(&self.me.node);
-        self.config.primary.filter(|primary| has && *primary != self.me)
+        self.config.primary.filter(|primary| *primary != self.me)
     }
 
     /// 4.4: the primary is asked for the names that it has from the cursor
@@ -648,11 +649,21 @@ impl Group {
         self.scan = Some(Scan::Asked(now + self.tuning.resend));
     }
 
+    /// How many pieces are under way.
+    pub fn fetching(&self) -> usize {
+        self.fetches.len()
+    }
+
+    /// Whether the replica is missing an object that it has not asked for.
+    pub fn unasked(&self) -> bool {
+        self.listed.iter().any(|object| !self.fetches.contains_key(object))
+    }
+
     /// 4.3: the primary is asked for what is missing, a few objects at a
     /// time.
-    fn fetch(&mut self, now: Instant, out: &mut Out) {
+    pub fn fetch(&mut self, now: Instant, out: &mut Out) {
         let Some(primary) = self.primary() else { return };
-        let room = self.tuning.pieces.saturating_sub(self.fetches.len());
+        let room = self.tuning.pieces.min(out.room).saturating_sub(self.fetches.len());
         let new = self.listed.iter().filter(|object| !self.fetches.contains_key(*object)).take(room);
         for object in new.cloned().collect::<Vec<_>>() {
             out.send.push((primary.node, Body::Fetch { object: object.clone() }));
@@ -1294,6 +1305,8 @@ mod tests {
         sent:     VecDeque<(NodeId, NodeId, Body)>,
         replies:  Vec<(RequestId, Result<Done, Error>)>,
         wants:    Vec<(NodeId, Want)>,
+        /// For how many pieces the nodes have room.
+        room:     usize,
     }
 
     impl Bench {
@@ -1319,6 +1332,7 @@ mod tests {
                 sent: VecDeque::new(),
                 replies: Vec::new(),
                 wants: Vec::new(),
+                room: usize::MAX,
             };
             // A primary that starts asks where the others are
             b.pass(ms(0));
@@ -1327,7 +1341,7 @@ mod tests {
         }
 
         fn at(&mut self, node: u32, call: impl FnOnce(&mut Group, Instant, Instant, &mut Out)) {
-            let mut out = Out::default();
+            let mut out = Out { room: self.room, ..Out::default() };
             let replica = self.replicas.get_mut(&n(node)).expect("a replica");
             call(&mut replica.group, self.now, self.lease, &mut out);
             self.sent.extend(out.send.into_iter().map(|(to, body)| (n(node), to, body)));
@@ -1433,7 +1447,8 @@ mod tests {
             let read = Request::ReadLog { after: loaded.base, upto: loaded.end, payloads: false };
             let Answer::Log(log) = replica.store.request(GROUP, read) else { panic!("no log") };
             let held = held(loaded, log.into_iter().map(|(entry, _)| entry).collect());
-            replica.group = Group::new(tuning, start(node), KEY, config, now, &held, &mut Out::default());
+            let mut out = Out { room: self.room, ..Out::default() };
+            replica.group = Group::new(tuning, start(node), KEY, config, now, &held, &mut out);
         }
 
         /// An entry on its way to being committed: every store has it, and
@@ -2080,6 +2095,27 @@ mod tests {
     }
 
     #[test]
+    fn a_replica_has_no_more_pieces_under_way_than_its_node_has_room_for() {
+        let mut b = Bench::new();
+        b.room = 1;
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "b", None), write(3, "c", None)], 3));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        let under_way = |b: &Bench, node: u32| {
+            let group = &b.replicas[&n(node)].group;
+            (group.fetching(), group.unasked())
+        };
+        assert_eq!(under_way(&b, 3), (1, true));
+        // With more room it asks for more, up to as many as it asks for at a
+        // time
+        b.room = 5;
+        b.at(3, |group, now, _, out| group.fetch(now, out));
+        assert_eq!((b.asked(1), under_way(&b, 3)), (vec![fetch("b")], (2, true)));
+
+        b.tell(2, append(0, 0, vec![write(1, "a", None)], 1));
+        assert_eq!((b.asked(1), under_way(&b, 2)), (vec![fetch("a")], (1, false)));
+    }
+
+    #[test]
     fn a_primary_answers_with_the_object_as_its_store_has_it() {
         let mut b = Bench::new();
         b.committed(1);
@@ -2166,14 +2202,7 @@ mod tests {
         b.at(3, |group, now, _, out| group.configure(now, Config { primary: None, ..config(3) }, out));
         b.pass(ms(100));
         assert_eq!((b.asked(1), b.asked(2), b.group(3).deadline()), (vec![], vec![], None));
-        // A replica that the map has taken from the group asks nobody, and
-        // goes on when the map gives it back
-        let mut away = config(4);
-        away.replicas.remove(&n(3));
-        b.at(3, |group, now, _, out| group.configure(now, away, out));
-        b.pass(ms(100));
-        assert_eq!((b.asked(1), b.group(3).deadline()), (vec![], None));
-        b.at(3, |group, now, _, out| group.configure(now, learns(5), out));
+        b.at(3, |group, now, _, out| group.configure(now, learns(4), out));
         assert_eq!(b.asked(1), [fetch("a")]);
     }
 

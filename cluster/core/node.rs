@@ -32,24 +32,38 @@ pub struct Config {
     pub authority: authority::Config,
     pub group:     group::Tuning,
     pub limits:    Limits,
+    /// How many objects the replicas of the node ask their primaries for at
+    /// one time, all together (doc/cluster/protocol.md, 4.3).
+    pub fetches:   usize,
 }
 
-/// What the node itself asks the store of a group goes under this number.
-/// The group's own requests count from one.
+/// What the node itself asks the store of a group goes under this number,
+/// but for the drop of the replica: the answer to that is the last that the
+/// store says of it (doc/cluster/store.md, the seam). The group's own
+/// requests count from one.
 const OWN: u64 = 0;
+const LAST: u64 = u64::MAX;
 
 const NEW: Loaded = Loaded { base: 0, base_epoch: Epoch(0), end: 0, applied: 0, cursor: None };
 
 pub struct Node {
     cfg:       Config,
     authority: Authority,
-    /// The groups that the store holds a replica of.
+    /// The groups that the store holds a replica of,
     held:      BTreeSet<GroupId>,
+    /// and those that it is asked to drop its replica of, and has not said
+    /// so yet. The node has no other made until then.
+    dropping:  BTreeSet<GroupId>,
     /// Of those that the map gives this node: the ones that the store is
     /// asked about, each with what it has said of the replica so far;
     loading:   BTreeMap<GroupId, Option<Held>>,
-    /// and the ones that run. One that the map takes from the node runs on.
+    /// and the ones that run.
     groups:    BTreeMap<GroupId, Group>,
+    /// How many pieces the replicas have under way, and the replicas that
+    /// have more to ask for: when there is room, or when they have fewer
+    /// under way themselves.
+    fetching:  usize,
+    starved:   BTreeSet<GroupId>,
     /// The epoch of the map that the groups were last told of.
     told:      Option<Epoch>,
     /// When the node last did something.
@@ -84,7 +98,18 @@ impl Node {
         held: BTreeSet<GroupId>,
     ) -> wire::Result<Node> {
         let authority = Authority::new(cfg.authority.clone(), seed, now, records)?;
-        Ok(Node { cfg, authority, held, loading: BTreeMap::new(), groups: BTreeMap::new(), told: None, seen: now })
+        Ok(Node {
+            cfg,
+            authority,
+            held,
+            dropping: BTreeSet::new(),
+            loading: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            fetching: 0,
+            starved: BTreeSet::new(),
+            told: None,
+            seen: now,
+        })
     }
 
     pub fn authority(&self) -> &Authority {
@@ -125,17 +150,41 @@ impl Node {
     }
 
     /// @call for the replica of @id, if it runs and the node is one that
-    /// the map has.
-    fn at(&mut self, now: Instant, id: GroupId, io: &mut Io, call: impl FnOnce(&mut Group, Instant, &mut Out)) {
+    /// the map has. The replica is told for how many pieces the others
+    /// leave room.
+    fn one(&mut self, now: Instant, id: GroupId, io: &mut Io, call: impl FnOnce(&mut Group, Instant, &mut Out)) {
         self.wakes(now);
         let lease = self.authority.lease();
         if !self.serves() {
             return;
         }
         let Some(group) = self.groups.get_mut(&id) else { return };
-        let mut out = Out::default();
+        let others = self.fetching - group.fetching();
+        let mut out = Out { room: self.cfg.fetches.saturating_sub(others), ..Out::default() };
         call(group, lease, &mut out);
+        self.fetching = others + group.fetching();
+        if group.unasked() {
+            self.starved.insert(id);
+        }
         self.hand(now, id, out, io);
+    }
+
+    /// 4.3: a replica that had no room for the pieces that it is missing
+    /// has it as soon as there is some.
+    fn share(&mut self, now: Instant, io: &mut Io) {
+        let mut waiting = mem::take(&mut self.starved);
+        while self.fetching < self.cfg.fetches {
+            let Some(id) = waiting.pop_first() else { break };
+            self.one(now, id, io, |group, _, out| group.fetch(now, out));
+        }
+        self.starved.append(&mut waiting);
+    }
+
+    /// As one(); what room that leaves is for the replicas that wait for
+    /// some.
+    fn at(&mut self, now: Instant, id: GroupId, io: &mut Io, call: impl FnOnce(&mut Group, Instant, &mut Out)) {
+        self.one(now, id, io, call);
+        self.share(now, io);
     }
 
     /// What the replica of @id hands back goes to the shell, and what it
@@ -160,7 +209,8 @@ impl Node {
         }
     }
 
-    /// A replica runs, on what the store holds of it.
+    /// A replica runs, on what the store holds of it. It has no room for
+    /// pieces here: what it is missing it asks for when it is next called.
     fn run(&mut self, now: Instant, id: GroupId, config: group::Config, held: &Held, io: &mut Io) {
         let mut out = Out::default();
         let key = self.authority.map().pools()[&id.pool].key;
@@ -177,16 +227,11 @@ impl Node {
         }
         self.told = Some(epoch);
         let me = self.me().node;
-        let Node { authority, held, loading, groups, .. } = self;
+        let Node { authority, held, dropping, loading, groups, .. } = self;
         let map = authority.map();
         let mine = |id: &GroupId| map.groups().get(id).is_some_and(|group| group.replicas.contains_key(&me));
-        loading.retain(|id, _| mine(id));
         let (mut changed, mut new) = (Vec::new(), Vec::new());
-        // A replica that the map has taken from this node is told so, and is
-        // there when the map gives it back. One made again from what the
-        // store holds would count the store's flushes from nothing, while
-        // the store counts on
-        for id in map.groups().keys().filter(|id| mine(id) || groups.contains_key(*id)) {
+        for id in map.groups().keys().filter(|id| mine(id)) {
             let config = config(map, *id).expect("a group of the map");
             if let Some(group) = groups.get(id) {
                 if *group.config() != config {
@@ -197,11 +242,23 @@ impl Node {
                     io.ask.push((*id, OWN, Request::Load));
                     loading.insert(*id, None);
                 }
-            } else {
+            } else if !dropping.contains(id) {
                 io.ask.push((*id, OWN, Request::Create { key: map.pools()[&id.pool].key }));
                 held.insert(*id);
                 new.push((*id, config));
             }
+        }
+        // 5: what the map has taken from this node goes, with all that the
+        // store holds of it. The group keeps its copies without it
+        let gone: Vec<GroupId> = held.iter().copied().filter(|id| !mine(id)).collect();
+        for id in gone {
+            self.held.remove(&id);
+            self.loading.remove(&id);
+            if let Some(group) = self.groups.remove(&id) {
+                self.fetching -= group.fetching();
+            }
+            self.dropping.insert(id);
+            io.ask.push((id, LAST, Request::Drop));
         }
         for (id, config) in new {
             self.run(now, id, config, &Held { loaded: NEW, log: Vec::new(), missing: Vec::new() }, io);
@@ -213,6 +270,7 @@ impl Node {
                 group.tick(now, lease, out);
             });
         }
+        self.share(now, io);
     }
 
     /// The authority's part of something, and then what that means for the
@@ -302,6 +360,12 @@ impl Node {
     /// What the store answers to the request for @id that went under
     /// @asked.
     pub fn answered(&mut self, now: Instant, id: GroupId, asked: u64, answer: Answer, io: &mut Io) {
+        if asked == LAST {
+            // The map may have given the node the group again meanwhile
+            self.dropping.remove(&id);
+            self.told = None;
+            return self.follow(now, io);
+        }
         if asked != OWN {
             return self.at(now, id, io, |group, lease, out| group.answer(now, lease, asked, answer, out));
         }
@@ -383,10 +447,14 @@ mod tests {
         Op::Put { name: bytes(name), data: bytes(data) }
     }
 
-    /// A name whose object is in group @index of a pool of two.
-    fn name(index: u32) -> String {
+    /// Names whose objects are in group @index of a pool of two.
+    fn names(index: u32) -> impl Iterator<Item = String> {
         let group = |name: &String| put(name, "").object().hash(&KEY).group(2);
-        (0..1000).map(|at| alloc::format!("object{at}")).find(|name| group(name) == index).expect("a name")
+        (0..1000).map(|at| alloc::format!("object{at}")).filter(move |name| group(name) == index)
+    }
+
+    fn name(index: u32) -> String {
+        names(index).next().expect("a name")
     }
 
     fn rid(number: u64) -> RequestId {
@@ -404,7 +472,7 @@ mod tests {
         let (window, bytes, queue, chunk, pieces) = (8, 1 << 20, 8, 4, 2);
         let (kept, repeat, names) = (100, ms(60_000), 2);
         let group = group::Tuning { resend, idle, slow, window, bytes, queue, chunk, pieces, kept, repeat, names };
-        Config { authority, group, limits: Limits { payload: 16, ..Limits::default() } }
+        Config { authority, group, limits: Limits { payload: 16, ..Limits::default() }, fetches: 3 }
     }
 
     fn garbled(message: Message) -> Message {
@@ -444,6 +512,8 @@ mod tests {
         mute:   Option<u32>,
         /// The commands of the log reach this node as what it cannot read.
         garble: Option<NodeId>,
+        /// What of the mail reaches nobody.
+        lost:   fn(&Message) -> bool,
         /// What the nodes have sent to clients.
         told:   Vec<(u32, client::Message)>,
     }
@@ -464,6 +534,7 @@ mod tests {
                 parked: Vec::new(),
                 mute: None,
                 garble: None,
+                lost: |_| false,
                 told: Vec::new(),
             };
             let about = About { max_copies: 1, ..About::default() };
@@ -566,6 +637,9 @@ mod tests {
                     host.events.extend(node.events());
                 }
                 while let Some((from, to, message)) = self.mail.pop_front() {
+                    if (self.lost)(&message) {
+                        continue;
+                    }
                     if self.quiet && !matches!(message, Message::Group { .. }) {
                         self.parked.push((from, to, message));
                         continue;
@@ -668,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replica_that_the_map_takes_from_a_node_is_the_one_that_it_gives_back() {
+    fn a_replica_that_the_map_takes_from_a_node_goes_with_what_the_store_holds_of_it() {
         let mut b = Bench::new(3);
         b.pool(2, &[1]);
         b.ask(1, 1, put("a", "x"));
@@ -679,25 +753,142 @@ mod tests {
         b.run(8000);
         assert_eq!((b.map(3).groups()[&g(0)].replicas[&n(3)].role, b.told().len()), (Role::Learner, 2));
 
-        // A store that drains keeps no learner. Its replica is told that the
-        // group has it no more,
+        // A store that drains keeps no learner. The replica runs no more,
+        // and the store is asked to drop it
         b.change(Change::State { node: n(3), state: StoreState::Draining });
         b.run(2000);
-        let (map, told) = (&b.map(3).groups()[&g(0)].replicas, &b.group(3, 0).config().replicas);
-        assert!(!map.contains_key(&n(3)) && !told.contains_key(&n(3)));
-        // and is there when the leader gives the store the group again
+        let dropped = |b: &Bench| {
+            let last = b.hosts[&3].io.ask.last().map(|(id, asked, request)| (*id, *asked, request.clone()));
+            b.node(3).group(g(0)).is_none() && last == Some((g(0), LAST, Request::Drop))
+        };
+        assert!(!b.map(3).groups()[&g(0)].replicas.contains_key(&n(3)) && dropped(&b));
+        // The leader gives the store the group again. What the store has yet
+        // to say is of the replica that it had: no other is made before it
+        // has said that this one is gone
         b.change(Change::State { node: n(3), state: StoreState::In });
         b.run(2000);
-        assert_eq!(b.map(3).groups()[&g(0)].replicas[&n(3)].role, Role::Learner);
-        let asks = &b.hosts[&3].io.ask;
-        assert!(!asks.is_empty() && asks.iter().all(|(_, asked, _)| *asked != OWN), "{asks:?}");
+        assert!(b.map(3).groups()[&g(0)].replicas[&n(3)].role == Role::Learner && dropped(&b));
 
         b.hosts.get_mut(&3).unwrap().stuck = false;
         b.run(8000);
+        assert_eq!(b.map(3).groups()[&g(0)].replicas[&n(3)].role, Role::InSync);
         let read = |key: u32, name: &str| {
             b.hosts[&key].store.read(g(0), Request::Read { name: bytes(name), at: 0, len: 9 })
         };
         assert_eq!((b.log(3, 0), read(3, "a"), read(3, "b")), (b.log(1, 0), read(1, "a"), read(1, "b")));
+    }
+
+    /// The third store is away while the others write, is taken out, and
+    /// drains: the map has no replica on it.
+    fn taken() -> Bench {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1]);
+        b.crash(3);
+        b.ask(1, 1, put("a", "x"));
+        b.run(8000);
+        b.change(Change::State { node: n(3), state: StoreState::Draining });
+        b.run(2000);
+        assert!(!b.map(1).groups()[&g(0)].replicas.contains_key(&n(3)));
+        assert_eq!(b.hosts[&3].store.groups().collect::<Vec<_>>(), [g(0)]);
+        b
+    }
+
+    #[test]
+    fn a_node_that_starts_drops_what_the_map_took_from_it_while_it_was_away() {
+        let mut b = taken();
+        b.start(3);
+        b.run(4000);
+        assert!(b.node(3).authority().registered() && b.node(3).group(g(0)).is_none());
+        assert_eq!(b.hosts[&3].store.groups().count(), 0);
+    }
+
+    #[test]
+    fn a_replica_that_the_store_is_asked_about_when_the_map_takes_it_is_dropped_too() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1]);
+        b.hosts.get_mut(&3).unwrap().stuck = true;
+        b.ask(1, 1, put("a", "x"));
+        b.run(8000);
+        assert_eq!(b.map(1).groups()[&g(0)].replicas[&n(3)].role, Role::Learner);
+        b.crash(3);
+        b.start(3);
+        b.run(4000);
+        let asked = |b: &Bench| b.hosts[&3].io.ask.iter().map(|(_, _, request)| request.clone()).collect::<Vec<_>>();
+        assert_eq!(asked(&b), [Request::Load]);
+
+        b.change(Change::State { node: n(3), state: StoreState::Draining });
+        b.run(2000);
+        assert_eq!(asked(&b), [Request::Load, Request::Drop]);
+        b.hosts.get_mut(&3).unwrap().stuck = false;
+        b.run(1000);
+        assert!(b.node(3).group(g(0)).is_none() && b.hosts[&3].store.groups().count() == 0);
+    }
+
+    /// The third store was away while two objects were written in each of
+    /// two groups, and is back as a learner of both. No piece arrives: of
+    /// its replicas, each of which asks for two objects at a time, one has
+    /// asked for its two, and the node has room for no more.
+    fn fetching() -> Bench {
+        let mut b = Bench::with(3, Config { fetches: 2, ..cfg() });
+        b.pool(2, &[1, 1]);
+        b.crash(3);
+        let objects = names(0).take(2).chain(names(1).take(2));
+        objects.zip(1..).for_each(|(name, number)| b.ask(1, number, put(&name, "x")));
+        b.run(8000);
+        b.lost = |message| matches!(message, Message::Group { body: Body::Piece { .. }, .. });
+        b.start(3);
+        b.run(4000);
+        assert!(learner(&b, 0) && learner(&b, 1));
+        assert!(matches!([b.group(3, 0).fetching(), b.group(3, 1).fetching()], [0, 2] | [2, 0]));
+        b
+    }
+
+    fn learner(b: &Bench, index: u32) -> bool {
+        b.map(1).groups()[&g(index)].replicas.get(&n(3)).map(|replica| replica.role) == Some(Role::Learner)
+    }
+
+    #[test]
+    fn a_replica_that_had_no_room_for_its_pieces_has_it_when_one_of_another_has_come() {
+        let mut b = fetching();
+        // Of the two objects of a group, the pieces of one come
+        b.lost = |message| {
+            let comes = |object: &ObjectId| [name(0), name(1)].iter().any(|name| put(name, "").object() == *object);
+            matches!(message, Message::Group { body: Body::Piece { object, .. }, .. } if !comes(object))
+        };
+        b.run(2000);
+        assert_eq!([b.group(3, 0).fetching(), b.group(3, 1).fetching()], [1, 1]);
+        b.lost = |_| false;
+        b.run(8000);
+        assert!(!learner(&b, 0) && !learner(&b, 1));
+        assert_eq!(b.group(3, 0).fetching() + b.group(3, 1).fetching(), 0);
+    }
+
+    #[test]
+    fn a_replica_that_had_room_for_a_part_of_what_it_is_missing_waits_for_the_rest() {
+        let mut b = fetching();
+        // The pieces of the replica that has asked come, and none of the
+        // other's
+        let waits = if b.group(3, 0).fetching() == 0 { 0 } else { 1 };
+        let lost: [fn(&Message) -> bool; 2] = [
+            |message| matches!(message, Message::Group { group, body: Body::Piece { .. }, .. } if *group == g(0)),
+            |message| matches!(message, Message::Group { group, body: Body::Piece { .. }, .. } if *group == g(1)),
+        ];
+        b.lost = lost[waits];
+        b.run(2000);
+        assert_eq!(b.group(3, waits as u32).fetching(), 2);
+    }
+
+    #[test]
+    fn the_pieces_of_a_replica_that_goes_leave_room_for_others() {
+        let mut b = fetching();
+        b.change(Change::State { node: n(3), state: StoreState::Draining });
+        b.run(2000);
+        assert!(b.node(3).group(g(0)).is_none() && b.node(3).group(g(1)).is_none());
+        b.lost = |_| false;
+        b.change(Change::State { node: n(3), state: StoreState::In });
+        b.run(8000);
+        let in_sync = |index: u32| b.map(1).groups()[&g(index)].replicas[&n(3)].role == Role::InSync;
+        assert!(in_sync(0) && in_sync(1));
     }
 
     #[test]

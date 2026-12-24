@@ -4,34 +4,38 @@
 //! clients that ask them for operations (doc/cluster/verification.md, 2).
 //!
 //! There are one, two or three stores, with a witness beside two and perhaps
-//! beside three, and a pool of two groups that every store has a replica of.
-//! Messages are late, lost and repeated, the stores take their time, and the
-//! clocks drift. Clients crash. Nodes crash, pause, stall and lose their
-//! links, for a moment or for longer than the map waits for them, and an
-//! operator drains a store and takes it back. So the groups change: a group
-//! goes to another node, and a member is taken out of the in-sync set where
-//! the group commits without it. A member that was taken out is sent what
-//! it missed when it is back, asks for the objects that this leaves it
-//! without, and is in sync again when it holds them. The logs are kept
-//! short: one that was away for longer begins its log again, and holds
-//! what it has against what the primary has.
+//! beside three, and a pool of two groups that wants a copy on every store
+//! or on fewer. Messages are late, lost and repeated, the stores take their
+//! time, and the clocks drift. Clients crash. Nodes crash, pause, stall and
+//! lose their links, for a moment or for longer than the map waits for them.
+//! An operator drains a store and takes it back, and may have the last store
+//! join when all that has begun. So the groups change: a group goes to
+//! another node, and a member is taken out of the in-sync set where the
+//! group commits without it. A member that was taken out is sent what it
+//! missed when it is back, asks for the objects that this leaves it without,
+//! and is in sync again when it holds them. The logs are kept short: one
+//! that was away for longer begins its log again, and holds what it has
+//! against what the primary has. Placement gives a store a replica to fill,
+//! and a store drops the one that placement takes from it (5).
 //!
 //! After every event the checker holds the replicas against what the
-//! primaries have committed: an entry is committed when every member in
-//! sync holds it durably, with its bytes (I12), a replica knows of no commit
-//! point that a primary has not announced, has the entries below it as they
-//! were committed (I3) and has applied none beyond it (I4), what it holds
-//! of an object is what the entries that it has applied make of it (I8), a
-//! member in sync is missing nothing (4.1) and is not being backfilled
-//! (I14), no two nodes lead a group at one time (I1), and no group is left
-//! with fewer members in sync than its pool asks for (I16).
+//! primaries have committed: an entry is committed when every member in sync
+//! holds it durably, with its bytes or applied (I12), a replica knows of no
+//! commit point that a primary has not announced, has the entries below it
+//! as they were committed (I3) and has applied none beyond it (I4), what it
+//! holds of an object is what the entries that it has applied make of it
+//! (I8), a member in sync is missing nothing (4.1) and is not being
+//! backfilled (I14), no two nodes lead a group at one time (I1), no group is
+//! left with fewer members in sync than its pool asks for (I16), and a node
+//! has asked for no more objects at a time than it may (4.3).
 //!
-//! Then the faults end. Every group does whatever is asked now, every
-//! replica comes to be in sync and to hold the same, which is what the
-//! committed entries make, and what the clients were told is held against
-//! those entries (history.rs).
+//! Then the faults end. Every group does whatever is asked now and comes to
+//! be where placement has it, every replica comes to be in sync and to hold
+//! the same, which is what the committed entries make, no store keeps a
+//! replica that the map does not give it, and what the clients were told is
+//! held against those entries (history.rs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
 use bcachefs_cluster_core::authority::{self, Authority};
@@ -44,13 +48,14 @@ use bcachefs_cluster_core::model::Model;
 use bcachefs_cluster_core::msg::Message;
 use bcachefs_cluster_core::node::{self, Node};
 use bcachefs_cluster_core::object::{self, HashKey, Limits, NameHash, ObjectId, Op, RequestId};
+use bcachefs_cluster_core::placement;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::record::{Persist, RecordOp};
 use bcachefs_cluster_core::store::{Answer, Content, Event, Request};
 use bcachefs_cluster_core::time::{Duration, Instant};
 use bcachefs_cluster_core::wire::Bytes;
 
-use crate::authority::Faults;
+use crate::authority::{undone, Faults};
 use crate::history::{self, Asked, History};
 use crate::{Delay, Machine, Records, World, MS, SEC};
 
@@ -65,6 +70,9 @@ const ELECTION: Duration = Duration::from_millis(400);
 /// A member is taken for slow a little before the map would have its node
 /// down, as with the times of protocol.md, 9.
 const SLOW: Duration = Duration::from_millis(1600);
+/// How many objects the replicas of a node fetch at one time, where each
+/// fetches two: fewer than two replicas would.
+const FETCHES: usize = 3;
 
 /// Leases short enough that several run out in a run. Two elections fit
 /// between a heartbeat and the wait of L4, as the authority's Config asks.
@@ -86,7 +94,7 @@ fn config(tries: u32) -> node::Config {
     let (kept, repeat) = (4, ms(2 * 100 * tries as u64).scale_up(fast, 2_000_000 - fast));
     let (queue, chunk, pieces, names) = (4, 3, 2, 2);
     let group = Tuning { resend, idle, slow: SLOW, window, bytes, queue, chunk, pieces, kept, repeat, names };
-    node::Config { authority, group, limits: limits() }
+    node::Config { authority, group, limits: limits(), fetches: FETCHES }
 }
 
 fn limits() -> Limits {
@@ -192,6 +200,11 @@ impl Host {
                 self.store.persist(persist);
             }
             for (group, asked, request) in mem::take(&mut self.io.ask) {
+                // Of a replica that it drops the store says nothing more
+                // (store.md, the seam)
+                if request == Request::Drop {
+                    self.due.retain(|_, due| !matches!(due, Due::Answer(of, ..) if *of == group));
+                }
                 let answer = self.store.request(group, request);
                 // What the request does to an object the store says before
                 // it answers (store.md, the seam)
@@ -399,6 +412,10 @@ pub struct Outcome {
     /// began its log again, to be backfilled.
     pub trims:      usize,
     pub backfilled: usize,
+    /// How often a store was given a replica of a group that it had none
+    /// of, and how often one dropped a replica.
+    pub added:      usize,
+    pub dropped:    usize,
     pub asked:      usize,
     /// Committed entries, and the writes and reads that were answered.
     pub entries:    usize,
@@ -428,6 +445,8 @@ impl std::ops::AddAssign for Outcome {
         self.mended += o.mended;
         self.trims += o.trims;
         self.backfilled += o.backfilled;
+        self.added += o.added;
+        self.dropped += o.dropped;
         self.asked += o.asked;
         self.entries += o.entries;
         self.written += o.written;
@@ -487,8 +506,9 @@ fn led(w: &World<Party>) -> bool {
 }
 
 struct Seen {
-    primary: Option<NodeId>,
-    in_sync: Vec<NodeId>,
+    primary:  Option<NodeId>,
+    in_sync:  Vec<NodeId>,
+    replicas: usize,
 }
 
 /// What the entries that a group has committed make.
@@ -545,6 +565,11 @@ impl Checker {
         }
 
         let hosts = || w.machines().filter_map(|(id, party)| Some((id, party.host()?)));
+        for (id, host) in hosts() {
+            let replicas = self.groups.keys().filter_map(|group| host.node.group(*group));
+            let fetching: usize = replicas.map(Group::fetching).sum();
+            assert!(fetching <= FETCHES, "4.3: the replicas of {id:?} fetch {fetching} objects at one time");
+        }
         for group in self.groups.keys().copied().collect::<Vec<_>>() {
             // A commit point is its primary's before it is another replica's
             for (id, host) in hosts() {
@@ -555,7 +580,15 @@ impl Checker {
             }
             let mut leads = None;
             for (id, host) in hosts() {
-                let Some(replica) = host.node.group(group) else { continue };
+                let Some(replica) = host.node.group(group) else {
+                    // One that is made in its place begins anew
+                    let dropped = !host.store.groups().any(|held| held == group);
+                    if dropped && self.began.remove(&(id, group)).is_some() {
+                        self.held.remove(&(id, group));
+                        self.out.dropped += 1;
+                    }
+                    continue;
+                };
                 self.replica(id, group, host, replica);
                 if replica.leads(w.local(id), host.node.authority().lease()) {
                     if let Some(other) = leads.replace(id) {
@@ -591,7 +624,7 @@ impl Checker {
             } else {
                 let (in_sync, min) = (g.in_sync().collect::<Vec<_>>(), map.pools()[&group.pool].policy.min as usize);
                 assert!(in_sync.len() >= min, "I16: {group:?} has {in_sync:?} in sync, and its pool asks for {min}");
-                seen.insert(g.epoch, Seen { primary: g.primary(), in_sync });
+                seen.insert(g.epoch, Seen { primary: g.primary(), in_sync, replicas: g.replicas.len() });
             }
         }
     }
@@ -650,7 +683,10 @@ impl Checker {
             let op = &asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}")).op;
             let bytes = history::write(op).and_then(|(.., bytes)| bytes);
             let one = Request::ReadLog { after: seq - 1, upto: seq, payloads: true };
-            for member in &members {
+            // A member that the map has taken from the group since has
+            // dropped what it held
+            let has = |member: &&NodeId| newest(w).groups()[&group].replicas.contains_key(*member);
+            for member in members.iter().filter(has) {
                 let store = store(w, *member);
                 // What its log does not reach it does not hold
                 let (end, applied) = match store.read_durable(group, Request::Load) {
@@ -660,8 +696,8 @@ impl Checker {
                 let held = (end >= seq).then(|| store.read_durable(group, one.clone())).flatten();
                 // The bytes of what it has applied are in the object: a node
                 // that was stopped may commit and apply before this looks
-                let whole = Answer::Log(vec![(entry.clone(), bytes.clone().filter(|_| applied < seq))]);
-                assert_eq!(held, Some(whole), "I12: entry {seq} of {group:?} is committed, and {member:?} holds this of it");
+                let whole = Some(Answer::Log(vec![(entry.clone(), bytes.clone().filter(|_| applied < seq))]));
+                assert_eq!(held, whole, "I12: entry {seq} of {group:?} is committed, and {member:?} holds this of it");
             }
             history::apply(asked, &mut made.store, group, seq, &entry);
             let object = entry.object();
@@ -778,6 +814,15 @@ impl Checker {
     }
 }
 
+/// 5: whether the groups are where placement has them, as far as the stores
+/// go that may be named for them, and nothing is left to do for that.
+fn placed(w: &World<Party>) -> bool {
+    let (map, none) = (newest(w), BTreeSet::new());
+    let targets = placement::targets(map);
+    let rests = |id: GroupId, g: &map::Group| g.primary().is_some() && undone(map, id, &none).is_none();
+    map.groups().iter().all(|(id, g)| targets.get(id) == Some(&g.target) && rests(*id, g))
+}
+
 /// The world runs until @done, which it is within a minute.
 fn wait(w: &mut World<Party>, check: &mut Checker, what: &str, done: impl Fn(&World<Party>, &Checker) -> bool) {
     for _ in 0..1200 {
@@ -841,32 +886,65 @@ fn op(rng: &mut Rng) -> Op {
     }
 }
 
+fn uuid(number: u32) -> Uuid {
+    Uuid([number as u8; 16])
+}
+
+fn about(number: u32) -> About {
+    About {
+        name: format!("node{number}"),
+        rack: format!("rack{number}"),
+        addrs: Vec::new(),
+        capacity: 1 << 40,
+        max_copies: 1,
+    }
+}
+
+/// The node @number starts, on what @via gives it, if the map of @via has
+/// it.
+fn admit(w: &mut World<Party>, via: NodeId, number: u32, patient: u32, drift: i64) -> Option<NodeId> {
+    let authority = w.machine(via).and_then(Party::host)?.node.authority();
+    let id = authority.map().node_of(uuid(number))?;
+    let (snap, map) = authority.snapshot();
+    let ops = Authority::joined(uuid(number), &snap, &map).expect("a member's snapshot, with the node that joins");
+    w.add_on(id, Records::new(), disk(ops, patient), drift);
+    w.start(id);
+    Some(id)
+}
+
+/// The operator has the node @number join, while nothing goes wrong: the
+/// map has it, it starts, and it is up.
+fn join(w: &mut World<Party>, check: &mut Checker, number: u32, kind: Kind, patient: u32, drift: i64) -> NodeId {
+    let first = NodeId(1);
+    change(w, first, Change::Join { uuid: uuid(number), kind, about: about(number) });
+    let map = |w: &World<Party>| host(w, first).node.authority().map().clone();
+    wait(w, check, "a node has not joined", |w, _| map(w).node_of(uuid(number)).is_some());
+    let id = admit(w, first, number, patient, drift).expect("a node of the map");
+    wait(w, check, "a node is not up", |w, _| map(w).nodes()[&id].up);
+    id
+}
+
 struct Cluster {
-    w:     World<Party>,
-    check: Checker,
-    hosts: Vec<NodeId>,
-    users: Vec<NodeId>,
-    pool:  PoolId,
+    w:       World<Party>,
+    check:   Checker,
+    /// The nodes, but for those that have gone for good.
+    hosts:   Vec<NodeId>,
+    users:   Vec<NodeId>,
+    pool:    PoolId,
+    /// How often the most patient client tries.
+    patient: u32,
 }
 
 impl Cluster {
     /// @stores stores, with a witness or not, a pool of two groups that
-    /// every store has a replica of and that asks for @min of them in sync,
+    /// wants @copies and asks for @min of them in sync, on the first stores,
     /// and three clients, each with how often it tries.
-    fn new(rng: &mut Rng, seed: u64, stores: u32, witness: bool, min: u8, tries: [u32; 3]) -> Cluster {
+    fn new(rng: &mut Rng, seed: u64, stores: u32, witness: bool, (copies, min): (u8, u8), tries: [u32; 3]) -> Cluster {
         let mut w = World::<Party>::new(rng.u64());
         let mut check = Checker::default();
         (check.out.stores, check.out.witnesses) = (stores, witness as u32);
         let mut clocks = Rng::new(rng.u64());
         let mut drift = || clocks.range(0, 100_000) as i64 - 50_000;
-        let uuid = |id: u32| Uuid([id as u8; 16]);
-        let about = |id: u32| About {
-            name: format!("node{id}"),
-            rack: format!("rack{id}"),
-            addrs: Vec::new(),
-            capacity: 1 << 40,
-            max_copies: 1,
-        };
 
         let patient = tries.into_iter().max().expect("clients");
         let first = NodeId(1);
@@ -876,26 +954,17 @@ impl Cluster {
         wait(&mut w, &mut check, "the first node has no lease", |w, _| {
             host(w, first).node.authority().holds_lease(w.local(first))
         });
-        for id in 2..=stores + witness as u32 {
-            let kind = if id <= stores { Kind::Store } else { Kind::Witness };
-            change(&mut w, first, Change::Join { uuid: uuid(id), kind, about: about(id) });
-            wait(&mut w, &mut check, "a node has not joined", |w, _| {
-                host(w, first).node.authority().map().node_of(uuid(id)).is_some()
-            });
-            let (snap, map) = host(&w, first).node.authority().snapshot();
-            let ops = Authority::joined(uuid(id), &snap, &map).expect("a member's snapshot, with the node that joins");
-            w.add_on(NodeId(id), Records::new(), disk(ops, patient), drift());
-            w.start(NodeId(id));
-            let up = |w: &World<Party>| host(w, first).node.authority().map().nodes()[&NodeId(id)].up;
-            wait(&mut w, &mut check, "a node is not up", |w, _| up(w));
+        let mut hosts = vec![first];
+        for number in 2..=stores + witness as u32 {
+            let kind = if number <= stores { Kind::Store } else { Kind::Witness };
+            hosts.push(join(&mut w, &mut check, number, kind, patient, drift()));
         }
-        let hosts: Vec<NodeId> = w.ids().collect();
 
         // Two groups, led by the first store, or by the first two of three
-        let replicas: BTreeMap<NodeId, u8> = (1..=stores).map(|id| (NodeId(id), 1)).collect();
-        let second = if stores == 3 && rng.chance(1, 2) { NodeId(2) } else { first };
+        let replicas: BTreeMap<NodeId, u8> = (1..=stores.min(copies as u32)).map(|id| (NodeId(id), 1)).collect();
+        let second = if stores == 3 && replicas.len() > 1 && rng.chance(1, 2) { NodeId(2) } else { first };
         let groups = vec![(replicas.clone(), first), (replicas, second)];
-        let policy = Policy { copies: stores as u8, min, apart: Apart::Host };
+        let policy = Policy { copies, min, apart: Apart::Host };
         let key = HashKey(std::array::from_fn(|_| rng.below(256) as u8));
         change(&mut w, first, Change::CreatePool { name: "pool".into(), key, policy, groups });
         wait(&mut w, &mut check, "no pool", |w, check| check.groups.len() == 2 && check.healthy(w, &hosts));
@@ -906,7 +975,7 @@ impl Cluster {
             w.add_on(*user, Records::new(), Disk::Seeds(hosts.clone(), tries), drift());
             w.start(*user);
         }
-        Cluster { w, check, hosts, users, pool }
+        Cluster { w, check, hosts, users, pool, patient }
     }
 
     fn load(&mut self, rng: &mut Rng, nanos: u64) {
@@ -920,6 +989,70 @@ impl Cluster {
                 ask(w, check, user, *pool, op(rng));
             }
         }
+    }
+
+    /// The clients ask for operations until @done, which it is within a
+    /// minute.
+    fn load_until(&mut self, rng: &mut Rng, what: &str, done: impl Fn(&World<Party>) -> bool) {
+        for _ in 0..600 {
+            if done(&self.w) {
+                return;
+            }
+            self.load(rng, 100 * MS);
+        }
+        panic!("{what}: not after a minute");
+    }
+
+    /// One more store joins, under load, and the groups come to be where
+    /// placement has them with it.
+    fn grow(&mut self, rng: &mut Rng) {
+        let (first, number) = (NodeId(1), self.hosts.len() as u32 + 1);
+        change(&mut self.w, first, Change::Join { uuid: uuid(number), kind: Kind::Store, about: about(number) });
+        let map = |w: &World<Party>| host(w, first).node.authority().map().clone();
+        self.load_until(rng, "a node has not joined", |w| map(w).node_of(uuid(number)).is_some());
+        let drift = rng.range(0, 100_000) as i64 - 50_000;
+        let id = admit(&mut self.w, first, number, self.patient, drift).expect("a node of the map");
+        self.hosts.push(id);
+        self.check.out.stores += 1;
+        self.load_until(rng, "a group is not where it is to be", |w| map(w).nodes()[&id].up && placed(w));
+    }
+
+    /// The operator has a store drained, stops it for good once it keeps
+    /// nothing and has no vote, and takes it out of the map.
+    fn leave(&mut self, rng: &mut Rng, id: NodeId) {
+        let first = NodeId(1);
+        change(&mut self.w, first, Change::State { node: id, state: StoreState::Draining });
+        // 2.4: not before the map has it so. A vote that is on its way to a
+        // store which is stopped for good is one that the voters wait for
+        self.load_until(rng, "a store that drains keeps a replica, or has a vote", |w| {
+            let (map, kept) = (newest(w), store(w, id).groups().count());
+            let node = &map.nodes()[&id];
+            let drained = node.state == StoreState::Draining && !map.serves(id) && kept == 0;
+            drained && !node.votes && placed(w)
+        });
+        self.w.crash(id);
+        self.hosts.retain(|host| *host != id);
+        for _ in 0..600 {
+            if !newest(&self.w).nodes().contains_key(&id) {
+                return;
+            }
+            change(&mut self.w, first, Change::Remove { node: id });
+            self.load(rng, 100 * MS);
+        }
+        panic!("{id:?} is not out of the map after a minute: {:?}", newest(&self.w).nodes()[&id]);
+    }
+
+    /// Every group has @copies replicas, all in sync, and no store keeps
+    /// two more than another.
+    fn spread(&self, copies: usize) {
+        let map = newest(&self.w);
+        let mut kept: BTreeMap<NodeId, usize> = self.hosts.iter().map(|id| (*id, 0)).collect();
+        for (id, g) in map.groups() {
+            assert!(g.placed() && g.replicas.len() == copies, "{id:?} is not as {copies} copies would have it: {g:?}");
+            g.replicas.keys().for_each(|node| *kept.get_mut(node).expect("a store that runs") += 1);
+        }
+        let even = kept.values().max().zip(kept.values().min()).is_some_and(|(most, least)| most - least <= 1);
+        assert!(even, "the stores keep {kept:?}");
     }
 
     /// Whatever is asked now is done: of each client a write and then a
@@ -962,7 +1095,7 @@ impl Cluster {
         let Cluster { w, check, hosts, users, .. } = &mut self;
         w.net.twice = 0;
         w.net.delay.slow = 0;
-        w.ids().collect::<Vec<_>>().into_iter().for_each(|id| w.start(id));
+        hosts.iter().chain(users.iter()).for_each(|id| w.start(*id));
         // A member that kept its primary waiting through the faults is
         // taken out now, and not while the last operations are asked
         let rest = w.now() + 2 * SLOW.nanos();
@@ -972,9 +1105,15 @@ impl Cluster {
         });
         self.serves(rng);
 
-        let Cluster { mut w, mut check, .. } = self;
+        let Cluster { mut w, mut check, hosts, .. } = self;
+        wait(&mut w, &mut check, "a group is not where it is to be", |w, _| placed(w));
         wait(&mut w, &mut check, "a replica is not in sync", |w, _| {
             newest(w).groups().values().all(|g| g.in_sync().count() == g.replicas.len())
+        });
+        wait(&mut w, &mut check, "a store holds other replicas than the map gives it", |w, _| {
+            let map = newest(w);
+            let given = |id: NodeId| map.groups().iter().filter(move |(_, g)| g.replicas.contains_key(&id));
+            hosts.iter().all(|id| store(w, *id).groups().eq(given(*id).map(|(group, _)| *group)))
         });
         wait(&mut w, &mut check, "the members in sync are not level", |w, check| check.level(w));
         check.settled(&w);
@@ -989,6 +1128,8 @@ impl Cluster {
             let sizes: Vec<usize> = epochs.values().map(|seen| seen.in_sync.len()).collect();
             out.shrunk += sizes.windows(2).filter(|pair| pair[1] < pair[0]).count();
             out.promoted += sizes.windows(2).filter(|pair| pair[1] > pair[0]).count();
+            let replicas: Vec<usize> = epochs.values().map(|seen| seen.replicas).collect();
+            out.added += replicas.windows(2).filter(|pair| pair[1] > pair[0]).count();
         }
         out.asked = asked.len();
         out.entries = check.history.logs.values().map(Vec::len).sum();
@@ -1003,15 +1144,25 @@ impl Cluster {
 }
 
 /// One run: a cluster is made, clients ask it for operations for twelve
-/// seconds while things go wrong, and then it is quiet.
+/// seconds while things go wrong, and then it is quiet. The pool may want
+/// fewer copies than there are stores, and the last store may join in the
+/// midst of it.
 pub fn run(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
     let stores = rng.range(1, 3) as u32;
     let witness = stores == 2 || (stores == 3 && rng.chance(1, 2));
-    let min = rng.range(1, stores as u64) as u8;
+    let late = stores > 1 && witness && rng.chance(1, 2);
+    let early = stores - late as u32;
+    let copies = rng.range(1, stores as u64) as u8;
+    let min = rng.range(1, early.min(copies as u32) as u64) as u8;
     let tries = if rng.chance(1, 2) { TRIES } else { HASTY };
-    let mut c = Cluster::new(&mut rng, seed, stores, witness, min, tries);
-    let Cluster { w, check, hosts, users, pool } = &mut c;
+    let mut c = Cluster::new(&mut rng, seed, early, witness, (copies, min), tries);
+    let Cluster { w, check, hosts, users, pool, patient } = &mut c;
+    check.out.stores = stores;
+    // When the operator asks for the store that joins, and when it last
+    // did
+    let mut joins = late.then(|| (w.now() + rng.range(0, 6 * SEC), 0));
+    let drift = rng.range(0, 100_000) as i64 - 50_000;
 
     w.net.delay = Delay { from: MS / 5, to: [2, 10, 30][rng.below(3) as usize] * MS, slow: 40 };
     w.net.loss = [0, 50, 15][rng.below(3) as usize];
@@ -1056,7 +1207,7 @@ pub fn run(seed: u64) -> Outcome {
             }
             14..16 => {
                 let via = hosts[rng.below(hosts.len() as u64) as usize];
-                let node = NodeId(rng.range(1, stores as u64) as u32);
+                let node = hosts[rng.below(hosts.len() as u64) as usize];
                 let state = if rng.chance(1, 2) { StoreState::Draining } else { StoreState::In };
                 if !w.is_paused(via) {
                     change(w, via, Change::State { node, state });
@@ -1072,8 +1223,26 @@ pub fn run(seed: u64) -> Outcome {
             }
             _ => {}
         }
+
+        let runs: Vec<NodeId> = hosts.iter().copied().filter(|id| w.is_up(*id) && !w.is_paused(*id)).collect();
+        if let Some((at, asked)) = joins.filter(|(at, _)| *at <= w.now() && !runs.is_empty()) {
+            let (via, number) = (runs[rng.below(runs.len() as u64) as usize], hosts.len() as u32 + 1);
+            if let Some(id) = admit(w, via, number, *patient, drift) {
+                hosts.push(id);
+                joins = None;
+            } else if asked + 500 * MS <= w.now() {
+                change(w, via, Change::Join { uuid: uuid(number), kind: Kind::Store, about: about(number) });
+                joins = Some((at, w.now()));
+            }
+        }
     }
     faults.end(w);
+    if joins.is_some() {
+        // Once it is quiet the operator has its way
+        hosts.iter().for_each(|id| w.start(*id));
+        let number = hosts.len() as u32 + 1;
+        hosts.push(join(w, check, number, Kind::Store, *patient, drift));
+    }
     c.quiet(&mut rng)
 }
 
@@ -1088,7 +1257,7 @@ pub fn run(seed: u64) -> Outcome {
 /// more than one.
 fn lost(seed: u64, long: bool) -> Outcome {
     let mut rng = Rng::new(seed);
-    let mut c = Cluster::new(&mut rng, seed, 2, true, 1, TRIES);
+    let mut c = Cluster::new(&mut rng, seed, 2, true, (2, 1), TRIES);
     let (first, second) = (NodeId(1), NodeId(2));
     c.load(&mut rng, 2 * SEC);
     c.w.crash(first);
@@ -1139,13 +1308,41 @@ pub fn refill(seed: u64) -> Outcome {
     out
 }
 
+/// One run: a pool on one store, under load. A second store and a third
+/// join, and the third leaves again: after each step every group has its
+/// copies where placement has them, in sync, and no store keeps two more
+/// than another (doc/cluster/architecture.md, Placement). A pool of one
+/// copy then has the second store leave as well. One of two copies cannot:
+/// a store that drains keeps what has nowhere else to go, and lowering
+/// what the pool wants is not there yet.
+pub fn resize(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let copies = rng.range(1, 2) as usize;
+    let mut c = Cluster::new(&mut rng, seed, 1, false, (copies as u8, 1), TRIES);
+    c.load(&mut rng, SEC);
+    c.spread(1);
+    c.grow(&mut rng);
+    c.spread(copies);
+    c.grow(&mut rng);
+    c.spread(copies);
+    c.leave(&mut rng, NodeId(3));
+    c.spread(copies);
+    if copies == 1 {
+        c.leave(&mut rng, NodeId(2));
+        c.spread(1);
+    }
+    let out = c.quiet(&mut rng);
+    assert!(out.added >= 2 && out.dropped >= 2, "{} replicas were added, and {} dropped", out.added, out.dropped);
+    out
+}
+
 /// One run: as failover(), with a pool that asks for both copies in sync.
 /// The store that the groups go to has the lost one taken out of no set,
 /// and commits nothing. When the first is back the groups go on with both
 /// in sync, and it had nothing to recover (doc/cluster/protocol.md, 3.5).
 pub fn waits(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
-    let mut c = Cluster::new(&mut rng, seed, 2, true, 2, TRIES);
+    let mut c = Cluster::new(&mut rng, seed, 2, true, (2, 2), TRIES);
     let (first, second) = (NodeId(1), NodeId(2));
     c.load(&mut rng, 2 * SEC);
     c.w.crash(first);
@@ -1172,7 +1369,7 @@ pub fn waits(seed: u64) -> Outcome {
 /// alone.
 pub fn pair(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
-    let mut c = Cluster::new(&mut rng, seed, 2, false, 1, TRIES);
+    let mut c = Cluster::new(&mut rng, seed, 2, false, (2, 1), TRIES);
     let voters: Vec<NodeId> = newest(&c.w).voters().collect();
     let [voter] = voters[..] else { panic!("two stores without a witness vote as {voters:?}") };
     let other = NodeId(3 - voter.0);
@@ -1221,6 +1418,11 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_grows_from_one_store_to_three_and_shrinks_under_load() {
+        crate::seeds(20, resize);
+    }
+
+    #[test]
     fn of_two_stores_without_a_witness_one_waits_for_the_other() {
         crate::seeds(20, pair);
     }
@@ -1236,6 +1438,7 @@ mod tests {
         assert_ne!(run(3), run(4));
         assert_eq!(failover(3), failover(3));
         assert_eq!(refill(3), refill(3));
+        assert_eq!(resize(3), resize(3));
         assert_eq!(pair(3), pair(3));
         assert_eq!(waits(3), waits(3));
     }
