@@ -404,9 +404,12 @@ impl<M: Machine> World<M> {
         self.note(|| format!("{} crashes, {lost} persists lost", id.0));
     }
 
-    /// @id does nothing for @nanos, and its clock runs on.
+    /// @id does nothing for @nanos, and its clock runs on. One that is
+    /// paused for longer already stays so: what was held for it until then
+    /// would come to a node that runs, later than the network is late.
     pub fn pause(&mut self, id: NodeId, nanos: u64) {
-        self.nodes.get_mut(&id).expect("the node").paused = self.now + nanos;
+        let s = self.nodes.get_mut(&id).expect("the node");
+        s.paused = s.paused.max(self.now + nanos);
         self.note(|| format!("{} pauses for {} ms", id.0, nanos / MS));
     }
 
