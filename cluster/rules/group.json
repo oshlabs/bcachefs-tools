@@ -227,8 +227,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                self.cut(keep, out);\n            }\n            self.push(entries.into_iter().skip(new).collect(), out);",
-          "            }\n            self.push(entries.into_iter().skip(new).collect(), out);"
+          "                self.cut(keep, out);\n            }\n            self.push(now, entries.into_iter().skip(new).collect(), out);",
+          "            }\n            self.push(now, entries.into_iter().skip(new).collect(), out);"
         ]
       ]
     },
@@ -357,8 +357,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            let runs = self.epochs.range(..=self.durable).map(|(seq, epoch)| (*seq, *epoch)).collect();\n            let primary = self.config.primary.expect(\"the primary that sent it\").node;\n            return out.send.push((primary, Body::Position { end: self.durable, runs }));",
-          "            return;"
+          "        if prev < self.base() || prev > self.end || self.epoch_at(prev) != prev_epoch {\n            return self.position(out);",
+          "        if prev < self.base() || prev > self.end || self.epoch_at(prev) != prev_epoch {\n            return;"
         ]
       ]
     },
@@ -367,12 +367,12 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            let runs = self.epochs.range(..=self.durable).map(|(seq, epoch)| (*seq, *epoch)).collect();",
-          "            let runs = self.epochs.range(..=self.end).map(|(seq, epoch)| (*seq, *epoch)).collect();"
+          "        let runs = self.epochs.range(..=self.durable).map(|(seq, epoch)| (*seq, *epoch)).collect();",
+          "        let runs = self.epochs.range(..=self.end).map(|(seq, epoch)| (*seq, *epoch)).collect();"
         ],
         [
-          "            return out.send.push((primary, Body::Position { end: self.durable, runs }));",
-          "            return out.send.push((primary, Body::Position { end: self.end, runs }));"
+          "        out.send.push((primary, Body::Position { end: self.durable, runs }));",
+          "        out.send.push((primary, Body::Position { end: self.end, runs }));"
         ]
       ]
     },
@@ -401,8 +401,12 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                if let Some(holds) = joins.filter(|holds| (peer.acked..peer.holds).contains(holds)) {",
-          "                if let Some(holds) = joins.filter(|holds| *holds >= peer.acked) {"
+          "                let begins = runs.first_key_value().map_or(0, |(seq, _)| *seq);\n",
+          ""
+        ],
+        [
+          "                if holds >= peer.acked && (holds < peer.holds || peer.holds < begins) {",
+          "                if holds >= peer.acked {"
         ]
       ]
     },
@@ -411,8 +415,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                if let Some(holds) = joins.filter(|holds| (peer.acked..peer.holds).contains(holds)) {",
-          "                if let Some(holds) = joins.filter(|holds| *holds < peer.holds) {"
+          "                if holds >= peer.acked && (holds < peer.holds || peer.holds < begins) {",
+          "                if holds < peer.holds || peer.holds < begins {"
         ]
       ]
     },
@@ -531,8 +535,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                if known && self.lead.is_some() {",
-          "                if self.lead.is_some() {"
+          "                // left it, lease or no lease\n                if known && self.lead.is_some() {",
+          "                // left it, lease or no lease\n                if self.lead.is_some() {"
         ]
       ]
     },
@@ -631,8 +635,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        self.listed.is_empty() && self.fetches.is_empty() && answered >= self.unsettled",
-          "        self.listed.is_empty() && answered >= self.unsettled"
+          "        let whole = self.cursor.is_none() && self.listed.is_empty() && self.fetches.is_empty();",
+          "        let whole = self.cursor.is_none() && self.listed.is_empty();"
         ]
       ]
     },
@@ -641,8 +645,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        self.listed.is_empty() && self.fetches.is_empty() && answered >= self.unsettled",
-          "        self.listed.is_empty() && self.fetches.is_empty()"
+          "        whole && self.answered() >= self.unsettled",
+          "        whole"
         ]
       ]
     },
@@ -1101,6 +1105,364 @@
         [
           "            let entries = vec![(entry.clone(), bytes.clone())];",
           "            let entries = vec![(entry.clone(), None)];"
+        ]
+      ]
+    },
+    {
+      "name": "a replica drops entries from its log that its store has not answered to be applied",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let upto = self.answered().min(self.end.saturating_sub(self.tuning.kept)).min(old);",
+          "        let upto = self.commit.min(self.end.saturating_sub(self.tuning.kept)).min(old);"
+        ]
+      ]
+    },
+    {
+      "name": "a replica drops the entries that it is to keep",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let upto = self.answered().min(self.end.saturating_sub(self.tuning.kept)).min(old);",
+          "        let upto = self.answered().min(old);"
+        ]
+      ]
+    },
+    {
+      "name": "a replica drops the head of its log one entry at a time",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if upto <= self.base() + self.tuning.kept {",
+          "        if upto <= self.base() {"
+        ]
+      ]
+    },
+    {
+      "name": "a replica keeps the requests of the entries that it has dropped",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.requests.retain(|_, seq| *seq > upto);\n        self.ask(store::Request::Trim { upto }, out);",
+          "        self.ask(store::Request::Trim { upto }, out);"
+        ]
+      ]
+    },
+    {
+      "name": "entries that the store has read are sent with another epoch for the entry before them",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            let read = (asked, prev, self.epoch_at(prev));",
+          "            let read = (asked, prev, self.config.epoch);"
+        ]
+      ]
+    },
+    {
+      "name": "a backfill is offered with another epoch than that of the entry where the log begins",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                return out.send.push((to, Body::Offer { base, epoch: self.epoch_at(base) }));",
+          "                return out.send.push((to, Body::Offer { base, epoch: self.config.epoch }));"
+        ]
+      ]
+    },
+    {
+      "name": "a replica whose log joins the primary's nowhere is sent the same again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                let holds = joins.unwrap_or(peer.acked);",
+          "                let Some(holds) = joins else { return };"
+        ]
+      ]
+    },
+    {
+      "name": "a replica whose log begins after what it is sent is sent the same again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                let begins = runs.first_key_value().map_or(0, |(seq, _)| *seq);\n",
+          ""
+        ],
+        [
+          "                if holds >= peer.acked && (holds < peer.holds || peer.holds < begins) {",
+          "                if holds >= peer.acked && holds < peer.holds {"
+        ]
+      ]
+    },
+    {
+      "name": "a learner takes an offer from a replica that is not the primary",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                let primary = self.config.primary == Some(Named { node: from, incarnation });\n                if !primary || !self.config.learns(&self.me.node) {",
+          "                if !self.config.learns(&self.me.node) {"
+        ]
+      ]
+    },
+    {
+      "name": "a member in sync takes an offer",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if !primary || !self.config.learns(&self.me.node) {",
+          "                if !primary {"
+        ]
+      ]
+    },
+    {
+      "name": "a learner begins its log again at a point where it joins the primary's",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if (begins..=self.end).contains(&base) && self.epoch_at(base) == epoch {\n                    // G11: it holds that entry, and is sent what follows\n                    self.matched = self.matched.max(base);\n                    self.acknowledge(out);\n                } else if base > begins && self.commit <= base {",
+          "                if base > begins && self.commit <= base {"
+        ]
+      ]
+    },
+    {
+      "name": "a learner takes an entry of another epoch at the offered point for the primary's",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if (begins..=self.end).contains(&base) && self.epoch_at(base) == epoch {",
+          "                if (begins..=self.end).contains(&base) {"
+        ]
+      ]
+    },
+    {
+      "name": "a learner drops entries that it knows to be committed for an offer",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                } else if base > begins && self.commit <= base {",
+          "                } else if base > begins {"
+        ]
+      ]
+    },
+    {
+      "name": "a learner whose log begins after an offered point does not say where it is",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    // G11: the offer is old. This log begins later\n                    self.position(out);",
+          "                    // G11: the offer is old. This log begins later"
+        ]
+      ]
+    },
+    {
+      "name": "a learner that begins its log again acknowledges before that is durable",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.pending.push_back(base);\n        self.durable = 0;",
+          "        self.pending.push_back(base);\n        self.durable = base;"
+        ]
+      ]
+    },
+    {
+      "name": "a learner counts what was durable of the log that it dropped",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        // Of the log as it is now, nothing is durable before this is\n        self.pending.iter_mut().for_each(|durable| *durable = 0);\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a learner that begins its log again keeps the requests of the entries that it dropped",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.requests.clear();\n        self.written.clear();",
+          "        self.written.clear();"
+        ]
+      ]
+    },
+    {
+      "name": "a learner takes the entries of its new log for as old as those that it dropped",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.requests.clear();\n        self.written.clear();",
+          "        self.requests.clear();"
+        ]
+      ]
+    },
+    {
+      "name": "a learner that begins its log again does not hold what it has against what the primary has",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        (self.cursor, self.scan) = (Some(NameHash(0)), None);",
+          "        (self.cursor, self.scan) = (None, None);"
+        ]
+      ]
+    },
+    {
+      "name": "a backfill is not taken up by a replica that takes its role",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            self.scan.take_if(|scan| matches!(scan, Scan::Asked(_)));\n            self.walk(now, out);\n",
+          "            self.scan.take_if(|scan| matches!(scan, Scan::Asked(_)));\n"
+        ]
+      ]
+    },
+    {
+      "name": "a learner waits before it asks the primary of a new epoch for names",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            self.scan.take_if(|scan| matches!(scan, Scan::Asked(_)));\n            self.walk(now, out);\n",
+          "            self.walk(now, out);\n"
+        ]
+      ]
+    },
+    {
+      "name": "a learner holds what it has against names from a replica that is not the primary",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                let primary = self.config.primary == Some(Named { node: from, incarnation });\n                let asked = matches!(self.scan, Some(Scan::Asked(_))) && self.cursor == Some(cursor);",
+          "                let asked = matches!(self.scan, Some(Scan::Asked(_))) && self.cursor == Some(cursor);"
+        ],
+        [
+          "                if primary && asked && as_of >= self.base() {",
+          "                if asked && as_of >= self.base() {"
+        ]
+      ]
+    },
+    {
+      "name": "a learner holds what it has against names from elsewhere than its cursor",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                let asked = matches!(self.scan, Some(Scan::Asked(_))) && self.cursor == Some(cursor);",
+          "                let asked = matches!(self.scan, Some(Scan::Asked(_)));"
+        ]
+      ]
+    },
+    {
+      "name": "a learner takes names that it did not ask for",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                let asked = matches!(self.scan, Some(Scan::Asked(_))) && self.cursor == Some(cursor);",
+          "                let asked = self.cursor == Some(cursor);"
+        ]
+      ]
+    },
+    {
+      "name": "a learner holds what it has against what the primary had before its log begins",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if primary && asked && as_of >= self.base() {",
+          "                if primary && asked {"
+        ]
+      ]
+    },
+    {
+      "name": "an object that the primary does not have stays with the learner",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    // Only one of the two has it, or the other not whole\n                    _ => true,",
+          "                    (Some(Ok(_)), None) => false,\n                    _ => true,"
+        ]
+      ]
+    },
+    {
+      "name": "an object that only the primary has is not listed as missing",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    // Only one of the two has it, or the other not whole\n                    _ => true,",
+          "                    (None, _) => false,\n                    _ => true,"
+        ]
+      ]
+    },
+    {
+      "name": "an object that the primary does not hold whole is taken for the learner's",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    // Only one of the two has it, or the other not whole\n                    _ => true,",
+          "                    (Some(Ok(_)), Some(None)) => false,\n                    _ => true,"
+        ]
+      ]
+    },
+    {
+      "name": "names beyond where the learner's list stops are held against it",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    theirs.objects.into_iter().filter(|(object, _)| within(object)).collect();",
+          "                    theirs.objects.into_iter().collect();"
+        ]
+      ]
+    },
+    {
+      "name": "names beyond where the primary's list stops are held against it",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    mine.into_iter().filter(|(object, _)| within(object)).collect();",
+          "                    mine.into_iter().collect();"
+        ]
+      ]
+    },
+    {
+      "name": "a backfill passes the names between where the two lists stop",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    (Some(theirs), Some(mine)) => Some(theirs.min(mine)),",
+          "                    (Some(theirs), Some(mine)) => Some(theirs.max(mine)),"
+        ]
+      ]
+    },
+    {
+      "name": "a backfill ends where the first of the two lists ends",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    (theirs, mine) => theirs.or(mine),",
+          "                    _ => None,"
+        ]
+      ]
+    },
+    {
+      "name": "a learner takes its cursor for moved before its store has it so",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                self.scan = Some(Scan::Moving(moved, upto));\n                return;",
+          "                self.scan = Some(Scan::Moving(moved, upto));\n                self.cursor = upto;\n                return;"
+        ]
+      ]
+    },
+    {
+      "name": "a learner whose backfill is under way says that it is complete",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let whole = self.cursor.is_none() && self.listed.is_empty() && self.fetches.is_empty();",
+          "        let whole = self.listed.is_empty() && self.fetches.is_empty();"
+        ]
+      ]
+    },
+    {
+      "name": "a primary gives its names to a node that the map does not know",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                // As with a piece: what the store has is committed\n                if known && self.lead.is_some() {",
+          "                // As with a piece: what the store has is committed\n                if self.lead.is_some() {"
         ]
       ]
     }

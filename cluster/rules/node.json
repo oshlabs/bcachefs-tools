@@ -137,7 +137,7 @@
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "                if let Some(from) = next {\n                    return io.ask.push((id, OWN, Request::Missing { from, limit: self.cfg.page }));\n                }\n",
+          "                if let Some(from) = next {\n                    return io.ask.push((id, OWN, Request::Missing { from, limit: self.cfg.group.names }));\n                }\n",
           "                drop(next);\n"
         ]
       ]
@@ -249,6 +249,36 @@
         [
           "        leave:    moves && group.in_sync().any(|node| kept(&node)),",
           "        leave:    moves && group.replicas.keys().any(kept),"
+        ]
+      ]
+    },
+    {
+      "name": "a node that was stopped tells its replicas only when the authority next acts",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        self.wakes(now);\n        let lease = self.authority.lease();",
+          "        let lease = self.authority.lease();"
+        ]
+      ]
+    },
+    {
+      "name": "a node that only its authority keeps busy takes it that it was stopped",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        self.wakes(now);\n        let lapsed = !self.authority.holds_lease(now);",
+          "        let lapsed = !self.authority.holds_lease(now);"
+        ]
+      ]
+    },
+    {
+      "name": "a node that was stopped for less time than its entries are kept takes it that it ran",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        if now >= self.seen + self.cfg.group.repeat.scale_up(1, 4) {",
+          "        if now >= self.seen + self.cfg.group.repeat {"
         ]
       ]
     }

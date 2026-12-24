@@ -10,8 +10,8 @@ changes that were written by hand, one for a rule.
 
 [cargo-mutants](https://mutants.rs) changes what can be changed without
 knowing the code: one operator for another, the body of a function for a
-value, a field or a match arm left out. Of the core that is some 1500
-changes, and six minutes:
+value, a field or a match arm left out. Of the core that is some 1600
+changes, and seven minutes:
 
     cargo mutants --config cluster/rules/mutants.toml \
         -p bcachefs-cluster-core -j 12 -o /tmp/mutants
@@ -52,11 +52,11 @@ in the tree that is worked in.
 | Table | Rules |
 |---|---|
 | authority.json | 76 |
-| client.json | 12 |
-| group.json | 109 |
+| client.json | 13 |
+| group.json | 144 |
 | map.json | 63 |
 | model.json | 38 |
-| node.json | 25 |
+| node.json | 28 |
 | placement.json | 30 |
 | raft.json | 23 |
 | voters.json | 19 |
@@ -87,8 +87,9 @@ flush and crash.
 Those counts are of the tables as they were before a replica that
 returns was brought up to date: the group had 67 rules then, the node
 21 and the store 36. The rules written since, of the log that is sent
-from where it joins, of the pieces and of the promotion, have yet to be
-run against the simulator. That is done when the phase ends.
+from where it joins, of the pieces, of the promotion, of the logs that
+are kept short and of the backfill, have yet to be run against the
+simulator. That is done when the phase ends.
 
 ## What is left to the tool
 

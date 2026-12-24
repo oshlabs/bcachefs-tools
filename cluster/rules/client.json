@@ -121,6 +121,16 @@
           "        let Some(to) = any.or(from) else { return };"
         ]
       ]
+    },
+    {
+      "name": "a client that was stopped tries on when the time for its tries has passed",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "        if pending.tries == self.cfg.tries || now >= pending.until {",
+          "        if pending.tries == self.cfg.tries {"
+        ]
+      ]
     }
   ]
 }
