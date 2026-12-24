@@ -56,7 +56,7 @@ in the tree that is worked in.
 | group.json | 145 |
 | map.json | 63 |
 | model.json | 38 |
-| node.json | 37 |
+| node.json | 38 |
 | placement.json | 30 |
 | raft.json | 23 |
 | voters.json | 19 |

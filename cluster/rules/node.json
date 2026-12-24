@@ -363,6 +363,16 @@
       ]
     },
     {
+      "name": "a replica that starts with objects missing asks for none",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        self.hand(now, id, out, io);\n        self.starved.insert(id);\n        self.share(now, io);\n",
+          "        self.hand(now, id, out, io);\n"
+        ]
+      ]
+    },
+    {
       "name": "a node counts the pieces of a replica that is gone",
       "file": "cluster/core/node.rs",
       "edits": [
