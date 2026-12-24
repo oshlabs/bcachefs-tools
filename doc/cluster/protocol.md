@@ -374,11 +374,21 @@ entries in the retained part of the log, with their results, and answers a
 repeated request from the table; a refusal is such a result (3.3). A
 client that gets no reply, or is told the node is not the primary,
 refreshes its map and sends the same request again. It gives up after the
-retry limit (9), and then does not know whether the operation took effect:
-a copy that is still on its way may take effect yet, once. Every replica
-keeps an entry at least that long by its own clock, whatever else bounds
-its log, so that the next primary knows every request that can still be
-repeated.
+retry limit (9), by a clock that goes on while the client is stopped, and
+then does not know whether the operation took effect: a copy that is still
+on its way may take effect yet, once.
+
+How long a copy can be on its way bounds what a primary has to remember. A
+connection that carries nothing for half the retry limit is given up with
+what it carried, so a copy reaches a node within that time of its being
+sent, or not at all. Every replica therefore keeps an entry for at least
+twice the retry limit from when it wrote it, by its own clock at the worst
+rates of the two (9), whatever else bounds its log, and the next primary
+knows every request that can still come. A node that is stopped breaks
+that count: its clock goes on, and what was sent to it meanwhile waits for
+it. So a node that did nothing for half the retry limit takes it that it
+was stopped, and its replicas keep what they hold for as long as if they
+had written it then.
 
 ### 3.8 Why acknowledged writes survive
 
@@ -446,8 +456,11 @@ that follows.
 ### 4.3 Recovery from the log
 
 The log is kept, without payloads, well past the point where entries are
-applied. A replica trims its log from the oldest entry on, and only entries
-it has applied. A replica that returns holding an entry of the primary's
+applied. A replica trims its log from the oldest entry on: only entries
+that it has applied, only those beyond the number that it keeps (9), and
+none that a client may still ask for again (3.7). It lets more gather
+than it keeps before it trims, so that a trim is worth a transaction of
+the store. A replica that returns holding an entry of the primary's
 retained part (its last one, or an earlier one when it has a tail to drop
 by G2) receives the entries after it. For each it notes the object and the
 range or keys touched in its missing set. Its log is then caught up. It
@@ -463,8 +476,9 @@ position of its log: where it begins and ends, as far as it is durable,
 and the epoch of each run of entries in it. The last entry at which both
 logs have the same epoch is the last that both hold, and the logs are
 equal up to it (I2). The primary sends from there, a bounded number of
-entries at a time. Where there is no such entry it offers a backfill
-(4.4).
+entries at a time. Where there is no such entry, or the primary has
+trimmed the entries that the replica is to be sent next, it offers a
+backfill (4.4).
 
 Only entries that the primary has applied travel without their payload,
 and only to a learner. An entry that is not committed yet always carries
@@ -508,23 +522,28 @@ unscanned. From there on it receives the log as any learner does (4.3).
   that point: the point is beyond its last entry, or it holds another
   entry there. It never takes a point at or below the start of its own
   log. An offer that arrives late, or twice, would otherwise make it drop
-  entries it has acknowledged.
+  entries it has acknowledged. A learner that holds the entry at the point
+  acknowledges up to there instead, and is sent what follows (4.2). One
+  whose log begins after the point tells the primary where its log is, as
+  it does of entries that it cannot join (4.3).
 
 The learner then walks the group in hash order. It asks the primary, or
-another replica that G12 allows, for the names and versions in the next
-range of hashes, and compares them with what it has once it has applied its
-log as far as the sender had. What differs it lists in its missing set by
-name: an object that the other has at another version, or that only one of
-the two has. The cursor then moves on, and what was listed is fetched as
-any missing object is (4.3); of an object that the other no longer has, the
-fetch brings that there is none. The learner sets the pace, and one that
-starts again goes on from its cursor, which is persistent; the primary
-keeps nothing for it. A replica that returns after a long outage with most
-of its data intact moves only the difference. What lies ahead of the cursor
-is in its missing set (4.1) without being listed there: an entry that
-replaces such an object whole, or deletes it, is applied; any other is
-skipped once it is committed (G9) and lists the object, which is then
-fetched at a version at least as new.
+another replica that G12 allows, for the names and versions from its
+cursor on. The sender gives as many as it likes, and says where it
+stopped. The learner compares them with what it has once it has applied
+its log as far as the sender had: it reads its own names from the cursor
+on, and compares up to where the shorter of the two lists stops. What
+differs it lists in its missing set by name: an object that the other has
+at another version, or that only one of the two has. The cursor then moves
+on, and what was listed is fetched as any missing object is (4.3); of an
+object that the other no longer has, the fetch brings that there is none.
+The learner sets the pace, and one that starts again goes on from its
+cursor, which is persistent; the primary keeps nothing for it. A replica
+that returns after a long outage with most of its data intact moves only
+the difference. What lies ahead of the cursor is in its missing set (4.1)
+without being listed there: an entry that replaces such an object whole,
+or deletes it, is applied; any other is skipped once it is committed (G9)
+and lists the object, which is then fetched at a version at least as new.
 
 An object ahead of the cursor is listed before it is fetched, and not
 fetched as it is, so that the fetch can be held against one entry: the
@@ -692,7 +711,7 @@ For the specification and the simulator's checkers.
 | Log position | replica, primary | In answer to an append that the replica cannot take: where its log begins and ends, as far as it is durable, and the epoch of each run of entries in it (4.3). |
 | Log tail | primary, learner | An append of entries that the primary has applied, without their payload (4.3). |
 | Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
-| Scan request, records | learner, replica | A range of hashes; the names and versions in it, and how far the sender has applied (4.4, G12). |
+| Scan request, records | learner, replica | Where to begin among the hashes; the names and versions from there on, where the sender stopped, and how far it has applied (4.4, G12). |
 | Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender does not hold them; how far the sender has applied (G5, G12). |
 | Admin | CLI, any node | Forwarded to the leader. |
 
@@ -712,8 +731,8 @@ Defaults to start the simulation with; none is settled.
 | *W* | about 5.5 s | Wait before a node is marked down. |
 | Slow replica | 5 s | Before a primary asks to shrink. |
 | Down to out | 10 min | Before a down store's replicas are rebuilt elsewhere. |
-| Retry limit | 1 min | How long a client repeats a request (3.7). |
-| Log retention | 10 000 entries or 1 h per group, and never less than the retry limit | For recovery from the log; the floor is for request ids. |
+| Retry limit | 1 min | How long a client repeats a request. A connection that is silent for half of it is given up, and a node that did nothing for half of it was stopped (3.7). |
+| Log retention | 10 000 entries per group, and none younger than twice the retry limit | For recovery from the log; the floor is for request ids (3.7). |
 | Groups per pool | 256 | Fixed at creation in the first version. |
 | Minimum in-sync copies | 1 of 2, 2 of 3 | With fewer in sync and up a group commits nothing, and no shrink leaves fewer. |
 
@@ -746,8 +765,17 @@ Defaults to start the simulation with; none is settled.
   before, in the same incarnation, knows the group's commit point and could
   go on answering reads while its own entries wait. The first version does
   not.
+- **Request ids without a clock.** That a request is done once rests on how
+  long a copy of it can be on its way (3.7). A request that named the last
+  entry of the group which its client has seen would let a primary refuse
+  what its table no longer covers, where it now takes the request for a new
+  one: the bound would cost an answer then, and not a second write.
 - **Transactions across objects.** Not needed by S3 or the block device. A
   POSIX front end will want them, at least within a group.
 - **Pauses.** A node that is stopped and resumed (a stalled virtual machine)
   must see the time that passed. The lease clock has to be one that keeps
   counting, and a reply is checked against the lease after the data is read.
+  The requests that waited for it are those of 3.7. A node that runs but
+  reads late what arrived in time, because it has more to do than it can,
+  is not told apart from a slow network there: the limit on both is the
+  shell's to keep.
