@@ -588,10 +588,10 @@ impl Checker {
         assert!(loaded.applied <= commit, "I4: {id:?} has applied {group:?} up to {}, beyond {commit}", loaded.applied);
 
         let held = self.held.entry((id, group)).or_default();
-        // A replica that the map took away and gave back knows of fewer
-        if held.0 != host.born || commit < held.1 {
+        if held.0 != host.born {
             *held = (host.born, 0);
         }
+        assert!(held.1 <= commit, "{id:?} had {group:?} committed up to {}, and has it up to {commit}", held.1);
         if held.1 < commit {
             let new = Request::ReadLog { after: held.1, upto: commit, payloads: false };
             let Answer::Log(new) = host.store.read(group, new) else { panic!("no log") };

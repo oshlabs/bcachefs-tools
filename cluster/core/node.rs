@@ -50,7 +50,7 @@ pub struct Node {
     /// Of those that the map gives this node: the ones that the store is
     /// asked about, each with what it has said of the replica so far;
     loading:   BTreeMap<GroupId, Option<Held>>,
-    /// and the ones that run.
+    /// and the ones that run. One that the map takes from the node runs on.
     groups:    BTreeMap<GroupId, Group>,
     /// The epoch of the map that the groups were last told of.
     told:      Option<Epoch>,
@@ -168,9 +168,12 @@ impl Node {
         let map = authority.map();
         let mine = |id: &GroupId| map.groups().get(id).is_some_and(|group| group.replicas.contains_key(&me));
         loading.retain(|id, _| mine(id));
-        groups.retain(|id, _| mine(id));
         let (mut changed, mut new) = (Vec::new(), Vec::new());
-        for id in map.groups().keys().filter(|id| mine(id)) {
+        // A replica that the map has taken from this node is told so, and is
+        // there when the map gives it back. One made again from what the
+        // store holds would count the store's flushes from nothing, while
+        // the store counts on
+        for id in map.groups().keys().filter(|id| mine(id) || groups.contains_key(*id)) {
             let config = config(map, *id).expect("a group of the map");
             if let Some(group) = groups.get(id) {
                 if *group.config() != config {
@@ -640,6 +643,34 @@ mod tests {
             assert_eq!(config.replicas, (1..=3).map(|id| (n(id), (Role::InSync, Incarnation(1)))).collect());
             assert_eq!((config.min, &config.down, config.leave), (2, &BTreeSet::new(), false));
         }
+    }
+
+    #[test]
+    fn a_replica_that_the_map_takes_from_a_node_is_the_one_that_it_gives_back() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1]);
+        b.ask(1, 1, put("a", "x"));
+        // The store of the third does nothing more, and the others go on
+        // without it
+        b.hosts.get_mut(&3).unwrap().stuck = true;
+        b.ask(1, 2, put("b", "y"));
+        b.run(8000);
+        assert_eq!((b.map(3).groups()[&g(0)].replicas[&n(3)].role, b.told().len()), (Role::Learner, 2));
+
+        // The leader, whose target names the store, gives it the group again
+        let epoch = b.map(1).groups()[&g(0)].epoch;
+        b.change(Change::RemoveReplica { group: g(0), epoch, node: n(3) });
+        b.run(2000);
+        assert_eq!(b.map(3).groups()[&g(0)].replicas[&n(3)].role, Role::Learner);
+        let asks = &b.hosts[&3].io.ask;
+        assert!(!asks.is_empty() && asks.iter().all(|(_, asked, _)| *asked != OWN), "{asks:?}");
+
+        b.hosts.get_mut(&3).unwrap().stuck = false;
+        b.run(8000);
+        let read = |key: u32, name: &str| {
+            b.hosts[&key].store.read(g(0), Request::Read { name: bytes(name), at: 0, len: 9 })
+        };
+        assert_eq!((b.log(3, 0), read(3, "a"), read(3, "b")), (b.log(1, 0), read(1, "a"), read(1, "b")));
     }
 
     #[test]

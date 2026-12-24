@@ -445,10 +445,17 @@ impl Group {
         self.fetch(now, out);
     }
 
+    /// The primary, for a replica that is not it and that the group has. One
+    /// that the map has taken away runs on, and has nobody to speak to.
+    fn primary(&self) -> Option<Named> {
+        let has = self.config.replicas.contains_key(&self.me.node);
+        self.config.primary.filter(|primary| has && *primary != self.me)
+    }
+
     /// 4.3: the primary is asked for what is missing, a few objects at a
     /// time.
     fn fetch(&mut self, now: Instant, out: &mut Out) {
-        let Some(primary) = self.config.primary.filter(|primary| *primary != self.me) else { return };
+        let Some(primary) = self.primary() else { return };
         let room = self.tuning.pieces.saturating_sub(self.fetches.len());
         let new = self.listed.iter().filter(|object| !self.fetches.contains_key(*object)).take(room);
         for object in new.cloned().collect::<Vec<_>>() {
@@ -475,7 +482,7 @@ impl Group {
     /// its own. That is not the end of the log, which may have a tail that
     /// an earlier primary left.
     fn acknowledge(&mut self, out: &mut Out) {
-        let Some(primary) = self.config.primary.filter(|primary| *primary != self.me) else { return };
+        let Some(primary) = self.primary() else { return };
         self.told = self.matched.min(self.durable);
         out.send.push((primary.node, Body::Ack { end: self.told, commit: self.commit }));
     }
@@ -824,7 +831,7 @@ impl Group {
     /// What is due by the clock, and what waited for the lease.
     pub fn tick(&mut self, now: Instant, lease: Instant, out: &mut Out) {
         // 4.3: a piece that has not come is asked for again
-        let primary = self.config.primary.filter(|primary| *primary != self.me);
+        let primary = self.primary();
         for (object, fetch) in &mut self.fetches {
             let Fetch::Asked(again) = fetch else { continue };
             if *again <= now {
@@ -1756,6 +1763,15 @@ mod tests {
         b.at(3, |group, now, _, out| group.configure(now, Config { primary: None, ..config(3) }, out));
         b.pass(ms(100));
         assert_eq!((b.asked(1), b.asked(2), b.group(3).deadline()), (vec![], vec![], None));
+        // A replica that the map has taken from the group asks nobody, and
+        // goes on when the map gives it back
+        let mut away = config(4);
+        away.replicas.remove(&n(3));
+        b.at(3, |group, now, _, out| group.configure(now, away, out));
+        b.pass(ms(100));
+        assert_eq!((b.asked(1), b.group(3).deadline()), (vec![], None));
+        b.at(3, |group, now, _, out| group.configure(now, learns(5), out));
+        assert_eq!(b.asked(1), [fetch("a")]);
     }
 
     #[test]
