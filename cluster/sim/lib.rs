@@ -82,6 +82,9 @@ pub type Records = BTreeMap<RecordKey, Vec<u8>>;
 
 pub const MS: u64 = 1_000_000;
 pub const SEC: u64 = 1_000 * MS;
+/// More events than this in a millisecond beget each other without end, and
+/// the run would not get past them.
+const BURST: u64 = 100_000;
 
 /// A node's cores, as the simulator drives them.
 pub trait Machine: Sized {
@@ -154,6 +157,8 @@ enum Event {
 pub struct World<M: Machine> {
     now:   u64,
     seq:   u64,
+    /// The millisecond of the last event, and how many events it has had.
+    burst: (u64, u64),
     rng:   Rng,
     queue: BTreeMap<(u64, u64), Event>,
     nodes: BTreeMap<NodeId, Slot<M>>,
@@ -173,6 +178,7 @@ impl<M: Machine> World<M> {
         World {
             now: 0,
             seq: 0,
+            burst: (0, 0),
             rng: Rng::new(seed),
             queue: BTreeMap::new(),
             nodes: BTreeMap::new(),
@@ -309,6 +315,8 @@ impl<M: Machine> World<M> {
         }
         let Some(((at, _), ev)) = self.queue.pop_first() else { return false };
         self.now = at;
+        self.burst = (at / MS, if self.burst.0 == at / MS { self.burst.1 + 1 } else { 1 });
+        assert!(self.burst.1 <= BURST, "more than {BURST} events in a millisecond: they beget each other");
         let id = match &ev {
             Event::Start { node } => {
                 self.start(*node);
