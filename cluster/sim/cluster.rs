@@ -237,7 +237,7 @@ impl Host {
                 }
                 Event::Flushed(group, count) => self.node.flushed(now, group, count, &mut self.io),
                 Event::Whole(group, object, whole) => self.node.whole(now, group, object, whole, &mut self.io),
-                Event::Copies(..) => {}
+                Event::Copies(group, epoch) => self.node.copies(now, group, epoch, &mut self.io),
             }
         }
     }

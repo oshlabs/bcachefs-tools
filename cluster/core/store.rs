@@ -83,9 +83,9 @@ pub enum Request {
     /// that keeps the bytes of a blob in so many local copies.
     Create { key: HashKey, copies: u8 },
     Drop,
-    /// The local copies that it keeps from here on. The store says when they
-    /// are in place.
-    Copies { copies: u8 },
+    /// The local copies that it keeps from here on. With @say, the store
+    /// says when they are in place, and with that epoch.
+    Copies { copies: u8, say: Option<Epoch> },
     /// After the end of the log.
     Append { entries: Vec<(Entry, Payload)> },
     /// The entries after @end go (G2). None of them is applied.
@@ -184,7 +184,7 @@ pub enum Event {
     Flushed(GroupId, u64),
     /// An object was listed as missing, or is whole again.
     Whole(GroupId, ObjectId, bool),
-    /// The bytes of every blob that the replica holds are in so many local
-    /// copies, as it was asked to keep.
-    Copies(GroupId, u8),
+    /// The bytes of every blob that the replica holds are in the local copies
+    /// that it was asked to keep with this epoch.
+    Copies(GroupId, Epoch),
 }

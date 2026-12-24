@@ -49,8 +49,10 @@ const NEW: Loaded = Loaded { base: 0, base_epoch: Epoch(0), end: 0, applied: 0, 
 pub struct Node {
     cfg:       Config,
     authority: Authority,
-    /// The groups that the store holds a replica of,
-    held:      BTreeSet<GroupId>,
+    /// The groups that the store holds a replica of, each with what it was
+    /// last asked since the node started: the local copies to keep, and the
+    /// epoch to say with that they are in place,
+    held:      BTreeMap<GroupId, Option<(u8, Option<Epoch>)>>,
     /// and those that it is asked to drop its replica of, and has not said
     /// so yet. The node has no other made until then.
     dropping:  BTreeSet<GroupId>,
@@ -101,7 +103,7 @@ impl Node {
         Ok(Node {
             cfg,
             authority,
-            held,
+            held: held.into_iter().map(|id| (id, None)).collect(),
             dropping: BTreeSet::new(),
             loading: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -233,27 +235,36 @@ impl Node {
         let map = authority.map();
         let mine = |id: &GroupId| map.groups().get(id).is_some_and(|group| group.replicas.contains_key(&me));
         let (mut changed, mut new) = (Vec::new(), Vec::new());
-        for id in map.groups().keys().filter(|id| mine(id)) {
+        for (id, group) in map.groups().iter().filter(|(id, _)| mine(id)) {
             let config = config(map, *id).expect("a group of the map");
+            let (has, target) = (group.replicas[&me].copies, group.target.get(&me).copied().unwrap_or(0));
             if let Some(group) = groups.get(id) {
                 if *group.config() != config {
                     changed.push((*id, config));
                 }
-            } else if held.contains(id) {
+            } else if held.contains_key(id) {
                 if !loading.contains_key(id) {
                     io.ask.push((*id, OWN, Request::Load));
                     loading.insert(*id, None);
                 }
             } else if !dropping.contains(id) {
-                let copies = map.groups()[id].replicas[&me].copies;
-                io.ask.push((*id, OWN, Request::Create { key: map.pools()[&id.pool].key, copies }));
-                held.insert(*id);
+                io.ask.push((*id, OWN, Request::Create { key: map.pools()[&id.pool].key, copies: has }));
+                held.insert(*id, Some((has, None)));
                 new.push((*id, config));
+            }
+            // 5: the store keeps the copies that the map has for it, and those
+            // that the target asks for beyond them. Of those it says when
+            // they are in place, and the map takes its word for the group as
+            // it is now: what changes the copies or the target moves the epoch
+            let ask = (has.max(target), (target > has).then_some(group.epoch));
+            if let Some(told) = held.get_mut(id).filter(|told| **told != Some(ask)) {
+                io.ask.push((*id, OWN, Request::Copies { copies: ask.0, say: ask.1 }));
+                *told = Some(ask);
             }
         }
         // 5: what the map has taken from this node goes, with all that the
         // store holds of it. The group keeps its copies without it
-        let gone: Vec<GroupId> = held.iter().copied().filter(|id| !mine(id)).collect();
+        let gone: Vec<GroupId> = held.keys().copied().filter(|id| !mine(id)).collect();
         for id in gone {
             self.held.remove(&id);
             self.loading.remove(&id);
@@ -358,6 +369,20 @@ impl Node {
     /// again.
     pub fn whole(&mut self, now: Instant, id: GroupId, object: ObjectId, whole: bool, io: &mut Io) {
         self.at(now, id, io, |group, _, out| group.whole(now, object, whole, out));
+    }
+
+    /// The store's word that its replica of @id is in the local copies that
+    /// it was asked to keep at @epoch of the group. The map is to have those
+    /// that the target asks for, and takes them if the group is as it was
+    /// then (5).
+    pub fn copies(&mut self, now: Instant, id: GroupId, epoch: Epoch, io: &mut Io) {
+        let me = self.me().node;
+        let Some(group) = self.authority.map().groups().get(&id) else { return };
+        let raise = group.replicas.get(&me).zip(group.target.get(&me)).filter(|(has, target)| has.copies < **target);
+        if let Some((_, copies)) = raise {
+            let change = Change::SetCopies { group: id, epoch, node: me, copies: *copies };
+            self.authority.request(now, Vec::from([change]), io);
+        }
     }
 
     /// What the store answers to the request for @id that went under
@@ -505,6 +530,8 @@ mod tests {
     struct Bench {
         now:    Instant,
         cfg:    Config,
+        /// How many each store has.
+        disks:  u8,
         hosts:  BTreeMap<u32, Host>,
         mail:   VecDeque<(NodeId, NodeId, Message)>,
         /// Only the groups go on: no node looks at its clock, and what the
@@ -528,9 +555,15 @@ mod tests {
         }
 
         fn with(stores: u32, cfg: Config) -> Bench {
+            Bench::of(stores, cfg, 1)
+        }
+
+        /// Stores that can keep as many copies apart as they have disks.
+        fn of(stores: u32, cfg: Config, disks: u8) -> Bench {
             let mut b = Bench {
                 now: Instant::from_nanos(1 << 40),
                 cfg,
+                disks,
                 hosts: BTreeMap::new(),
                 mail: VecDeque::new(),
                 quiet: false,
@@ -540,7 +573,7 @@ mod tests {
                 lost: |_| false,
                 told: Vec::new(),
             };
-            let about = About { max_copies: 1, ..About::default() };
+            let about = About { max_copies: disks, ..About::default() };
             let ops = Authority::bootstrap(Uuid([99; 16]), 7, Settings::default(), uuid(1), about.clone()).unwrap();
             b.add(1, ops);
             b.run(4000);
@@ -558,7 +591,7 @@ mod tests {
         /// A host that has the records @ops make, and a node that starts
         /// from them.
         fn add(&mut self, key: u32, ops: Vec<RecordOp>) {
-            let mut store = Model::default();
+            let mut store = Model::new(self.disks);
             store.persist(Persist { seq: 0, ops });
             store.flush(1);
             store.events();
@@ -613,7 +646,7 @@ mod tests {
                                 }
                                 Event::Flushed(group, count) => node.flushed(self.now, group, count, io),
                                 Event::Whole(group, object, whole) => node.whole(self.now, group, object, whole, io),
-                                Event::Copies(..) => {}
+                                Event::Copies(group, epoch) => node.copies(self.now, group, epoch, io),
                             }
                         }
                         !events.is_empty()
@@ -818,14 +851,119 @@ mod tests {
         b.start(3);
         b.run(4000);
         let asked = |b: &Bench| b.hosts[&3].io.ask.iter().map(|(_, _, request)| request.clone()).collect::<Vec<_>>();
-        assert_eq!(asked(&b), [Request::Load]);
+        assert_eq!(asked(&b), [Request::Load, Request::Copies { copies: 1, say: None }]);
 
         b.change(Change::State { node: n(3), state: StoreState::Draining });
         b.run(2000);
-        assert_eq!(asked(&b), [Request::Load, Request::Drop]);
+        assert_eq!(asked(&b), [Request::Load, Request::Copies { copies: 1, say: None }, Request::Drop]);
         b.hosts.get_mut(&3).unwrap().stuck = false;
         b.run(1000);
         assert!(b.node(3).group(g(0)).is_none() && b.hosts[&3].store.groups().count() == 0);
+    }
+
+    /// The replicas of the group as the first node's map has them, each with
+    /// its copies.
+    fn replicas(b: &Bench) -> Vec<(u32, Role, u8)> {
+        let replicas = b.map(1).groups()[&g(0)].replicas.iter();
+        replicas.map(|(node, replica)| (node.0, replica.role, replica.copies)).collect()
+    }
+
+    #[test]
+    fn a_replica_is_made_with_the_copies_that_the_map_has_for_it() {
+        let mut b = Bench::of(2, cfg(), 2);
+        b.hosts.get_mut(&2).unwrap().stuck = true;
+        b.pool(1, &[1]);
+        assert_eq!(b.hosts[&2].io.ask, [(g(0), OWN, Request::Create { key: KEY, copies: 1 })]);
+    }
+
+    #[test]
+    fn a_store_keeps_the_copies_of_the_map_and_those_that_the_target_asks_for_beyond() {
+        let mut b = Bench::of(2, cfg(), 2);
+        b.pool(1, &[1]);
+        b.ask(1, 1, put("a", "x"));
+        // The second store is to go, and the first to keep its copy too
+        b.change(Change::State { node: n(2), state: StoreState::Draining });
+        b.run(4000);
+        assert_eq!((replicas(&b), b.hosts[&1].store.copies(g(0))), (vec![(1, Role::InSync, 2)], 2));
+
+        // The target has one copy for it again. It keeps two for as long as
+        // the map has two: until the second store has its own
+        b.hosts.get_mut(&2).unwrap().stuck = true;
+        b.change(Change::State { node: n(2), state: StoreState::In });
+        b.run(4000);
+        assert_eq!(replicas(&b), [(1, Role::InSync, 2), (2, Role::Learner, 1)]);
+        assert_eq!(b.hosts[&1].store.copies(g(0)), 2);
+        b.hosts.get_mut(&2).unwrap().stuck = false;
+        b.run(8000);
+        assert_eq!(replicas(&b), [(1, Role::InSync, 1), (2, Role::InSync, 1)]);
+        assert_eq!((b.hosts[&1].store.copies(g(0)), b.hosts[&2].store.copies(g(0))), (1, 1));
+    }
+
+    #[test]
+    fn the_map_has_the_copies_of_a_store_when_the_store_has_said_that_it_keeps_them() {
+        let mut b = Bench::of(2, cfg(), 2);
+        b.hosts.get_mut(&1).unwrap().store.fail(0);
+        b.pool(1, &[1]);
+        // On one disk there are no two copies, and the other store stays
+        b.change(Change::State { node: n(2), state: StoreState::Draining });
+        b.run(4000);
+        assert_eq!(replicas(&b), [(1, Role::InSync, 1), (2, Role::InSync, 1)]);
+        assert_eq!(b.hosts[&1].store.copies(g(0)), 2);
+
+        b.hosts.get_mut(&1).unwrap().store.replace(0);
+        b.run(4000);
+        assert_eq!(replicas(&b), [(1, Role::InSync, 2)]);
+    }
+
+    /// The store of the second node says that its copies are in place, as
+    /// it was asked to keep them at @epoch.
+    fn says(b: &mut Bench, epoch: Epoch) {
+        let (now, host) = (b.now, b.hosts.get_mut(&2).unwrap());
+        host.node.as_mut().unwrap().copies(now, g(0), epoch, &mut host.io);
+        b.run(1000);
+    }
+
+    #[test]
+    fn a_store_asks_for_no_copies_that_the_target_does_not_ask_for() {
+        let mut b = Bench::of(2, cfg(), 2);
+        b.pool(1, &[1]);
+        let epoch = b.map(1).groups()[&g(0)].epoch;
+        says(&mut b, epoch);
+        let answered = |event: &authority::Event| matches!(event, authority::Event::Answer { .. });
+        assert!(!b.hosts[&2].events.iter().any(answered));
+    }
+
+    #[test]
+    fn the_word_of_a_store_is_of_the_group_as_it_was_when_the_store_was_asked() {
+        let mut b = Bench::of(2, cfg(), 2);
+        b.pool(1, &[2]);
+        let before = b.map(1).groups()[&g(0)].epoch;
+        // The first store is to go, and the second to keep its copy too. What
+        // its store said before that is of other copies
+        b.hosts.get_mut(&2).unwrap().stuck = true;
+        b.change(Change::State { node: n(1), state: StoreState::Draining });
+        says(&mut b, before);
+        assert_eq!(replicas(&b), [(1, Role::InSync, 1), (2, Role::InSync, 1)]);
+        let epoch = b.map(1).groups()[&g(0)].epoch;
+        says(&mut b, epoch);
+        assert_eq!(replicas(&b), [(2, Role::InSync, 2)]);
+    }
+
+    #[test]
+    fn a_store_gives_its_word_again_when_its_group_has_changed() {
+        let mut b = Bench::of(2, cfg(), 2);
+        b.pool(1, &[1]);
+        // The first store is to go. What the second asks of the leader is
+        // lost, and is of an epoch that is past when the group has come to it
+        b.lost = |message| matches!(message, Message::Authority(authority::Message::Propose { .. }));
+        b.change(Change::State { node: n(1), state: StoreState::Draining });
+        b.run(4000);
+        assert_eq!(b.map(1).groups()[&g(0)].primary(), Some(n(2)));
+        assert_eq!(replicas(&b), [(1, Role::InSync, 1), (2, Role::InSync, 1)]);
+
+        b.lost = |_| false;
+        b.run(4000);
+        assert_eq!(replicas(&b), [(2, Role::InSync, 2)]);
     }
 
     /// The third store was away while two objects were written in each of

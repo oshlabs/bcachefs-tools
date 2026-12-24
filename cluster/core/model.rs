@@ -38,8 +38,10 @@ enum Data {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Group {
     key:        HashKey,
-    /// The local copies that the bytes of a blob are kept in.
+    /// The local copies that the bytes of a blob are kept in, and the epoch
+    /// to say with that they are in place.
     copies:     u8,
+    say:        Option<Epoch>,
     base:       u64,
     base_epoch: Epoch,
     /// An entry keeps the bytes of its write until it is applied.
@@ -133,8 +135,10 @@ impl Group {
             self.held.remove(&name);
             self.lost(id, name, self.applied, events);
         }
-        if disks.count_ones() >= copies as u32 {
-            events.push(Event::Copies(id, copies));
+        if disks.count_ones() >= copies as u32
+            && let Some(epoch) = self.say.take()
+        {
+            events.push(Event::Copies(id, epoch));
         }
     }
 
@@ -221,8 +225,8 @@ impl Group {
 
     fn change(&mut self, id: GroupId, request: Request, disks: u8, events: &mut Vec<Event>) -> Answer {
         match request {
-            Request::Copies { copies } => {
-                self.copies = copies;
+            Request::Copies { copies, say } => {
+                (self.copies, self.say) = (copies, say);
                 self.place(id, disks, events);
             }
             Request::Append { entries } => {
@@ -373,6 +377,7 @@ impl State {
                 let group = Group {
                     key,
                     copies,
+                    say: None,
                     base: 0,
                     base_epoch: Epoch(0),
                     log: VecDeque::new(),
@@ -567,6 +572,11 @@ impl Model {
     /// The disks that work, a bit each.
     pub fn disks(&self) -> u8 {
         self.now.disks
+    }
+
+    /// The local copies that the replica of @group is to keep.
+    pub fn copies(&self, group: GroupId) -> u8 {
+        self.now.groups[&group].copies
     }
 
     /// What a fault does is one step with all that was asked before it: the
@@ -1318,13 +1328,11 @@ mod tests {
     fn a_blob_in_two_local_copies_outlives_a_disk_and_is_copied_again() {
         let mut b = stocked(3, 2);
         b.0.fail(0);
-        assert_eq!((gone(&mut b), copies(&mut b)), (vec![], vec![Event::Copies(G, 2)]));
+        assert_eq!(gone(&mut b), Vec::<&str>::new());
         // With one disk left there is nowhere to keep a second copy
         b.0.fail(1);
-        assert_eq!((gone(&mut b), copies(&mut b)), (vec![], vec![]));
         b.put("new", "new");
         b.0.replace(0);
-        assert_eq!(copies(&mut b), [Event::Copies(G, 2)]);
         b.0.fail(2);
         assert_eq!((gone(&mut b), b.read("new")), (vec![], has("new", 10)));
     }
@@ -1367,18 +1375,22 @@ mod tests {
     #[test]
     fn the_store_says_when_the_local_copies_are_in_place() {
         let mut b = stocked(1, 1);
-        b.ask(Request::Copies { copies: 2 });
+        b.ask(Request::Copies { copies: 2, say: Some(Epoch(7)) });
         assert_eq!((copies(&mut b), b.0.asked()), (vec![], 0));
         b.0.replace(1);
-        assert_eq!(copies(&mut b), [Event::Copies(G, 2)]);
-        // It is so for good when the store says it
+        assert_eq!(copies(&mut b), [Event::Copies(G, Epoch(7))]);
+        // What is in place when it is asked for, the store says at once
+        b.ask(Request::Copies { copies: 2, say: Some(Epoch(9)) });
+        assert_eq!(copies(&mut b), [Event::Copies(G, Epoch(9))]);
+        // It is so for good when the store says it, and it says it once
         b.0.crash();
         b.0.fail(0);
-        assert_eq!(gone(&mut b), Vec::<&str>::new());
-
         b.0.replace(0);
-        b.ask(Request::Copies { copies: 1 });
-        assert_eq!(copies(&mut b), [Event::Copies(G, 2), Event::Copies(G, 1)]);
+        assert_eq!((gone(&mut b), copies(&mut b)), (vec![], vec![]));
+
+        // Of what it is not asked to say, it says nothing
+        b.ask(Request::Copies { copies: 1, say: None });
+        assert_eq!(copies(&mut b), []);
         b.0.fail(0);
         b.0.replace(0);
         let took = gone(&mut b);
@@ -1474,7 +1486,7 @@ mod tests {
                 }
                 None => Request::Restart { base: group.end() + r.below(3), epoch: Epoch(1) },
             },
-            13 => Request::Copies { copies: r.range(1, 3) as u8 },
+            13 => Request::Copies { copies: r.range(1, 3) as u8, say: (r.below(2) == 0).then(|| Epoch(r.below(4))) },
             _ if id == H => Request::Drop,
             _ => Request::Restart { base: group.end() + r.below(3), epoch: Epoch(1) },
         };
