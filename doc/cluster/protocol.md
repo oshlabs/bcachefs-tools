@@ -257,11 +257,11 @@ drops the tail and nothing has to be undone.
 1. The client sends the operation to the primary, with a request id.
 2. The primary checks the request id against recent entries (3.7), the
    operation's precondition against the object as the entries already in
-   its log leave it, and that *S* is not smaller than the pool's minimum.
-   It appends an entry (G1) and sends it to *S* and to the learners. An
-   operation whose precondition does not hold gets an entry as well, one
-   that changes nothing: the refusal is then the one result of the request,
-   also for a copy of it that arrives late (3.7).
+   its log leave it, and that as many members of *S* as the pool's minimum
+   are up (3.5). It appends an entry (G1) and sends it to *S* and to the
+   learners. An operation whose precondition does not hold gets an entry
+   as well, one that changes nothing: the refusal is then the one result
+   of the request, also for a copy of it that arrives late (3.7).
 3. Each replica that can apply the entry (G9) makes it durable and
    acknowledges (G3). The primary does the same on its own store, in
    parallel.
@@ -287,12 +287,19 @@ at other replicas are not in the first version.
 
 ### 3.5 Changing the configuration
 
-- **Shrink.** Only a group's primary has a member taken out of *S*. It asks
-  the authority to remove a member that the map says is down, at once, and
-  one that is up when it has waited too long for it to acknowledge an
-  entry. It commits nothing until the answer is in the map. Neither the
-  primary nor the last member of *S* is ever removed. A removed member
-  stays a replica, as a learner.
+- **Shrink.** Only a group's primary has a member taken out of *S*, and
+  only when that lets the group commit: without the member, as many
+  members of *S* as the pool's minimum are left on nodes that the map says
+  are up. Where that holds, the primary asks the authority to remove a
+  member that the map says is down, at once, and one that is up when it
+  has waited too long for it to acknowledge an entry. It commits nothing
+  until the answer is in the map. The authority holds every shrink to the
+  same rule and never removes the primary, so the last member of *S* stays
+  as well. A removed member stays a replica, as a learner: it has to be
+  brought up to date and promoted before it counts again, and until then
+  the map does not know of it that it holds every acknowledged write. That
+  is a price for going on, and is not paid for a group that could not go
+  on.
 - **A node that is marked down** stays in the in-sync sets. *S* is so at
   all times the set that the last commit needed, and each of its members
   holds every acknowledged write, up or down: the authority never has to
@@ -312,19 +319,28 @@ at other replicas are not in the first version.
 - **Change of primary.** Planned: P2. On failure: when the authority marks
   the primary down it names, in the same epoch, another member of *S* that
   is up, preferring one that is complete (4.1). The new primary has the
-  old one removed before it can commit. If no other member is up, the
-  group has no primary until one is: the authority names the first member
-  of *S* that comes up, whichever it is, and that one has the others
-  removed.
+  old one removed before it can commit, or waits for it where the minimum
+  keeps it in. If no other member is up, the group has no primary until
+  one is: the authority names the first member of *S* that comes up,
+  whichever it is, and that one has the others removed as far as the
+  minimum allows.
 - **No member left.** If every member of *S* is down, the group is offline
   until one of them returns. No other replica can be known to have every
   acknowledged write. An operator who knows that they are gone for good
   can force a learner in, accepting the loss.
-- **Below the minimum.** A group whose *S* is smaller than the pool's
-  minimum commits nothing (G4), so that no entry is committed, answered or
-  read with fewer copies than the minimum. It refuses writes. It serves
-  reads only if its primary had nothing left to commit when it started
-  (3.6).
+- **Below the minimum.** While fewer members of *S* than the pool's minimum
+  are up, none is taken out and the group waits for them. It refuses
+  writes, which it could not commit. It serves reads only if its primary
+  had nothing left to commit when it started (3.6). When enough of them
+  are up again the group goes on, without those that are still down, and
+  a member that returns needs no recovery: it is in sync, and the stream
+  (4.2) brings it what the primary holds. So a shrink never leaves *S*
+  smaller than the minimum (I16): whatever fails, the map goes on naming
+  that many nodes that have every acknowledged write in their logs, and
+  that hold its data or know that they have yet to fetch it (4.1). A
+  group whose *S* is smaller all the same, as in a pool made on fewer
+  stores than it asks for, commits nothing (G4): no entry is committed,
+  answered or read with fewer copies than the minimum.
 
 ### 3.6 Starting as primary
 
@@ -406,9 +422,11 @@ the two it is.
 
 The primary sends each replica its entries in order, and resends from the
 last acknowledged entry after a reconnect, or when the replica has started
-again. This covers every short interruption. A replica that could not take
-an entry (G9) acknowledges again when it can, and the primary sends from
-there.
+again. This covers every short interruption, and any interruption of a
+member that stays in *S*: nothing is committed without it, so it lacks no
+more than the entries that wait to be committed. A replica that could not
+take an entry (G9) acknowledges again when it can, and the primary sends
+from there.
 
 ### 4.3 Recovery from the log
 
@@ -617,6 +635,8 @@ For the specification and the simulator's checkers.
 - **I15.** When an entry that changes part of a blob is committed, every
   replica that was counted for it is complete for the blob, or has lost it
   since it took the entry.
+- **I16.** A shrink leaves a group's in-sync set no smaller than the
+  pool's minimum.
 
 ## 8. Messages
 
@@ -653,7 +673,7 @@ Defaults to start the simulation with; none is settled.
 | Retry limit | 1 min | How long a client repeats a request (3.7). |
 | Log retention | 10 000 entries or 1 h per group, and never less than the retry limit | For recovery from the log; the floor is for request ids. |
 | Groups per pool | 256 | Fixed at creation in the first version. |
-| Minimum in-sync copies | 1 of 2, 2 of 3 | Below it a group commits nothing. |
+| Minimum in-sync copies | 1 of 2, 2 of 3 | With fewer in sync and up a group commits nothing, and no shrink leaves fewer. |
 
 ## 10. Open points
 

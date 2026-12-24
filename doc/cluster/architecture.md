@@ -169,8 +169,10 @@ it never looks inside a host.
 - **No lost acknowledged writes** as long as, between two changes of a
   group's in-sync set, at least one member of the set survives with its
   storage.
-- **Writes need enough copies.** A group whose in-sync set is smaller than
-  the pool's minimum refuses writes and still serves reads.
+- **Writes need enough copies.** A group with fewer members in sync and up
+  than the pool's minimum refuses writes, and goes on serving reads if it
+  had nothing left to commit. It waits for its members and takes none out
+  of the in-sync set, which so never has fewer members than the minimum.
 - **Exactly once.** A retried request with the same request id takes effect
   once, within a bounded window.
 
