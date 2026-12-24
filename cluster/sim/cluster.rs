@@ -650,14 +650,18 @@ impl Checker {
             let op = &asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}")).op;
             let bytes = history::write(op).and_then(|(.., bytes)| bytes);
             let one = Request::ReadLog { after: seq - 1, upto: seq, payloads: true };
-            let whole = Some(Answer::Log(vec![(entry.clone(), bytes)]));
             for member in &members {
                 let store = store(w, *member);
                 // What its log does not reach it does not hold
-                let ends = store.read_durable(group, Request::Load);
-                let reaches = matches!(ends, Some(Answer::Loaded(loaded)) if loaded.end >= seq);
-                let held = reaches.then(|| store.read_durable(group, one.clone())).flatten();
-                assert_eq!(held, whole, "I12: entry {seq} of {group:?} is committed, and {member:?} holds this of it");
+                let (end, applied) = match store.read_durable(group, Request::Load) {
+                    Some(Answer::Loaded(loaded)) => (loaded.end, loaded.applied),
+                    _ => (0, 0),
+                };
+                let held = (end >= seq).then(|| store.read_durable(group, one.clone())).flatten();
+                // The bytes of what it has applied are in the object: a node
+                // that was stopped may commit and apply before this looks
+                let whole = Answer::Log(vec![(entry.clone(), bytes.clone().filter(|_| applied < seq))]);
+                assert_eq!(held, Some(whole), "I12: entry {seq} of {group:?} is committed, and {member:?} holds this of it");
             }
             history::apply(asked, &mut made.store, group, seq, &entry);
             let object = entry.object();
