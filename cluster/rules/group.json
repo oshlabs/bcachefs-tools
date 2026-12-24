@@ -485,8 +485,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        let room = self.tuning.pieces.saturating_sub(self.fetches.len());",
-          "        let room = usize::MAX;"
+          "        let room = self.tuning.pieces.min(out.room).saturating_sub(self.fetches.len());",
+          "        let room = out.room.saturating_sub(self.fetches.len());"
         ]
       ]
     },
@@ -617,16 +617,6 @@
         [
           "        self.fetches.clear();\n",
           ""
-        ]
-      ]
-    },
-    {
-      "name": "a replica that the map has taken from the group speaks to its primary",
-      "file": "cluster/core/group.rs",
-      "edits": [
-        [
-          "        self.config.primary.filter(|primary| has && *primary != self.me)",
-          "        self.config.primary.filter(|primary| *primary != self.me)"
         ]
       ]
     },
@@ -1463,6 +1453,26 @@
         [
           "                // As with a piece: what the store has is committed\n                if known && self.lead.is_some() {",
           "                // As with a piece: what the store has is committed\n                if self.lead.is_some() {"
+        ]
+      ]
+    },
+    {
+      "name": "a replica has more pieces under way than its node has room for",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let room = self.tuning.pieces.min(out.room).saturating_sub(self.fetches.len());",
+          "        let room = self.tuning.pieces.saturating_sub(self.fetches.len());"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that has asked for all that it is missing says that it has more to ask for",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.listed.iter().any(|object| !self.fetches.contains_key(object))",
+          "        !self.listed.is_empty()"
         ]
       ]
     }

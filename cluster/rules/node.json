@@ -63,26 +63,6 @@
       ]
     },
     {
-      "name": "a replica that the map takes from a node is forgotten",
-      "file": "cluster/core/node.rs",
-      "edits": [
-        [
-          "        loading.retain(|id, _| mine(id));\n",
-          "        loading.retain(|id, _| mine(id));\n        groups.retain(|id, _| mine(id));\n"
-        ]
-      ]
-    },
-    {
-      "name": "a replica that the map takes from a node is not told so",
-      "file": "cluster/core/node.rs",
-      "edits": [
-        [
-          "        for id in map.groups().keys().filter(|id| mine(id) || groups.contains_key(*id)) {",
-          "        for id in map.groups().keys().filter(|id| mine(id)) {"
-        ]
-      ]
-    },
-    {
       "name": "the replicas are not told when the map has another start of a node",
       "file": "cluster/core/node.rs",
       "edits": [
@@ -279,6 +259,116 @@
         [
           "        if now >= self.seen + self.cfg.group.repeat.scale_up(1, 4) {",
           "        if now >= self.seen + self.cfg.group.repeat {"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that the map takes from a node runs on",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "            if let Some(group) = self.groups.remove(&id) {\n                self.fetching -= group.fetching();\n            }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "the store keeps a replica that the map has taken from the node",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "            io.ask.push((id, LAST, Request::Drop));\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a node has a replica made of a group while the store has yet to drop the one before",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "            } else if !dropping.contains(id) {",
+          "            } else {"
+        ]
+      ]
+    },
+    {
+      "name": "a node that the store has told of a drop makes no replica of the group again",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "            self.dropping.remove(&id);\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a node whose store has dropped a replica looks at the map only when it next changes",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "            self.told = None;\n            return self.follow(now, io);",
+          "            return self.follow(now, io);"
+        ]
+      ]
+    },
+    {
+      "name": "a node drops only the replicas that run",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        let gone: Vec<GroupId> = held.iter().copied().filter(|id| !mine(id)).collect();",
+          "        let gone: Vec<GroupId> = groups.keys().copied().filter(|id| !mine(id)).collect();"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that the store is asked about when the map takes it is made to run",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "            self.loading.remove(&id);\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "the replicas of a node have as many pieces under way as each of them asks for",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        let mut out = Out { room: self.cfg.fetches.saturating_sub(others), ..Out::default() };",
+          "        let mut out = Out { room: usize::MAX, ..Out::default() };"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that had no room for its pieces is given none when there is some",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        if group.unasked() {\n            self.starved.insert(id);\n        }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a replica is given room for its pieces only when it is called for something else",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        self.one(now, id, io, call);\n        self.share(now, io);",
+          "        self.one(now, id, io, call);"
+        ]
+      ]
+    },
+    {
+      "name": "a node counts the pieces of a replica that is gone",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "                self.fetching -= group.fetching();\n",
+          ""
         ]
       ]
     }

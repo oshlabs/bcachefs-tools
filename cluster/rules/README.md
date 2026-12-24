@@ -53,10 +53,10 @@ in the tree that is worked in.
 |---|---|
 | authority.json | 76 |
 | client.json | 13 |
-| group.json | 144 |
+| group.json | 145 |
 | map.json | 63 |
 | model.json | 38 |
-| node.json | 28 |
+| node.json | 37 |
 | placement.json | 30 |
 | raft.json | 23 |
 | voters.json | 19 |
@@ -88,8 +88,9 @@ Those counts are of the tables as they were before a replica that
 returns was brought up to date: the group had 67 rules then, the node
 21 and the store 36. The rules written since, of the log that is sent
 from where it joins, of the pieces, of the promotion, of the logs that
-are kept short and of the backfill, have yet to be run against the
-simulator. That is done when the phase ends.
+are kept short, of the backfill, of the drop and of the room that a
+node has for pieces, have yet to be run against the simulator. That is
+done when the phase ends.
 
 ## What is left to the tool
 
