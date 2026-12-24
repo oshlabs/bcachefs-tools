@@ -138,6 +138,8 @@ struct Slot<M: Machine> {
     /// The clock gains this many nanoseconds a millisecond, from @offset.
     drift:   i64,
     offset:  u64,
+    /// When the alarm that counts goes off: an earlier one took the place
+    /// of any other that is queued.
     wake:    Option<u64>,
     paused:  u64,
 }
@@ -323,6 +325,9 @@ impl<M: Machine> World<M> {
         let s = self.nodes.get_mut(&id).expect("the node");
         if s.paused > at {
             let resume = s.paused;
+            if matches!(ev, Event::Wake { .. }) && s.wake == Some(at) {
+                s.wake = Some(resume);
+            }
             self.push(resume, ev);
             return true;
         }
@@ -348,7 +353,12 @@ impl<M: Machine> World<M> {
                 if s.boot != boot {
                     return true;
                 }
-                s.wake = None;
+                // An alarm that another took the place of wakes the node as
+                // well, and is not set again: over a run there would be ever
+                // more of them
+                if s.wake == Some(at) {
+                    s.wake = None;
+                }
                 s.machine.as_mut().expect("a node of this boot is up").tick(now);
             }
             Event::Start { .. } => unreachable!("handled above"),
