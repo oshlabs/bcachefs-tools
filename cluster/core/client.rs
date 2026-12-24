@@ -45,7 +45,8 @@ wire_sum!(Message {
 pub struct Config {
     /// An operation that has no answer is tried again after this long,
     pub retry: Duration,
-    /// and is given up when it has been tried so often.
+    /// and is given up when it has been tried so often, or when the time for
+    /// that has passed: no copy of it is sent later (protocol.md, 3.7).
     pub tries: u32,
 }
 
@@ -67,6 +68,7 @@ struct Pending {
     to:    Option<NodeId>,
     again: Instant,
     tries: u32,
+    until: Instant,
 }
 
 pub struct Client {
@@ -159,7 +161,7 @@ impl Client {
     /// is none, or it does not answer, the map may be an old one.
     fn attempt(&mut self, now: Instant, number: u64) {
         let pending = self.pending.get_mut(&number).expect("an operation that waits");
-        if pending.tries == self.cfg.tries {
+        if pending.tries == self.cfg.tries || now >= pending.until {
             let sent = pending.to.is_some();
             self.pending.remove(&number);
             return self.done.push((number, Outcome::GaveUp { sent }));
@@ -181,7 +183,8 @@ impl Client {
     /// done, under the number returned.
     pub fn request(&mut self, now: Instant, pool: PoolId, op: Op) -> u64 {
         self.count += 1;
-        self.pending.insert(self.count, Pending { pool, op, to: None, again: now, tries: 0 });
+        let until = now + self.cfg.retry * self.cfg.tries as u64;
+        self.pending.insert(self.count, Pending { pool, op, to: None, again: now, tries: 0, until });
         self.attempt(now, self.count);
         self.count
     }
@@ -407,6 +410,24 @@ mod tests {
         b.pass(ms(100));
         assert_eq!((b.sent(), &b.c.done), (vec![], &vec![(1, Outcome::GaveUp { sent: true })]));
         assert_eq!(b.c.deadline(), None);
+    }
+
+    #[test]
+    fn no_copy_of_an_operation_is_sent_once_the_time_for_its_tries_has_passed() {
+        let mut b = Bench::with_map();
+        let first = name(0);
+        // 3.7: a client that was stopped has tried once, and tries no more
+        b.request(&first);
+        b.sent();
+        b.pass(ms(300));
+        assert_eq!((b.sent(), &b.c.done), (vec![], &vec![(1, Outcome::GaveUp { sent: true })]));
+        // One that wakes before that time is over tries once more
+        b.request(&first);
+        b.sent();
+        b.pass(ms(299));
+        assert_eq!(b.sent().first(), Some(&(1, b.asks(2, &first))));
+        b.pass(ms(100));
+        assert_eq!((b.sent(), b.c.done.last()), (vec![], Some(&(2, Outcome::GaveUp { sent: true }))));
     }
 
     #[test]

@@ -12,7 +12,9 @@
 //! goes to another node, and a member is taken out of the in-sync set where
 //! the group commits without it. A member that was taken out is sent what
 //! it missed when it is back, asks for the objects that this leaves it
-//! without, and is in sync again when it holds them.
+//! without, and is in sync again when it holds them. The logs are kept
+//! short: one that was away for longer begins its log again, and holds
+//! what it has against what the primary has.
 //!
 //! After every event the checker holds the replicas against what the
 //! primaries have committed: an entry is committed when every member in
@@ -20,9 +22,9 @@
 //! point that a primary has not announced, has the entries below it as they
 //! were committed (I3) and has applied none beyond it (I4), what it holds
 //! of an object is what the entries that it has applied make of it (I8), a
-//! member in sync is missing nothing (4.1), no two nodes lead a group at
-//! one time (I1), and no group is left with fewer members in sync than its
-//! pool asks for (I16).
+//! member in sync is missing nothing (4.1) and is not being backfilled
+//! (I14), no two nodes lead a group at one time (I1), and no group is left
+//! with fewer members in sync than its pool asks for (I16).
 //!
 //! Then the faults end. Every group does whatever is asked now, every
 //! replica comes to be in sync and to hold the same, which is what the
@@ -71,14 +73,20 @@ fn settings() -> Settings {
     Settings { heartbeat: ms(100), lease: ms(1500), rho: 50_000, down_out: ms(600_000) }
 }
 
-fn config() -> node::Config {
+/// For nodes whose clients try an operation @tries times at the most.
+fn config(tries: u32) -> node::Config {
     let ms = Duration::from_millis;
     let authority =
         authority::Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
     let (resend, idle) = (ms(150), ms(20));
     let (window, bytes) = (4, 3 * PAYLOAD as usize);
-    let group = Tuning { resend, idle, slow: SLOW, window, bytes, queue: 4, chunk: 3, pieces: 2 };
-    node::Config { authority, group, limits: limits(), page: 2 }
+    // 3.7: twice the time for which the most patient client tries, at the
+    // worst rates of the clocks
+    let fast = 1_000_000 + settings().rho as u64;
+    let (kept, repeat) = (4, ms(2 * 100 * tries as u64).scale_up(fast, 2_000_000 - fast));
+    let (queue, chunk, pieces, names) = (4, 3, 2, 2);
+    let group = Tuning { resend, idle, slow: SLOW, window, bytes, queue, chunk, pieces, kept, repeat, names };
+    node::Config { authority, group, limits: limits() }
 }
 
 fn limits() -> Limits {
@@ -95,10 +103,15 @@ const EPOCHS: u64 = 250;
 /// outlasts a group that goes to another node.
 const TRIES: [u32; 3] = [4, 12, 40];
 
+/// Clients that give up sooner. The nodes keep the entries of their logs
+/// for a shorter time then (3.7), and a store that was away for a few
+/// seconds finds its logs behind what the others have kept.
+const HASTY: [u32; 3] = [4, 12, 12];
+
 /// What a crash leaves of a machine.
 pub enum Disk {
-    /// A node's store,
-    Store(Box<Model>),
+    /// A node's store, and how often the most patient of its clients tries,
+    Store(Box<Model>, u32),
     /// and of a client, the nodes that it knows to ask for the map, and how
     /// often it tries.
     Seeds(Vec<NodeId>, u32),
@@ -111,12 +124,12 @@ impl Default for Disk {
 }
 
 /// A store that holds the records which @ops make, and nothing else.
-fn disk(ops: Vec<RecordOp>) -> Disk {
+fn disk(ops: Vec<RecordOp>, tries: u32) -> Disk {
     let mut store = Model::default();
     store.persist(Persist { seq: 0, ops });
     store.flush(1);
     store.events();
-    Disk::Store(Box::new(store))
+    Disk::Store(Box::new(store), tries)
 }
 
 enum Due {
@@ -142,12 +155,14 @@ pub struct Host {
     clients:   BTreeMap<u64, NodeId>,
     /// Tells this start from another.
     pub born:  u64,
+    /// How often the most patient of its clients tries.
+    tries:     u32,
 }
 
 impl Host {
-    fn start(seed: u64, now: Instant, store: Model) -> Host {
+    fn start(seed: u64, now: Instant, store: Model, tries: u32) -> Host {
         let held = store.groups().collect();
-        let node = Node::new(config(), seed, now, store.records(), held).expect("records that the node wrote");
+        let node = Node::new(config(tries), seed, now, store.records(), held).expect("records that the node wrote");
         Host {
             node,
             io: Io::default(),
@@ -159,6 +174,7 @@ impl Host {
             stalled: now,
             clients: BTreeMap::new(),
             born: seed,
+            tries,
         }
     }
 
@@ -251,7 +267,7 @@ impl Host {
         let reached = rng.below(self.store.asked() as u64 + 1) as usize;
         self.store.flush(reached);
         self.store.crash();
-        Disk::Store(Box::new(self.store))
+        Disk::Store(Box::new(self.store), self.tries)
     }
 }
 
@@ -295,8 +311,8 @@ impl Machine for Party {
 
     fn start(id: NodeId, seed: u64, now: Instant, _: &Records, disk: Disk) -> Self {
         match disk {
-            Disk::Store(store) => {
-                let host = Host::start(seed, now, *store);
+            Disk::Store(store, tries) => {
+                let host = Host::start(seed, now, *store, tries);
                 assert_eq!(host.node.authority().id(), id, "the store is another node's");
                 Party::Host(Box::new(host))
             }
@@ -379,6 +395,10 @@ pub struct Outcome {
     pub shrunk:     usize,
     pub promoted:   usize,
     pub mended:     usize,
+    /// How often a replica dropped the head of its log, and how often one
+    /// began its log again, to be backfilled.
+    pub trims:      usize,
+    pub backfilled: usize,
     pub asked:      usize,
     /// Committed entries, and the writes and reads that were answered.
     pub entries:    usize,
@@ -406,6 +426,8 @@ impl std::ops::AddAssign for Outcome {
         self.shrunk += o.shrunk;
         self.promoted += o.promoted;
         self.mended += o.mended;
+        self.trims += o.trims;
+        self.backfilled += o.backfilled;
         self.asked += o.asked;
         self.entries += o.entries;
         self.written += o.written;
@@ -422,7 +444,7 @@ impl std::ops::AddAssign for Outcome {
 fn store(w: &World<Party>, id: NodeId) -> &Model {
     match (w.machine(id), w.disk(id)) {
         (Some(Party::Host(host)), _) => &host.store,
-        (None, Disk::Store(store)) => store,
+        (None, Disk::Store(store, _)) => store,
         _ => panic!("{id:?} is no node"),
     }
 }
@@ -484,9 +506,9 @@ struct Held {
     born:    u64,
     /// how far its log was found to be what was committed,
     log:     u64,
-    /// and what it had applied and listed as missing when its objects were
-    /// held against that.
-    objects: Option<(u64, Vec<ObjectId>)>,
+    /// and what it had applied, how far a backfill had come and what it
+    /// listed as missing when its objects were held against that.
+    objects: Option<(u64, Option<NameHash>, Vec<ObjectId>)>,
 }
 
 /// What must hold at every moment.
@@ -505,6 +527,9 @@ pub struct Checker {
     maps:        BTreeMap<u64, Option<Epoch>>,
     made:        BTreeMap<GroupId, Made>,
     held:        BTreeMap<(NodeId, GroupId), Held>,
+    /// Of each replica, where its log began and whether it was being
+    /// backfilled.
+    began:       BTreeMap<(NodeId, GroupId), (u64, bool)>,
     out:         Outcome,
 }
 
@@ -543,8 +568,13 @@ impl Checker {
             let (_, seen) = self.groups[&group].last_key_value().expect("an epoch of the group");
             for member in &seen.in_sync {
                 let store = store(w, *member);
-                let lacks = if store.groups().any(|held| held == group) { missing(store, group) } else { Vec::new() };
+                if !store.groups().any(|held| held == group) {
+                    continue;
+                }
+                let lacks = missing(store, group);
                 assert!(lacks.is_empty(), "4.1: {member:?} is in sync in {group:?}, and is missing {lacks:?}");
+                let Answer::Loaded(loaded) = store.read(group, Request::Load) else { panic!("no replica") };
+                assert!(loaded.cursor.is_none(), "I14: {member:?} is in sync in {group:?}, and is being backfilled");
             }
         }
     }
@@ -600,6 +630,8 @@ impl Checker {
         if commit <= have {
             return;
         }
+        // It has them yet: a replica trims what its store has answered to be
+        // applied, which is an event later at the least
         let new = Request::ReadLog { after: have, upto: commit, payloads: false };
         let Answer::Log(new) = host.store.read(group, new) else { panic!("no log") };
         assert_eq!(new.len() as u64, commit - have, "{group:?} is committed beyond its primary's log");
@@ -642,30 +674,35 @@ impl Checker {
         assert!(commit <= log.len() as u64, "I3: {id:?} has {group:?} committed up to {commit}, beyond any primary");
         let Answer::Loaded(loaded) = host.store.read(group, Request::Load) else { panic!("no replica") };
         assert!(loaded.applied <= commit, "I4: {id:?} has applied {group:?} up to {}, beyond {commit}", loaded.applied);
+        let is = (loaded.base, loaded.cursor.is_some());
+        let was = self.began.insert((id, group), is).unwrap_or_default();
+        self.out.backfilled += (is.1 && !was.1) as usize;
+        self.out.trims += (is.0 > was.0 && is.1 == was.1) as usize;
 
         let held = self.held.entry((id, group)).or_default();
         if held.born != host.born {
             *held = Held { born: host.born, ..Held::default() };
         }
         assert!(held.log <= commit, "{id:?} had {group:?} committed up to {}, and has it up to {commit}", held.log);
-        if held.log < commit {
-            let new = Request::ReadLog { after: held.log, upto: commit, payloads: false };
+        // What it has trimmed, or began its log after, it does not show
+        let from = held.log.max(loaded.base);
+        if from < commit {
+            let new = Request::ReadLog { after: from, upto: commit, payloads: false };
             let Answer::Log(new) = host.store.read(group, new) else { panic!("no log") };
-            let committed = &log[held.log as usize..commit as usize];
+            let committed = &log[from as usize..commit as usize];
             assert!(
                 new.iter().map(|(entry, _)| entry).eq(committed.iter().map(|(entry, _)| entry)),
-                "I3: {id:?} has other entries of {group:?} after {} than were committed: {new:?}",
-                held.log
+                "I3: {id:?} has other entries of {group:?} after {from} than were committed: {new:?}"
             );
-            held.log = commit;
         }
+        held.log = commit;
 
-        let now = Some((loaded.applied, missing(&host.store, group)));
+        let now = Some((loaded.applied, loaded.cursor, missing(&host.store, group)));
         if held.objects == now {
             return;
         }
-        let (applied, lacks) = now.as_ref().expect("what it is now");
-        if let Some((_, lacked)) = &held.objects {
+        let (applied, cursor, lacks) = now.as_ref().expect("what it is now");
+        if let Some((.., lacked)) = &held.objects {
             self.out.mended += lacked.iter().filter(|object| !lacks.contains(object)).count();
         }
         let whole = |(object, fetched): &(ObjectId, Answer)| match fetched {
@@ -673,10 +710,13 @@ impl Checker {
             _ => None,
         };
         let holds: BTreeMap<ObjectId, Content> = objects(&host.store, group).iter().filter_map(whole).collect();
+        // What a backfill has yet to reach is missing, and is not listed
+        let key = host.node.authority().map().pools()[&group.pool].key;
+        let reached = |object: &ObjectId| cursor.is_none_or(|cursor| object.hash(&key) < cursor);
         let was = |(object, was): (&ObjectId, &Vec<(u64, Content)>)| {
             let (_, content) = was[..was.partition_point(|(seq, _)| seq <= applied)].last()?;
-            let is = !matches!(content, Content::Blob(None) | Content::Map(None)) && !lacks.contains(object);
-            is.then(|| (object.clone(), content.clone()))
+            let is = !matches!(content, Content::Blob(None) | Content::Map(None));
+            (is && !lacks.contains(object) && reached(object)).then(|| (object.clone(), content.clone()))
         };
         let made = self.made.get(&group).into_iter().flat_map(|made| &made.was);
         let made: BTreeMap<ObjectId, Content> = made.filter_map(was).collect();
@@ -808,8 +848,8 @@ struct Cluster {
 impl Cluster {
     /// @stores stores, with a witness or not, a pool of two groups that
     /// every store has a replica of and that asks for @min of them in sync,
-    /// and three clients.
-    fn new(rng: &mut Rng, seed: u64, stores: u32, witness: bool, min: u8) -> Cluster {
+    /// and three clients, each with how often it tries.
+    fn new(rng: &mut Rng, seed: u64, stores: u32, witness: bool, min: u8, tries: [u32; 3]) -> Cluster {
         let mut w = World::<Party>::new(rng.u64());
         let mut check = Checker::default();
         (check.out.stores, check.out.witnesses) = (stores, witness as u32);
@@ -824,9 +864,10 @@ impl Cluster {
             max_copies: 1,
         };
 
+        let patient = tries.into_iter().max().expect("clients");
         let first = NodeId(1);
         let ops = Authority::bootstrap(Uuid([0xc1; 16]), seed, settings(), uuid(1), about(1));
-        w.add_on(first, Records::new(), disk(ops.expect("settings for leases")), drift());
+        w.add_on(first, Records::new(), disk(ops.expect("settings for leases"), patient), drift());
         w.start(first);
         wait(&mut w, &mut check, "the first node has no lease", |w, _| {
             host(w, first).node.authority().holds_lease(w.local(first))
@@ -839,7 +880,7 @@ impl Cluster {
             });
             let (snap, map) = host(&w, first).node.authority().snapshot();
             let ops = Authority::joined(uuid(id), &snap, &map).expect("a member's snapshot, with the node that joins");
-            w.add_on(NodeId(id), Records::new(), disk(ops), drift());
+            w.add_on(NodeId(id), Records::new(), disk(ops, patient), drift());
             w.start(NodeId(id));
             let up = |w: &World<Party>| host(w, first).node.authority().map().nodes()[&NodeId(id)].up;
             wait(&mut w, &mut check, "a node is not up", |w, _| up(w));
@@ -857,7 +898,7 @@ impl Cluster {
         let pool = *newest(&w).pools().keys().next().expect("the pool");
 
         let users: Vec<NodeId> = (1001..=1003).map(NodeId).collect();
-        for (user, tries) in users.iter().zip(TRIES) {
+        for (user, tries) in users.iter().zip(tries) {
             w.add_on(*user, Records::new(), Disk::Seeds(hosts.clone(), tries), drift());
             w.start(*user);
         }
@@ -964,7 +1005,8 @@ pub fn run(seed: u64) -> Outcome {
     let stores = rng.range(1, 3) as u32;
     let witness = stores == 2 || (stores == 3 && rng.chance(1, 2));
     let min = rng.range(1, stores as u64) as u8;
-    let mut c = Cluster::new(&mut rng, seed, stores, witness, min);
+    let tries = if rng.chance(1, 2) { TRIES } else { HASTY };
+    let mut c = Cluster::new(&mut rng, seed, stores, witness, min, tries);
     let Cluster { w, check, hosts, users, pool } = &mut c;
 
     w.net.delay = Delay { from: MS / 5, to: [2, 10, 30][rng.below(3) as usize] * MS, slow: 40 };
@@ -1033,17 +1075,37 @@ pub fn run(seed: u64) -> Outcome {
 
 /// One run: two stores with a pool of two copies that asks for one of them
 /// in sync, and a witness, under load. The store that leads the groups is
-/// lost. The map has it down, the other store has it taken out of the
-/// in-sync sets and serves the groups alone (doc/cluster/protocol.md, 3.5).
-/// When the first is back it is a learner of them, and in sync again when
-/// it holds what it missed (4.3).
-pub fn failover(seed: u64) -> Outcome {
+/// lost: for five seconds, or with @long until the other has dropped from
+/// its logs what follows the last entries of the first. The map has it
+/// down, the other store has it taken out of the in-sync sets and serves
+/// the groups alone (doc/cluster/protocol.md, 3.5). When the first is back
+/// it is a learner of them, and in sync again when it holds what the other
+/// does: a group whose logs join nowhere by a backfill, and no group by
+/// more than one.
+fn lost(seed: u64, long: bool) -> Outcome {
     let mut rng = Rng::new(seed);
-    let mut c = Cluster::new(&mut rng, seed, 2, true, 1);
+    let mut c = Cluster::new(&mut rng, seed, 2, true, 1, TRIES);
     let (first, second) = (NodeId(1), NodeId(2));
     c.load(&mut rng, 2 * SEC);
     c.w.crash(first);
     c.load(&mut rng, 5 * SEC);
+    let groups = newest(&c.w).groups().len();
+    let apart = |c: &Cluster| {
+        let loaded = |node: NodeId, id: &GroupId| match store(&c.w, node).read(*id, Request::Load) {
+            Answer::Loaded(loaded) => loaded,
+            _ => panic!("no replica"),
+        };
+        newest(&c.w).groups().keys().filter(|id| loaded(second, id).base > loaded(first, id).end).count()
+    };
+    // A group that the clients have few names in keeps its log for longer,
+    // and one that they have none in keeps it for good
+    for _ in 0..10 {
+        if !long || apart(&c) == groups {
+            break;
+        }
+        c.load(&mut rng, SEC);
+    }
+    let apart = apart(&c);
     for (id, g) in newest(&c.w).groups() {
         let is = (g.primary(), g.in_sync().collect::<Vec<_>>());
         assert_eq!(is, (Some(second), vec![second]), "{id:?}, with the first store lost");
@@ -1051,6 +1113,25 @@ pub fn failover(seed: u64) -> Outcome {
     c.serves(&mut rng);
     let out = c.quiet(&mut rng);
     assert_eq!((out.moved, out.shrunk, out.promoted), (2, 2, 2));
+    let backfilled = out.backfilled;
+    assert!((apart..=groups).contains(&backfilled), "{backfilled} backfills of {groups} groups, {apart} of them apart");
+    out
+}
+
+/// One run of lost(): the first store is back while the other has the
+/// entries that it missed, and is sent them (4.3).
+pub fn failover(seed: u64) -> Outcome {
+    let out = lost(seed, false);
+    assert_eq!(out.backfilled, 0);
+    out
+}
+
+/// One run of lost(): the first store is away for longer than the other
+/// keeps its logs. It begins its logs again where the other's begin, and
+/// holds what it has against what the other has (4.4).
+pub fn refill(seed: u64) -> Outcome {
+    let out = lost(seed, true);
+    assert!(out.backfilled > 0);
     out
 }
 
@@ -1060,7 +1141,7 @@ pub fn failover(seed: u64) -> Outcome {
 /// in sync, and it had nothing to recover (doc/cluster/protocol.md, 3.5).
 pub fn waits(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
-    let mut c = Cluster::new(&mut rng, seed, 2, true, 2);
+    let mut c = Cluster::new(&mut rng, seed, 2, true, 2, TRIES);
     let (first, second) = (NodeId(1), NodeId(2));
     c.load(&mut rng, 2 * SEC);
     c.w.crash(first);
@@ -1087,7 +1168,7 @@ pub fn waits(seed: u64) -> Outcome {
 /// alone.
 pub fn pair(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
-    let mut c = Cluster::new(&mut rng, seed, 2, false, 1);
+    let mut c = Cluster::new(&mut rng, seed, 2, false, 1, TRIES);
     let voters: Vec<NodeId> = newest(&c.w).voters().collect();
     let [voter] = voters[..] else { panic!("two stores without a witness vote as {voters:?}") };
     let other = NodeId(3 - voter.0);
@@ -1131,6 +1212,11 @@ mod tests {
     }
 
     #[test]
+    fn a_store_that_was_away_for_longer_than_a_log_is_kept_is_backfilled() {
+        crate::seeds(20, refill);
+    }
+
+    #[test]
     fn of_two_stores_without_a_witness_one_waits_for_the_other() {
         crate::seeds(20, pair);
     }
@@ -1145,6 +1231,7 @@ mod tests {
         assert_eq!(run(3), run(3));
         assert_ne!(run(3), run(4));
         assert_eq!(failover(3), failover(3));
+        assert_eq!(refill(3), refill(3));
         assert_eq!(pair(3), pair(3));
         assert_eq!(waits(3), waits(3));
     }

@@ -223,6 +223,16 @@ impl Wire for HashKey {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct NameHash(pub u64);
 
+impl Wire for NameHash {
+    fn enc(&self, w: &mut Writer) {
+        self.0.enc(w);
+    }
+
+    fn dec(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(NameHash(Wire::dec(r)?))
+    }
+}
+
 impl NameHash {
     /// Which of a pool's groups, a power of two of them, the object is in.
     pub fn group(self, groups: u32) -> u32 {

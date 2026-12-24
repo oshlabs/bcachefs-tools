@@ -32,8 +32,6 @@ pub struct Config {
     pub authority: authority::Config,
     pub group:     group::Tuning,
     pub limits:    Limits,
-    /// How many names of a missing set the store is asked for at a time.
-    pub page:      u32,
 }
 
 /// What the node itself asks the store of a group goes under this number.
@@ -54,6 +52,8 @@ pub struct Node {
     groups:    BTreeMap<GroupId, Group>,
     /// The epoch of the map that the groups were last told of.
     told:      Option<Epoch>,
+    /// When the node last did something.
+    seen:      Instant,
 }
 
 /// A group as the map has it.
@@ -84,7 +84,7 @@ impl Node {
         held: BTreeSet<GroupId>,
     ) -> wire::Result<Node> {
         let authority = Authority::new(cfg.authority.clone(), seed, now, records)?;
-        Ok(Node { cfg, authority, held, loading: BTreeMap::new(), groups: BTreeMap::new(), told: None })
+        Ok(Node { cfg, authority, held, loading: BTreeMap::new(), groups: BTreeMap::new(), told: None, seen: now })
     }
 
     pub fn authority(&self) -> &Authority {
@@ -114,9 +114,20 @@ impl Node {
         groups.chain(self.authority.deadline()).min()
     }
 
+    /// 3.7: a node that did nothing for half the time that a client tries
+    /// for may have been stopped. Its replicas are told before they do
+    /// anything more.
+    fn wakes(&mut self, now: Instant) {
+        if now >= self.seen + self.cfg.group.repeat.scale_up(1, 4) {
+            self.groups.values_mut().for_each(Group::stopped);
+        }
+        self.seen = now;
+    }
+
     /// @call for the replica of @id, if it runs and the node is one that
     /// the map has.
     fn at(&mut self, now: Instant, id: GroupId, io: &mut Io, call: impl FnOnce(&mut Group, Instant, &mut Out)) {
+        self.wakes(now);
         let lease = self.authority.lease();
         if !self.serves() {
             return;
@@ -152,7 +163,8 @@ impl Node {
     /// A replica runs, on what the store holds of it.
     fn run(&mut self, now: Instant, id: GroupId, config: group::Config, held: &Held, io: &mut Io) {
         let mut out = Out::default();
-        let group = Group::new(self.cfg.group.clone(), self.me(), config, now, held, &mut out);
+        let key = self.authority.map().pools()[&id.pool].key;
+        let group = Group::new(self.cfg.group.clone(), self.me(), key, config, now, held, &mut out);
         self.groups.insert(id, group);
         self.hand(now, id, out, io);
     }
@@ -206,6 +218,7 @@ impl Node {
     /// The authority's part of something, and then what that means for the
     /// groups: the map may have changed, and the lease may be held again.
     fn govern(&mut self, now: Instant, io: &mut Io, call: impl FnOnce(&mut Authority, &mut Io)) {
+        self.wakes(now);
         let lapsed = !self.authority.holds_lease(now);
         call(&mut self.authority, io);
         self.follow(now, io);
@@ -299,12 +312,12 @@ impl Node {
             }
             (Some(Some(held)), Answer::Log(log)) => {
                 held.log = log.into_iter().map(|(entry, _)| entry).collect();
-                io.ask.push((id, OWN, Request::Missing { from: NameHash(0), limit: self.cfg.page }));
+                io.ask.push((id, OWN, Request::Missing { from: NameHash(0), limit: self.cfg.group.names }));
             }
             (Some(Some(held)), Answer::Missing(names, next)) => {
                 held.missing.extend(names);
                 if let Some(from) = next {
-                    return io.ask.push((id, OWN, Request::Missing { from, limit: self.cfg.page }));
+                    return io.ask.push((id, OWN, Request::Missing { from, limit: self.cfg.group.names }));
                 }
                 let config = config(self.authority.map(), id).expect("a group of the map");
                 let held = self.loading.remove(&id).flatten().expect("what the store holds of it");
@@ -388,8 +401,10 @@ mod tests {
         let authority =
             authority::Config { election: ms(1000), round: ms(100), retain: 64, batch: 16, retry: ms(300), fills: 2 };
         let (resend, idle, slow) = (ms(200), ms(20), ms(5000));
-        let group = group::Tuning { resend, idle, slow, window: 8, bytes: 1 << 20, queue: 8, chunk: 4, pieces: 2 };
-        Config { authority, group, limits: Limits { payload: 16, ..Limits::default() }, page: 2 }
+        let (window, bytes, queue, chunk, pieces) = (8, 1 << 20, 8, 4, 2);
+        let (kept, repeat, names) = (100, ms(60_000), 2);
+        let group = group::Tuning { resend, idle, slow, window, bytes, queue, chunk, pieces, kept, repeat, names };
+        Config { authority, group, limits: Limits { payload: 16, ..Limits::default() } }
     }
 
     fn garbled(message: Message) -> Message {
@@ -418,6 +433,7 @@ mod tests {
     /// stores that take no time.
     struct Bench {
         now:    Instant,
+        cfg:    Config,
         hosts:  BTreeMap<u32, Host>,
         mail:   VecDeque<(NodeId, NodeId, Message)>,
         /// Only the groups go on: no node looks at its clock, and what the
@@ -435,8 +451,13 @@ mod tests {
     impl Bench {
         /// Stores 1 to @stores, up and with their leases.
         fn new(stores: u32) -> Bench {
+            Bench::with(stores, cfg())
+        }
+
+        fn with(stores: u32, cfg: Config) -> Bench {
             let mut b = Bench {
                 now: Instant::from_nanos(1 << 40),
+                cfg,
                 hosts: BTreeMap::new(),
                 mail: VecDeque::new(),
                 quiet: false,
@@ -476,7 +497,7 @@ mod tests {
             let host = self.hosts.get_mut(&key).unwrap();
             host.starts += 1;
             let (seed, held) = (key as u64 * 1000 + host.starts, host.store.groups().collect());
-            host.node = Some(Node::new(cfg(), seed, self.now, host.store.records(), held).unwrap());
+            host.node = Some(Node::new(self.cfg.clone(), seed, self.now, host.store.records(), held).unwrap());
         }
 
         fn crash(&mut self, key: u32) {
@@ -1024,6 +1045,48 @@ mod tests {
         }
         assert!(b.node(1).authority().holds_lease(b.now));
         assert_eq!(b.told(), [(1, reply(1, b.written(0, 1)))]);
+    }
+
+    #[test]
+    fn a_node_that_did_nothing_for_a_while_takes_its_entries_for_no_older_than_that() {
+        let group = group::Tuning { kept: 1, repeat: ms(8000), ..cfg().group };
+        let mut b = Bench::with(1, Config { group, ..cfg() });
+        b.pool(1, &[1]);
+        let begins = |b: &Bench| match b.hosts[&1].store.read(g(0), Request::Load) {
+            Answer::Loaded(loaded) => loaded.base,
+            _ => panic!("no replica"),
+        };
+        let write = |b: &mut Bench, number: u64| {
+            b.ask(1, number, put("a", "x"));
+            begins(b)
+        };
+        // 3.7: a node that runs keeps an entry for as long as a client may
+        // ask for it again, and no longer for all that the authority does
+        // meanwhile
+        (1..=3).for_each(|number| assert_eq!(write(&mut b, number), 0));
+        b.run(7999);
+        assert_eq!(write(&mut b, 4), 0);
+        b.run(1);
+        assert_eq!(write(&mut b, 5), 3);
+
+        // One that does nothing for a quarter of that time may have been
+        // stopped: what a client sent it meanwhile has waited for it. Its
+        // store answers first, and by the clock two more entries are old
+        b.run(6000);
+        b.hosts.get_mut(&1).unwrap().stuck = true;
+        write(&mut b, 6);
+        (b.quiet, b.now) = (true, b.now + ms(2000));
+        assert!(b.node(1).authority().holds_lease(b.now));
+        b.hosts.get_mut(&1).unwrap().stuck = false;
+        b.pump();
+        assert_eq!((b.log(1, 0), begins(&b)), ((vec![4, 5, 6], 6), 3));
+        // It keeps what it holds for as long again
+        b.run(0);
+        assert_eq!(write(&mut b, 7), 3);
+        b.run(7999);
+        assert_eq!(write(&mut b, 8), 3);
+        b.run(1);
+        assert_eq!(write(&mut b, 9), 7);
     }
 
     #[test]
