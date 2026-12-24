@@ -438,6 +438,11 @@ more than the entries that wait to be committed. A replica that could not
 take an entry (G9) acknowledges again when it can, and the primary sends
 from there.
 
+A replica speaks when it is spoken to. So a learner that has every entry
+is sent the commit point again, at intervals, until its promotion is
+proposed: that it has become complete (4.1) it says in the acknowledgement
+that follows.
+
 ### 4.3 Recovery from the log
 
 The log is kept, without payloads, well past the point where entries are
@@ -626,6 +631,12 @@ copies are all on stores that are gone gets no learner, since nobody could
 fill it: it stays as it is until one of them returns, or an operator forces
 a learner in (3.5).
 
+A store keeps a replica that the map has taken from it, and the replica
+speaks to nobody. If the map gives the store the group again, the replica
+goes on as a learner with what it holds: what it knew to be committed is
+so still, and the stream finds where its log joins the primary's (4.3).
+When such a replica is dropped, and its space freed, is open (10).
+
 ## 6. Splitting a group
 
 Designed for, not in the first version. A group is a hash range, so its two
@@ -721,6 +732,11 @@ Defaults to start the simulation with; none is settled.
   it has yet to fetch, and whoever moves copies has to know which members
   are complete. To be tried with local damage (4.5), which makes such
   members anyway.
+- **Replicas left behind.** A store keeps a replica that the map has taken
+  from it (5), and nothing drops it yet. Dropping it takes an order between
+  the store's last word on the old replica and the first on one that is
+  made in its place, and a node that starts must not drop what a newer map
+  than its own may still give it.
 - **Reads at other replicas.** Blobs that are never rewritten, as S3 data
   is, could be read from any complete replica.
 - **Map deltas.** A client whose map is old is sent the whole map. A node
