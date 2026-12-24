@@ -788,9 +788,13 @@ impl Group {
                 }
                 let begins = self.base();
                 if (begins..=self.end).contains(&base) && self.epoch_at(base) == epoch {
-                    // G11: it holds that entry, and is sent what follows
+                    // G11: it holds that entry, and is sent what follows. Of
+                    // one that is not durable yet the store has to say so
+                    // first: told now, the primary would offer it once more
                     self.matched = self.matched.max(base);
-                    self.acknowledge(out);
+                    if self.durable >= base {
+                        self.acknowledge(out);
+                    }
                 } else if base > begins && self.commit <= base {
                     self.restart(now, base, epoch, out);
                 } else {
@@ -3237,11 +3241,12 @@ mod tests {
         let Answer::Loaded(loaded) = b.store(3, Request::Load) else { panic!("no answer to a load") };
         assert_eq!(loaded, Loaded { base: 5, base_epoch: Epoch(2), end: 5, applied: 5, cursor: Some(NameHash(0)) });
         assert_eq!(b.take(1), [Body::Scan { from: NameHash(0) }]);
-        // G3: of the log as it is now nothing is durable, as an offer that
-        // comes again is told. It is when the store says so of the new
-        // beginning, and not of the entry that the learner held before
+        // G3: of the log as it is now nothing is durable, and an offer that
+        // comes again has no answer. It has one when the store says so of
+        // the new beginning, and not of the entry that the learner held
+        // before
         b.tell(3, Body::Offer { base: 5, epoch: Epoch(2) });
-        assert_eq!(b.take(1), [Body::Ack { end: 0, commit: 5, complete: false }]);
+        assert_eq!(b.take(1), []);
         let store = &mut b.replicas.get_mut(&n(3)).expect("a replica").store;
         store.flush(store.asked() - 1);
         b.told(3);
