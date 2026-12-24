@@ -301,6 +301,16 @@
           "(*n, *copies)"
         ]
       ]
+    },
+    {
+      "name": "a member goes that the group needs to commit",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "            // 3.5: the copies may be on fewer stores than the group needs to commit\n            0 if g.without(map.nodes(), node) < min => None,\n",
+          ""
+        ]
+      ]
     }
   ]
 }

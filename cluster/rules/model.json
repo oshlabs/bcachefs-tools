@@ -57,8 +57,8 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "                self.held.insert(name.clone(), (version, Data::Blob(bytes)));\n                self.found(id, name, events);",
-          "                self.held.insert(name.clone(), (version, Data::Blob(bytes)));"
+          "                self.held.insert(name.clone(), (version, Data::Blob(bytes, on)));\n                self.found(id, name, events);",
+          "                self.held.insert(name.clone(), (version, Data::Blob(bytes, on)));"
         ]
       ]
     },
@@ -267,8 +267,8 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "matches!(request, Request::Scanned { .. } | Request::Drop);",
-          "matches!(request, Request::Drop);"
+          "matches!(request, Request::Scanned { .. } | Request::Copies { .. } | Request::Drop);",
+          "matches!(request, Request::Copies { .. } | Request::Drop);"
         ]
       ]
     },
@@ -277,8 +277,8 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "matches!(request, Request::Scanned { .. } | Request::Drop);",
-          "matches!(request, Request::Scanned { .. });"
+          "matches!(request, Request::Scanned { .. } | Request::Copies { .. } | Request::Drop);",
+          "matches!(request, Request::Scanned { .. } | Request::Copies { .. });"
         ]
       ]
     },
@@ -379,6 +379,86 @@
         [
           "        self.events.clear();",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "a change of the local copies is not durable when it is answered",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "matches!(request, Request::Scanned { .. } | Request::Copies { .. } | Request::Drop);",
+          "matches!(request, Request::Scanned { .. } | Request::Drop);"
+        ]
+      ]
+    },
+    {
+      "name": "a blob outlives the disks that it is on",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                Data::Blob(..) => gone.push(name.clone()),",
+          "                Data::Blob(..) => {}"
+        ]
+      ]
+    },
+    {
+      "name": "a blob that a disk takes is not listed as missing",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "            self.held.remove(&name);\n            self.lost(id, name, self.applied, events);\n        }\n        if disks.count_ones()",
+          "            self.held.remove(&name);\n        }\n        if disks.count_ones()"
+        ]
+      ]
+    },
+    {
+      "name": "a blob is not copied again when a disk has died",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                Data::Blob(_, on) if *on & disks != 0 => *on = spread(*on, disks, copies, name.0),",
+          "                Data::Blob(_, on) if *on & disks != 0 => *on &= disks,"
+        ]
+      ]
+    },
+    {
+      "name": "a blob is written in one local copy whatever the replica keeps",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        let on = spread(0, disks, self.copies, name.0);\n        match (action, payload) {",
+          "        let on = spread(0, disks, 1, name.0);\n        match (action, payload) {"
+        ]
+      ]
+    },
+    {
+      "name": "the store says that copies are in place for which it has no disks",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        if disks.count_ones() >= copies as u32\n            && let Some(epoch) = self.say.take()\n        {",
+          "        if let Some(epoch) = self.say.take() {"
+        ]
+      ]
+    },
+    {
+      "name": "the store says again that its copies are in place",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "            && let Some(epoch) = self.say.take()",
+          "            && let Some(epoch) = self.say"
+        ]
+      ]
+    },
+    {
+      "name": "what a disk takes comes back with a crash",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        does(&mut self.now, &mut self.events);\n        self.durable = self.now.clone();",
+          "        does(&mut self.now, &mut self.events);"
         ]
       ]
     }

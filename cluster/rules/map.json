@@ -217,7 +217,7 @@
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                let stays = |n: &NodeId| n != node && self.nodes.get(n).is_some_and(|n| n.up);\n                if g.in_sync().filter(stays).count() < self.pools[&group.pool].policy.min as usize {\n                    return Err(Refused::BelowMinimum);\n                }\n",
+          "                if g.without(&self.nodes, *node) < self.pools[&group.pool].policy.min as usize {\n                    return Err(Refused::BelowMinimum);\n                }\n",
           ""
         ]
       ]
@@ -227,8 +227,8 @@
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                let stays = |n: &NodeId| n != node && self.nodes.get(n).is_some_and(|n| n.up);\n",
-          "                let stays = |n: &NodeId| n != node;\n"
+          "        self.in_sync().filter(|n| *n != node && nodes.get(n).is_some_and(|n| n.up)).count()\n",
+          "        self.in_sync().filter(|n| *n != node).count()\n"
         ]
       ]
     },
@@ -237,8 +237,8 @@
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                let stays = |n: &NodeId| n != node && self.nodes.get(n).is_some_and(|n| n.up);\n",
-          "                let stays = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.up);\n"
+          "        self.in_sync().filter(|n| *n != node && nodes.get(n).is_some_and(|n| n.up)).count()\n",
+          "        self.in_sync().filter(|n| nodes.get(n).is_some_and(|n| n.up)).count()\n"
         ]
       ]
     },
@@ -399,16 +399,6 @@
         [
           "                if !target.keys().all(|n| self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store)) {\n                    return Err(Refused::NoNode);\n                }\n",
           ""
-        ]
-      ]
-    },
-    {
-      "name": "a target moves the epoch of its group",
-      "file": "cluster/core/map.rs",
-      "edits": [
-        [
-          "                g.target = target.clone();\n",
-          "                g.target = target.clone();\n                g.epoch = now;\n"
         ]
       ]
     },
@@ -629,6 +619,36 @@
         [
           "                if target.iter().any(|(n, copies)| *copies > self.nodes[n].about.max_copies.max(1)) {\n                    return Err(Refused::TooManyCopies);\n                }\n",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "a member is removed from a group that does not commit without it",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                // The copies may be on fewer stores than the group needs to commit (3.5)\n                let policy = self.pools[&group.pool].policy;\n                if r.role == Role::InSync && g.without(&self.nodes, *node) < policy.min as usize {\n                    return Err(Refused::BelowMinimum);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a learner stays in a group that is below its minimum",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if r.role == Role::InSync && g.without(&self.nodes, *node) < policy.min as usize {",
+          "                if g.without(&self.nodes, *node) < policy.min as usize {"
+        ]
+      ]
+    },
+    {
+      "name": "a target leaves the epoch of its group",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                g.target = target.clone();\n                g.epoch = now;\n",
+          "                g.target = target.clone();\n"
         ]
       ]
     }

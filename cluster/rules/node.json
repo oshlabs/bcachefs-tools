@@ -57,7 +57,7 @@
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "            } else if held.contains(id) {",
+          "            } else if held.contains_key(id) {",
           "            } else if false {"
         ]
       ]
@@ -317,7 +317,7 @@
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "        let gone: Vec<GroupId> = held.iter().copied().filter(|id| !mine(id)).collect();",
+          "        let gone: Vec<GroupId> = held.keys().copied().filter(|id| !mine(id)).collect();",
           "        let gone: Vec<GroupId> = groups.keys().copied().filter(|id| !mine(id)).collect();"
         ]
       ]
@@ -379,6 +379,86 @@
         [
           "                self.fetching -= group.fetching();\n",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "a store keeps no copies beyond those that the map has",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "let ask = (has.max(target),",
+          "let ask = (has,"
+        ]
+      ]
+    },
+    {
+      "name": "a store drops copies that the map has when the target asks for fewer",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "let ask = (has.max(target),",
+          "let ask = (target.max(1),"
+        ]
+      ]
+    },
+    {
+      "name": "a store is not asked to say when its copies are in place",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "(target > has).then_some(group.epoch));",
+          "None::<Epoch>);"
+        ]
+      ]
+    },
+    {
+      "name": "a store is asked to say of copies that the map has",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "(target > has).then_some(group.epoch));",
+          "Some(group.epoch));"
+        ]
+      ]
+    },
+    {
+      "name": "a store is told again what it was told",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          ".filter(|told| **told != Some(ask))",
+          ".filter(|_| true)"
+        ]
+      ]
+    },
+    {
+      "name": "a store is told the copies of a replica that it has just made with them",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "held.insert(*id, Some((has, None)));",
+          "held.insert(*id, None);"
+        ]
+      ]
+    },
+    {
+      "name": "the word of a store counts for the group as it is now",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "let change = Change::SetCopies { group: id, epoch, node: me, copies: *copies };",
+          "let change = Change::SetCopies { group: id, epoch: group.epoch, node: me, copies: *copies };"
+        ]
+      ]
+    },
+    {
+      "name": "a store proposes the copies that the map has",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          ".filter(|(has, target)| has.copies < **target);",
+          ".filter(|(has, target)| has.copies <= **target);"
         ]
       ]
     }
