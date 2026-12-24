@@ -63,6 +63,26 @@
       ]
     },
     {
+      "name": "a replica that the map takes from a node is forgotten",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        loading.retain(|id, _| mine(id));\n",
+          "        loading.retain(|id, _| mine(id));\n        groups.retain(|id, _| mine(id));\n"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that the map takes from a node is not told so",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "        for id in map.groups().keys().filter(|id| mine(id) || groups.contains_key(*id)) {",
+          "        for id in map.groups().keys().filter(|id| mine(id)) {"
+        ]
+      ]
+    },
+    {
       "name": "the replicas are not told when the map has another start of a node",
       "file": "cluster/core/node.rs",
       "edits": [
@@ -97,8 +117,28 @@
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "                self.run(now, id, config, &loaded, &log, io);",
-          "                self.run(now, id, config, &loaded, &[], io);"
+          "                held.log = log.into_iter().map(|(entry, _)| entry).collect();\n",
+          "                drop(log);\n"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that starts again does not know what it is missing",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "                held.missing.extend(names);\n",
+          "                drop(names);\n"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that starts again knows the first names of what it is missing",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "                if let Some(from) = next {\n                    return io.ask.push((id, OWN, Request::Missing { from, limit: self.cfg.page }));\n                }\n",
+          "                drop(next);\n"
         ]
       ]
     },

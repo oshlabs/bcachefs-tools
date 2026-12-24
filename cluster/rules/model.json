@@ -237,8 +237,28 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "        let durably = answer == Answer::Installed(true) || matches!(request, Request::Scanned { .. } | Request::Drop);",
-          "        let durably = matches!(request, Request::Scanned { .. } | Request::Drop);"
+          "        let whole = matches!(request, Request::Apply { .. } | Request::Install { .. }) && self.events.len() > told;",
+          "        let whole = matches!(request, Request::Apply { .. }) && self.events.len() > told;"
+        ]
+      ]
+    },
+    {
+      "name": "an apply that leaves an object missing, or makes one whole, is not durable when it is answered",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        let whole = matches!(request, Request::Apply { .. } | Request::Install { .. }) && self.events.len() > told;",
+          "        let whole = matches!(request, Request::Install { .. }) && self.events.len() > told;"
+        ]
+      ]
+    },
+    {
+      "name": "an apply that says nothing of an object waits to be durable",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        let whole = matches!(request, Request::Apply { .. } | Request::Install { .. }) && self.events.len() > told;",
+          "        let whole = matches!(request, Request::Apply { .. } | Request::Install { .. });"
         ]
       ]
     },

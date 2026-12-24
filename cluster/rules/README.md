@@ -10,7 +10,7 @@ changes that were written by hand, one for a rule.
 
 [cargo-mutants](https://mutants.rs) changes what can be changed without
 knowing the code: one operator for another, the body of a function for a
-value, a field or a match arm left out. Of the core that is some 1400
+value, a field or a match arm left out. Of the core that is some 1500
 changes, and six minutes:
 
     cargo mutants --config cluster/rules/mutants.toml \
@@ -53,10 +53,10 @@ in the tree that is worked in.
 |---|---|
 | authority.json | 76 |
 | client.json | 12 |
-| group.json | 67 |
+| group.json | 109 |
 | map.json | 63 |
-| model.json | 36 |
-| node.json | 21 |
+| model.json | 38 |
+| node.json | 25 |
 | placement.json | 30 |
 | raft.json | 23 |
 | voters.json | 19 |
@@ -80,10 +80,15 @@ rule: a read passes the lease when it is taken and when it is answered,
 and the simulator notices a stale read only with both checks taken out.
 No run has a group with fewer members in sync than its pool asks for,
 since no member is taken out of one that needs it, so what such a group
-may not do is left to the unit tests. The simulator brings no learner
-up to date yet, so it sees no rule for one; and it holds what its
-stores answer against a store of the same code, so of their rules it
-sees those of flush and crash.
+may not do is left to the unit tests. It holds what its stores answer
+against a store of the same code, so of their rules it sees those of
+flush and crash.
+
+Those counts are of the tables as they were before a replica that
+returns was brought up to date: the group had 67 rules then, the node
+21 and the store 36. The rules written since, of the log that is sent
+from where it joins, of the pieces and of the promotion, have yet to be
+run against the simulator. That is done when the phase ends.
 
 ## What is left to the tool
 
