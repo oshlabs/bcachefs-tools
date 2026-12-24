@@ -150,6 +150,9 @@ impl Checker {
                 if let Change::Shrink { node, .. } = change {
                     let role = now.replicas.get(node).map(|r| r.role);
                     ensure!(role == Some(Role::Learner), "3.5: the member that was removed is {role:?}");
+                    let left = now.in_sync().filter(|n| after.nodes()[n].up).count();
+                    let min = after.pools()[&group.pool].policy.min as usize;
+                    ensure!(left >= min, "3.5: without the member, {left} are in sync and up of a minimum of {min}");
                 }
                 match change {
                     Change::Name { .. } => {

@@ -8,22 +8,23 @@
 //! Messages are late, lost and repeated, the stores take their time, and the
 //! clocks drift. Clients crash. Nodes crash, pause, stall and lose their
 //! links, for a moment or for longer than the map waits for them, and an
-//! operator drains a store and takes it back. So the groups change: a member
-//! is taken out of the in-sync set, and a group goes to another node. A
-//! member that was taken out stays out, since nothing brings it up to date
-//! yet.
+//! operator drains a store and takes it back. So the groups change: a group
+//! goes to another node, and a member is taken out of the in-sync set where
+//! the group commits without it. A member that was taken out stays out,
+//! since nothing brings it up to date yet.
 //!
 //! After every event the checker holds the replicas against what the
 //! primaries have committed: an entry is committed when every member in
 //! sync holds it durably, with its bytes (I12), a replica knows of no commit
 //! point that a primary has not announced, has the entries below it as they
-//! were committed (I3) and has applied none beyond it (I4), and no two nodes
-//! lead a group at one time (I1).
+//! were committed (I3) and has applied none beyond it (I4), no two nodes
+//! lead a group at one time (I1), and no group is left with fewer members
+//! in sync than its pool asks for (I16).
 //!
-//! Then the faults end. A group that has the members in sync that its pool
-//! asks for does whatever is asked now, those members come to hold the
-//! same, which is what the committed entries make (I8), and what the clients
-//! were told is held against those entries (history.rs).
+//! Then the faults end. Every group does whatever is asked now, its members
+//! in sync come to hold the same, which is what the committed entries make
+//! (I8), and what the clients were told is held against those entries
+//! (history.rs).
 
 use std::collections::BTreeMap;
 use std::mem;
@@ -357,12 +358,9 @@ pub struct Outcome {
     pub strikes:    usize,
     pub stopped:    usize,
     pub crashes:    usize,
-    /// How often a group went to another node, and lost a member in sync;
-    /// and the groups that were left with fewer in sync than their pool
-    /// asks for.
+    /// How often a group went to another node, and lost a member in sync.
     pub moved:      usize,
     pub shrunk:     usize,
-    pub below:      usize,
     pub asked:      usize,
     /// Committed entries, and the writes and reads that were answered.
     pub entries:    usize,
@@ -388,7 +386,6 @@ impl std::ops::AddAssign for Outcome {
         self.crashes += o.crashes;
         self.moved += o.moved;
         self.shrunk += o.shrunk;
-        self.below += o.below;
         self.asked += o.asked;
         self.entries += o.entries;
         self.written += o.written;
@@ -426,14 +423,8 @@ fn newest(w: &World<Party>) -> &Map {
     maps.max_by_key(|map| map.epoch()).expect("a node that is up")
 }
 
-/// Whether the group has the members in sync that its pool asks for, and so
-/// commits (3.5).
-fn commits(map: &Map, group: GroupId) -> bool {
-    map.groups()[&group].in_sync().count() >= map.pools()[&group.pool].policy.min as usize
-}
-
-/// Whether every group has a primary, and one that commits is led by it,
-/// on a store that is to keep it.
+/// Whether every group is led by its primary, on a store that is to keep
+/// it.
 fn led(w: &World<Party>) -> bool {
     let map = newest(w);
     map.groups().iter().all(|(id, g)| {
@@ -442,7 +433,7 @@ fn led(w: &World<Party>) -> bool {
             let replica = host.node.group(*id)?;
             Some(replica.leads(w.local(node), host.node.authority().lease()) && !replica.config().leave)
         };
-        g.primary().is_some_and(|primary| !commits(map, *id) || keeps(primary) == Some(true))
+        g.primary().is_some_and(|primary| keeps(primary) == Some(true))
     })
 }
 
@@ -515,7 +506,9 @@ impl Checker {
                 let same = was.primary == g.primary() && g.in_sync().eq(was.in_sync.iter().copied());
                 assert!(same, "{id:?} has {group:?} of {:?} as no node had it before", g.epoch);
             } else {
-                seen.insert(g.epoch, Seen { primary: g.primary(), in_sync: g.in_sync().collect() });
+                let (in_sync, min) = (g.in_sync().collect::<Vec<_>>(), map.pools()[&group.pool].policy.min as usize);
+                assert!(in_sync.len() >= min, "I16: {group:?} has {in_sync:?} in sync, and its pool asks for {min}");
+                seen.insert(g.epoch, Seen { primary: g.primary(), in_sync });
             }
         }
     }
@@ -626,11 +619,10 @@ impl Checker {
         })
     }
 
-    /// Whether every member in sync of a group that commits has the entries
-    /// that were committed and no others, and has applied them.
+    /// Whether every member in sync has the entries that were committed and
+    /// no others, and has applied them.
     fn level(&self, w: &World<Party>) -> bool {
-        let map = newest(w);
-        map.groups().iter().filter(|(id, _)| commits(map, **id)).all(|(id, g)| {
+        newest(w).groups().iter().all(|(id, g)| {
             let committed = self.history.logs.get(id).map_or(0, Vec::len) as u64;
             g.in_sync().all(|member| {
                 let Answer::Loaded(loaded) = store(w, member).read(*id, Request::Load) else { panic!("no replica") };
@@ -639,12 +631,12 @@ impl Checker {
         })
     }
 
-    /// I8, once it is quiet: every member in sync of a group that commits
-    /// holds what the committed entries make, and nothing else.
+    /// I8, once it is quiet: every member in sync holds what the committed
+    /// entries make, and nothing else.
     fn settled(&self, w: &World<Party>) {
         assert!(self.level(w), "a member in sync is not level with what was committed, once it is quiet");
         let map = newest(w);
-        for (id, g) in map.groups().iter().filter(|(id, _)| commits(map, **id)) {
+        for (id, g) in map.groups() {
             let log = self.history.logs.get(id).map_or(&[][..], |log| &log[..]);
             let made = self.history.replay(*id, &map.pools()[&id.pool], log, |_, _| {});
             let made = objects(&made, *id);
@@ -798,15 +790,12 @@ impl Cluster {
         }
     }
 
-    /// Whatever is asked now of a group that commits is done: of each
-    /// client a write and then a read in either group, and a write that is
-    /// too large.
+    /// Whatever is asked now is done: of each client a write and then a
+    /// read in either group, and a write that is too large.
     fn serves(&mut self, rng: &mut Rng) {
         let Cluster { w, check, users, pool, .. } = self;
         wait(w, check, "a group is not led", |w, _| led(w));
-        let map = newest(w);
-        let key = map.pools()[pool].key;
-        let able: Vec<bool> = (0..2).map(|index| commits(map, GroupId { pool: *pool, index })).collect();
+        let key = newest(w).pools()[pool].key;
         for read in [false, true] {
             let mut last = Vec::new();
             for (user, index) in users.iter().flat_map(|user| [(*user, 0), (*user, 1)]) {
@@ -817,7 +806,7 @@ impl Cluster {
                     false => Op::Put { name, data: Bytes(format!("by {}", user.0).into_bytes()) },
                     true => Op::Read { name, at: 0, len: 9 },
                 };
-                last.extend(ask(w, check, user, *pool, op).filter(|_| able[index as usize]));
+                last.extend(ask(w, check, user, *pool, op));
             }
             for user in users.iter() {
                 let large = Op::Put { name: Bytes(b"large".to_vec()), data: bytes(rng, PAYLOAD + 1, PAYLOAD + 2) };
@@ -827,16 +816,16 @@ impl Cluster {
             for id in last {
                 let done = &check.history.asked[&id].done;
                 let given_up = matches!(done, Some((_, client::Outcome::GaveUp { .. })));
-                assert!(!given_up, "{id:?} is {done:?}, in a group that commits");
+                assert!(!given_up, "{id:?} is {done:?}, once it is quiet");
             }
         }
     }
 
     /// The quiet end: nothing is very late or comes twice, and every
-    /// machine is up. What was asked comes to its outcome, a group that
-    /// commits does what is asked now, and with that its members in sync
-    /// come level: a member may hold entries of a primary that is one no
-    /// more until the next entry takes their place.
+    /// machine is up. What was asked comes to its outcome, every group does
+    /// what is asked now, and with that its members in sync come level: a
+    /// member may hold entries of a primary that is one no more until the
+    /// next entry takes their place.
     fn quiet(mut self, rng: &mut Rng) -> Outcome {
         let Cluster { w, check, hosts, users, .. } = &mut self;
         w.net.twice = 0;
@@ -865,7 +854,6 @@ impl Cluster {
             let sizes: Vec<usize> = epochs.values().map(|seen| seen.in_sync.len()).collect();
             out.shrunk += sizes.windows(2).filter(|pair| pair[1] < pair[0]).count();
         }
-        out.below = map.groups().keys().filter(|id| !commits(map, **id)).count();
         out.asked = asked.len();
         out.entries = check.history.logs.values().map(Vec::len).sum();
         out.written = checked.writes;
@@ -970,7 +958,32 @@ pub fn failover(seed: u64) -> Outcome {
     }
     c.serves(&mut rng);
     let out = c.quiet(&mut rng);
-    assert_eq!((out.moved, out.shrunk, out.below), (2, 2, 0));
+    assert_eq!((out.moved, out.shrunk), (2, 2));
+    out
+}
+
+/// One run: as failover(), with a pool that asks for both copies in sync.
+/// The store that the groups go to has the lost one taken out of no set,
+/// and commits nothing. When the first is back the groups go on with both
+/// in sync, and it had nothing to recover (doc/cluster/protocol.md, 3.5).
+pub fn waits(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let mut c = Cluster::new(&mut rng, seed, 2, true, 2);
+    let (first, second) = (NodeId(1), NodeId(2));
+    c.load(&mut rng, 2 * SEC);
+    c.w.crash(first);
+    let committed = |c: &Cluster| c.check.history.logs.values().map(Vec::len).sum::<usize>();
+    let before = committed(&c);
+    c.load(&mut rng, 5 * SEC);
+    for (id, g) in newest(&c.w).groups() {
+        let is = (g.primary(), g.in_sync().collect::<Vec<_>>());
+        assert_eq!(is, (Some(second), vec![first, second]), "{id:?}, with the first store lost");
+    }
+    assert_eq!(committed(&c), before, "an entry was committed, and the first store is lost");
+
+    c.w.start(first);
+    let out = c.quiet(&mut rng);
+    assert_eq!((out.moved, out.shrunk), (2, 0));
     out
 }
 
@@ -1008,9 +1021,7 @@ pub fn pair(seed: u64) -> Outcome {
     c.load(&mut rng, 5 * SEC);
     assert_eq!(groups(&c), vec![(Some(voter), vec![voter]); 2], "with {other:?} lost");
     c.serves(&mut rng);
-    let out = c.quiet(&mut rng);
-    assert_eq!(out.below, 0);
-    out
+    c.quiet(&mut rng)
 }
 
 #[cfg(test)]
@@ -1033,10 +1044,16 @@ mod tests {
     }
 
     #[test]
+    fn a_group_at_its_minimum_waits_for_the_store_that_is_lost() {
+        crate::seeds(20, waits);
+    }
+
+    #[test]
     fn a_seed_is_a_run() {
         assert_eq!(run(3), run(3));
         assert_ne!(run(3), run(4));
         assert_eq!(failover(3), failover(3));
         assert_eq!(pair(3), pair(3));
+        assert_eq!(waits(3), waits(3));
     }
 }
