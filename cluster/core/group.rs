@@ -602,13 +602,15 @@ impl Group {
         }
     }
 
-    /// 4.1: whether the replica holds every object as the entries of its
-    /// log leave it, and a crash would leave it so. No backfill is under
-    /// way, the store lists none as missing and takes no piece, and it has
-    /// answered as far as it has to.
+    /// 4.1: whether the replica holds every object as the entries leave it
+    /// that it has compared with the primary's, and a crash would leave it
+    /// so. No backfill is under way, the store lists none as missing and
+    /// takes no piece, and it has answered as far as it has to. What it
+    /// holds beyond those entries may be the tail of a primary that is one
+    /// no more, which is never applied.
     fn complete(&self) -> bool {
         let whole = self.cursor.is_none() && self.listed.is_empty() && self.fetches.is_empty();
-        whole && self.answered() >= self.unsettled
+        whole && self.answered() >= self.unsettled.min(self.matched)
     }
 
     /// How far the store has said that the log is applied.
@@ -2288,6 +2290,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_that_a_replica_has_not_compared_does_not_keep_it_from_being_complete() {
+        let mut b = Bench::new();
+        let entries = vec![write(1, "a", Some("x")), write(2, "b", Some("y")), write(3, "c", Some("z"))];
+        b.tell(3, append(0, 0, entries, 1));
+        b.hand(3);
+        b.flush(3);
+        // Which of its entries have their bytes a replica that starts does
+        // not know. The primary of the next epoch has the first of them
+        // alone: the others are never applied
+        b.restart(3, learns(2));
+        assert_eq!(b.complete(3, 1, 1), Some(true));
+        // Entries that the primary has too are applied first
+        assert_eq!((b.complete(3, 3, 1), b.complete(3, 3, 3)), (Some(false), Some(false)));
+        b.hand(3);
+        assert_eq!(b.complete(3, 3, 3), Some(true));
+    }
+
+    #[test]
     fn what_a_replica_says_that_it_is_complete_of_is_so_when_its_node_starts_again() {
         let mut b = Bench::new();
         b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
@@ -2540,9 +2560,10 @@ mod tests {
         // had: the store counts its changes from the start of the node
         b.tell(2, append(1, 1, vec![], 1));
         // 4.1: which of its entries came without their bytes it knows no
-        // more, so it is complete when the store has applied them all
+        // more, so it is complete when the store has applied all those that
+        // it has compared
         let lacks = |end: u64, commit: u64| Body::Ack { end, commit, complete: false };
-        assert_eq!((b.log(2).1, b.take(1)), (1, vec![lacks(1, 1)]));
+        assert_eq!((b.log(2).1, b.take(1)), (1, vec![ack(1, 1)]));
         b.tell(2, append(2, 1, vec![(Entry { request: rid(3), ..entry(1, 3).0 }, Some(bytes("z")))], 1));
         b.flush(2);
         assert_eq!(b.take(1), [lacks(2, 1), lacks(3, 1)]);
