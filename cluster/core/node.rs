@@ -209,14 +209,16 @@ impl Node {
         }
     }
 
-    /// A replica runs, on what the store holds of it. It has no room for
-    /// pieces here: what it is missing it asks for when it is next called.
+    /// A replica runs, on what the store holds of it. What it is missing it
+    /// asks for when it is its turn, which nothing else need give it.
     fn run(&mut self, now: Instant, id: GroupId, config: group::Config, held: &Held, io: &mut Io) {
         let mut out = Out::default();
         let key = self.authority.map().pools()[&id.pool].key;
         let group = Group::new(self.cfg.group.clone(), self.me(), key, config, now, held, &mut out);
         self.groups.insert(id, group);
         self.hand(now, id, out, io);
+        self.starved.insert(id);
+        self.share(now, io);
     }
 
     /// The replicas are made what the map says, when it has changed.
@@ -1172,8 +1174,12 @@ mod tests {
         let Answer::Missing(listed, None) = store.read(g(0), missing.clone()) else { panic!("not all") };
         assert_eq!(listed.len(), 3);
         b.crash(3);
+        // Its store answers when nothing else comes for the replica
+        b.hosts.get_mut(&3).unwrap().stuck = true;
         b.start(3);
         b.run(6000);
+        (b.quiet, b.hosts.get_mut(&3).unwrap().stuck) = (true, false);
+        b.pump();
         // 4.3
         assert_eq!(b.hosts[&3].store.read(g(0), missing), Answer::Missing(vec![], None));
         let read = Request::Read { name: bytes("c"), at: 0, len: 9 };
