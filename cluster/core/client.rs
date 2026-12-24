@@ -9,7 +9,7 @@
 //! client has given the operation up: of one that was sent and has no
 //! answer, nobody knows whether it was done, or will be.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::ids::{Epoch, GroupId, NodeId, PoolId};
@@ -73,11 +73,12 @@ struct Pending {
 
 pub struct Client {
     cfg:     Config,
-    rng:     Rng,
     id:      u64,
     count:   u64,
     /// Nodes to ask for a map, beside those of the map that the client has.
     seeds:   Vec<NodeId>,
+    /// Which of the nodes is asked next.
+    turn:    u64,
     map:     Option<Map>,
     /// When a map was asked for, while there is no answer.
     asked:   Option<Instant>,
@@ -95,13 +96,13 @@ impl Client {
     /// client (3.7).
     pub fn new(cfg: Config, seed: u64, seeds: Vec<NodeId>) -> Client {
         let mut rng = Rng::new(seed);
-        let id = rng.u64();
+        let (id, turn) = (rng.u64(), rng.u64());
         Client {
             cfg,
-            rng,
             id,
             count: 0,
             seeds,
+            turn,
             map: None,
             asked: None,
             pending: BTreeMap::new(),
@@ -143,16 +144,21 @@ impl Client {
         self.send.push((to, msg::Message::Client(request)));
     }
 
-    /// A node is asked for its map: @from, or any. Once in the time that an
-    /// operation waits, unless the answer comes before.
+    /// A node is asked for its map: @from, or of those that the client knows
+    /// of the next in turn, so that none that is gone is asked twice before
+    /// one that is there. Once in the time that an operation waits, unless
+    /// the answer comes before.
     fn refresh(&mut self, now: Instant, from: Option<NodeId>) {
         if self.asked.is_some_and(|asked| now < asked + self.cfg.retry) {
             return;
         }
         let known = self.map.iter().flat_map(|map| map.nodes().keys().copied());
-        let nodes: Vec<NodeId> = self.seeds.iter().copied().chain(known).collect();
-        let any = (!nodes.is_empty()).then(|| nodes[self.rng.below(nodes.len() as u64) as usize]);
-        let Some(to) = from.or(any) else { return };
+        let nodes: BTreeSet<NodeId> = self.seeds.iter().copied().chain(known).collect();
+        let next = self.turn.checked_rem(nodes.len() as u64).and_then(|at| nodes.iter().nth(at as usize));
+        let Some(to) = from.or(next.copied()) else { return };
+        if from.is_none() {
+            self.turn = self.turn.wrapping_add(1);
+        }
         self.asked = Some(now);
         self.send.push((to, msg::Message::Client(Message::MapRequest { client: self.id, have: self.epoch() })));
     }
@@ -387,6 +393,24 @@ mod tests {
         assert_eq!(b.sent(), [(3, Message::MapRequest { client: b.c.id(), have: Epoch(0) })]);
         b.step(3, told(&map()));
         assert_eq!((b.sent(), b.c.map()), (vec![(1, b.asks(1, &first))], Some(&map())));
+    }
+
+    #[test]
+    fn a_map_is_asked_of_each_node_before_it_is_asked_of_one_again() {
+        let mut b = Bench::with_map();
+        b.c.cfg.tries = 4;
+        // No node answers. One that is there would be found: the client has
+        // asked as many as its map has nodes
+        b.request(&name(0));
+        b.sent();
+        let mut asked = Vec::new();
+        for _ in 0..3 {
+            b.pass(ms(100));
+            let wants = b.wants_map();
+            asked.extend(b.sent().into_iter().filter(|(_, message)| *message == wants).map(|(to, _)| to));
+        }
+        asked.sort();
+        assert_eq!(asked, [1, 2, 3]);
     }
 
     #[test]
