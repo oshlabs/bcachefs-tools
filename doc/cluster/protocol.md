@@ -377,10 +377,12 @@ entry records the request id. The primary keeps the request ids of the
 entries in the retained part of the log, with their results, and answers a
 repeated request from the table; a refusal is such a result (3.3). A
 client that gets no reply, or is told the node is not the primary,
-refreshes its map and sends the same request again. It gives up after the
-retry limit (9), by a clock that goes on while the client is stopped, and
-then does not know whether the operation took effect: a copy that is still
-on its way may take effect yet, once.
+refreshes its map and sends the same request again. It asks the node that
+told it of a newer map, or else each node that it knows of in its turn: of
+those in an old map many may be gone. It gives up after the retry limit
+(9), by a clock that goes on while the client is stopped, and then does not
+know whether the operation took effect: a copy that is still on its way may
+take effect yet, once.
 
 How long a copy can be on its way bounds what a primary has to remember. A
 connection that carries nothing for half the retry limit is given up with
@@ -440,7 +442,10 @@ for writes at once and fetch afterwards. The specification shows that to
 be safe. It is not done, because a move could then drop the last copy of
 an object for a member that has yet to fetch it (10). Every
 acknowledgement says whether the replica is complete as the log that it
-names leaves it.
+names leaves it: the entries that it has compared with the primary's (G3).
+What it holds beyond them is the tail of a primary that is one no more,
+which is never applied, or entries that are not committed, which no replica
+holds without the bytes of their writes (4.3).
 
 ### 4.2 The stream
 
@@ -455,7 +460,8 @@ from there.
 A replica speaks when it is spoken to. So a learner that has every entry
 is sent the commit point again, at intervals, until its promotion is
 proposed: that it has become complete (4.1) it says in the acknowledgement
-that follows.
+that follows. One whose node the map has down cannot be promoted (3.5) and
+is not asked, until the map has the node up again.
 
 ### 4.3 Recovery from the log
 
@@ -532,9 +538,11 @@ unscanned. From there on it receives the log as any learner does (4.3).
   entry there. It never takes a point at or below the start of its own
   log. An offer that arrives late, or twice, would otherwise make it drop
   entries it has acknowledged. A learner that holds the entry at the point
-  acknowledges up to there instead, and is sent what follows (4.2). One
-  whose log begins after the point tells the primary where its log is, as
-  it does of entries that it cannot join (4.3).
+  acknowledges up to there instead, and is sent what follows (4.2). It does
+  so when its log is durable that far, and not before: told of less, the
+  primary would make the same offer at once. One whose log begins after the
+  point tells the primary where its log is, as it does of entries that it
+  cannot join (4.3).
 
 The learner then walks the group in hash order. It asks the primary, or
 another replica that G12 allows, for the names and versions from its
@@ -773,6 +781,15 @@ Defaults to start the simulation with; none is settled.
   the store still answers to the first and to the second; and it wants a
   rule for what is worth keeping, which the part that a learner holds is
   not.
+- **Changes that the map refuses.** A primary asks for one change of its
+  group at a time and waits for the map to make it (3.5). The map may
+  refuse the change for what it knows of a node and the primary did not
+  yet: a learner whose node it has down, a member without which too few
+  would be up. The primary then waits for a change that does not come, and
+  counts the learner for what it commits, until its group has a new epoch
+  for another reason. The faults of the simulator do not bring this about.
+  A refusal that begins a new epoch of the group would end the wait, and
+  make stale whatever copy of the request is still on its way.
 - **Reads at other replicas.** Blobs that are never rewritten, as S3 data
   is, could be read from any complete replica.
 - **Map deltas.** A client whose map is old is sent the whole map. A node
