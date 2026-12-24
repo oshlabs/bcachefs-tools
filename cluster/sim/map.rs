@@ -108,7 +108,8 @@ impl Checker {
                 ensure!(now.epoch == e, "I10: {id:?} is new, and at {:?}", now.epoch);
                 continue;
             };
-            let same = (&now.replicas, now.named, now.released) == (&was.replicas, was.named, was.released);
+            let is = (&now.replicas, now.named, now.released, &now.target);
+            let same = is == (&was.replicas, was.named, was.released, &was.target);
             ensure!(
                 now.epoch == e || (same && now.epoch == was.epoch),
                 "I10: {id:?} has changed and is at {:?}, not at the map's {e:?}",
@@ -171,10 +172,6 @@ impl Checker {
                     ),
                     _ => {}
                 }
-            }
-            Change::Target { group, .. } => {
-                let (was, now) = (&before.groups()[group], &after.groups()[group]);
-                ensure!(now.epoch == was.epoch, "a target moved the group's epoch");
             }
             Change::Remove { node } => {
                 let was = &before.nodes()[node];

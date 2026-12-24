@@ -816,6 +816,7 @@ impl Map {
                     return Err(Refused::Done);
                 }
                 g.target = target.clone();
+                g.epoch = now;
                 touched.groups.insert(*group);
             }
 
@@ -1244,9 +1245,11 @@ mod tests {
         assert_eq!(b.one(Change::Shrink { group: g(0), epoch: was, node: n(3) }), Err(Refused::Stale));
         assert_eq!(b.one(Change::Release { group: g(7), epoch: was }), Err(Refused::NoGroup));
 
+        // A target is the leader's, and names no epoch. The group is at a new
+        // one with it: what a store proposed for the target before is stale
         let e = b.at(0);
         assert_eq!(b.one(Change::Target { group: g(0), target: [(n(1), 2)].into() }), Ok(()));
-        assert_eq!(b.at(0), e);
+        assert_eq!(b.one(Change::SetCopies { group: g(0), epoch: e, node: n(1), copies: 2 }), Err(Refused::Stale));
 
         // Nor does a change name the epoch of its own command: nobody has seen the group as of that.
         let own = Epoch(b.map.epoch().0 + 1);

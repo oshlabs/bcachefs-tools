@@ -914,9 +914,9 @@ mod tests {
         assert!(with(&[target(&[2, 3])]).leave && !with(&[target(&[1, 2])]).leave);
         // and has one for a member that is in sync and up
         assert!(with(&[target(&[2, 3]), down(2)]).leave && !with(&[target(&[2]), down(2)]).leave);
-        assert!(!with(&[target(&[2]), Change::Shrink { group: g(0), epoch, node: n(2) }]).leave);
+        assert!(!with(&[Change::Shrink { group: g(0), epoch, node: n(2) }, target(&[2])]).leave);
         // A group that nobody leads has nobody to let it go
-        assert!(!with(&[target(&[2, 3]), Change::Release { group: g(0), epoch }]).leave);
+        assert!(!with(&[Change::Release { group: g(0), epoch }, target(&[2, 3])]).leave);
 
         let config = with(&[down(2), down(3)]);
         assert_eq!((config.down, config.replicas.len()), ([n(2), n(3)].into(), 3));
