@@ -145,7 +145,11 @@ map is applied that far.
   ids are not reused. The map marks which nodes vote (2.5), so that every
   node refuses the same removal. A node that reads of its own removal
   stops for good, and it may do so while the map has it down; with a vote,
-  it could be the one that the voters left cannot do without.
+  it could be the one that the voters left cannot do without. A store that
+  is to leave is drained, and stopped once the map has it draining, with no
+  replica, no target and no vote. One that is stopped before may have a
+  vote on its way to it: the map then refuses to delete it, and it has to
+  run once more to give the vote back.
 
 ### 2.5 Voters, two nodes and the witness
 
@@ -504,6 +508,11 @@ old; only pieces that pass each other on their way can be, and one that
 is, is asked for again. Nobody waits for what such a replica applies:
 reads are the primary's.
 
+A replica asks for a few objects at a time, and a node has no more than a
+few under way over all its replicas (9), so that a store which returns with
+many groups to fill leaves its links, and those of the primaries, to the
+clients. A replica that is missing more asks when there is room again.
+
 ### 4.4 Backfill
 
 A learner whose log cannot be joined to the primary's retained log is
@@ -650,11 +659,15 @@ copies are all on stores that are gone gets no learner, since nobody could
 fill it: it stays as it is until one of them returns, or an operator forces
 a learner in (3.5).
 
-A store keeps a replica that the map has taken from it, and the replica
-speaks to nobody. If the map gives the store the group again, the replica
-goes on as a learner with what it holds: what it knew to be committed is
-so still, and the stream finds where its log joins the primary's (4.3).
-When such a replica is dropped, and its space freed, is open (10).
+A store drops a replica that the map has taken from it, with all that it
+holds of it: the group has its copies without it (step 4). The node asks
+its store for that when it reads the map, and when it starts and finds in
+the store what the map does not give it. A node acts on no map before the
+one that holds its registration (2.4), and that one is newer than any which
+gave it the replica. The store answers when the drop is durable, and says
+nothing of the replica after that. Until it has answered the node makes no
+replica of the group; one that the map gives it meanwhile is made then, and
+is a learner that holds nothing.
 
 ## 6. Splitting a group
 
@@ -733,6 +746,7 @@ Defaults to start the simulation with; none is settled.
 | Down to out | 10 min | Before a down store's replicas are rebuilt elsewhere. |
 | Retry limit | 1 min | How long a client repeats a request. A connection that is silent for half of it is given up, and a node that did nothing for half of it was stopped (3.7). |
 | Log retention | 10 000 entries per group, and none younger than twice the retry limit | For recovery from the log; the floor is for request ids (3.7). |
+| Objects under way | 4 for a replica, 16 for a node | Missing objects that are asked for and have yet to come (4.3). |
 | Groups per pool | 256 | Fixed at creation in the first version. |
 | Minimum in-sync copies | 1 of 2, 2 of 3 | With fewer in sync and up a group commits nothing, and no shrink leaves fewer. |
 
@@ -751,11 +765,14 @@ Defaults to start the simulation with; none is settled.
   it has yet to fetch, and whoever moves copies has to know which members
   are complete. To be tried with local damage (4.5), which makes such
   members anyway.
-- **Replicas left behind.** A store keeps a replica that the map has taken
-  from it (5), and nothing drops it yet. Dropping it takes an order between
-  the store's last word on the old replica and the first on one that is
-  made in its place, and a node that starts must not drop what a newer map
-  than its own may still give it.
+- **Replicas that are dropped.** A store drops what the map has taken from
+  it as soon as it reads of that (5), also when the group has lost copies
+  since. To a group whose members are gone for good such a replica could be
+  the best that is left (3.5). Keeping it until the group is whole again
+  takes a replica that stops and may run again, and an order between what
+  the store still answers to the first and to the second; and it wants a
+  rule for what is worth keeping, which the part that a learner holds is
+  not.
 - **Reads at other replicas.** Blobs that are never rewritten, as S3 data
   is, could be read from any complete replica.
 - **Map deltas.** A client whose map is old is sent the whole map. A node
