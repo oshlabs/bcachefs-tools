@@ -85,7 +85,7 @@ seed that fails.
   is shown safe throughout and live at its quiet ends, not among the
   faults. Raft and the authority have each passed a million seeds, as
   release builds with debug assertions on.
-  Where the group cores of phase 2 will be, the simulator stands in for
+  Where the group cores would be, this simulator stands in for
   them: a store raises its copies as its target has them, and a primary
   promotes the learners that it would have filled and lets go of a group
   that placement takes from it. At the quiet ends every group then has to
@@ -103,49 +103,80 @@ seed that fails.
   The cores of a group, of a node and of a client run under it too
   (`cluster.rs`): one to three stores, with a witness beside two and
   perhaps beside three, each a node on a store in memory of its own, with
-  a pool of two groups and three clients. The clients write, delete and
-  read blobs and maps while messages are late, lost and repeated. The
-  nodes have the faults of the authority's simulator: they crash, pause,
-  stall and are cut off, for a moment or for longer than the map waits
-  for them, and a crash leaves a store what it had flushed and a part of
-  the rest. An operator drains a store and takes it back. So leases run
-  out, nodes are marked down, groups go to other nodes, members are taken
-  out of the in-sync sets where their groups commit without them, and
-  primaries let groups go. A member that was taken out is a learner when
-  it is back: it is sent the entries that it missed, without their bytes,
-  asks the primary for the objects that they touch, and is promoted when
-  it holds them. After every event, what a primary has committed has to
-  be durable on every member of the in-sync set, with its bytes (I12),
-  and that set no smaller than the pool's minimum; no group may be left
-  with fewer members in sync than that (I16); no replica may have applied
-  more, or hold another entry in its place (I3, I4); what a replica holds
-  of an object, unless it lists the object as missing, has to be what the
+  a pool of two groups that wants a copy on every store or on fewer, and
+  three clients. The clients write, delete and read blobs and maps while
+  messages are late, lost and repeated. The nodes have the faults of the
+  authority's simulator: they crash, pause, stall and are cut off, for a
+  moment or for longer than the map waits for them, and a crash leaves a
+  store what it had flushed and a part of the rest. An operator drains a
+  store and takes it back, and in half of the runs that have a witness
+  the last store joins while that goes on. So leases run out, nodes are
+  marked down, groups go to other nodes, members are taken out of the
+  in-sync sets where their groups commit without them, and primaries let
+  groups go. A member that was taken out is a learner when it is back: it
+  is sent the entries that it missed, without their bytes, asks the
+  primary for the objects that they touch, and is promoted when it holds
+  them. The logs are kept short: four entries, and those that a client
+  may still ask for again. In half of the runs the clients give up after
+  little more than a second, and a store that was away for a few seconds
+  is behind what the others have kept. It begins its logs again where the
+  primary's begin, and holds the names that it has against the primary's
+  (4.4). The time for which the nodes keep an entry is the least that 3.7
+  allows, so that a request which comes later than is argued there is
+  written twice, and the history shows it. Placement takes its steps with
+  the groups themselves: a store that it gives a replica fills it as a
+  learner, and a store drops the replica that it takes from it (5). A
+  node may have three objects under way at a time, fewer than its two
+  replicas ask for. After every event, what a primary has committed has
+  to be durable on every member of the in-sync set, in its log with the
+  bytes or applied (I12), and that set no smaller than the pool's
+  minimum; no group may be left with fewer members in sync than that
+  (I16); no replica may have applied more, or hold another entry in its
+  place (I3, I4); what a replica holds of an object, unless it lists the
+  object as missing or a backfill has yet to reach it, has to be what the
   entries that it has applied make of it (I8); a member in sync may list
-  none, on a store that runs or on one whose node is down (4.1); no two
-  nodes may lead a group at one time (I1); and a group has to be the same
-  in one epoch to every node. When the faults end, every operation has to
-  come to its outcome, every group has to do what is asked of it then,
-  and every replica has to be in sync and to hold the same objects. The
-  history is checked (`history.rs`). The logs are the order of the
+  none and may be in no backfill, on a store that runs or on one whose
+  node is down (4.1, I14); a node may have no more objects under way than
+  its bound (4.3); no two nodes may lead a group at one time (I1); and a
+  group has to be the same in one epoch to every node. When the faults
+  end, every operation has to come to its outcome. With nothing asked of
+  them the groups have to come to be where placement has them, and every
+  replica to be in sync: a group that nobody writes to has to get there
+  as well. Then every group has to do what is asked of it, every replica
+  has to hold the same objects, and no store may keep a replica that the
+  map does not give it. No run may have more than 100 000 events in a
+  millisecond, which machines that answer each other with ever more
+  messages come to; the most that these runs have is some nine hundred.
+  The history is checked (`history.rs`). The logs are the order of the
   writes, so no order is searched for: every entry was asked for, once
   (I6); a write was answered after its entry was committed (G6); and a
   read was told its object as the entries left it at some point between
   its being asked and its being answered (I5). 100 000 seeds have passed
-  so. Two of the three scenarios run with groups and clients as well: the
-  store that leads is lost and the other serves alone, and when the first
-  is back it is filled and in sync again; and the store without a vote
-  serves nothing while the other is away. A third is of the groups alone:
-  with a pool that asks for both copies in sync, the store that is left
-  takes the lost one out of no set and commits nothing, and goes on with
-  both when the first is back. Each has passed 100 000 seeds.
+  so. The scenarios run with groups and clients as well. A cluster grows
+  from one store to three and shrinks under load: a pool of one copy or
+  of two begins on one store, a store that joins is given its share, and
+  a store that leaves is drained, stopped when the map has it with no
+  replica and no vote, and removed. After each step every group has its
+  copies where placement has them, in sync, and the store that left holds
+  nothing. With one copy the cluster ends on the store that it began on;
+  with two it ends on two, since nothing lowers what a pool wants yet. Of
+  two stores with a witness, the one that leads is lost and the other
+  serves alone, and when the first is back it is filled and in sync
+  again, from the log, or by a backfill when it was away until the other
+  had dropped what follows its last entries. Of two stores without one,
+  the store without a vote serves nothing while the other is away. One
+  more is of the groups alone: with a pool that asks for both copies in
+  sync, the store that is left takes the lost one out of no set and
+  commits nothing, and goes on with both when the first is back. Each has
+  passed 100 000 seeds.
 - **Flaws.** As for the specification, a run that passes proves little if
   it could not fail. So the code of a core is changed into code that
   breaks a rule, and a unit test has to fail. A tool, cargo-mutants, makes
-  the changes that need no knowledge of the code, some fifteen hundred
+  the changes that need no knowledge of the code, some sixteen hundred
   of them: one operator for another, the body of a function for a value.
   What it does not cover is written out in tables, each rule with the edit
   that breaks it, mostly a statement taken out, a value in the place of
-  another or half of a condition. Those are about 400, most of them the
+  another or half of a condition. Those are about 450, most of them the
   group's, the authority's and the map's. The unit tests catch every rule
   of the tables and every change of the tool, but for a few of the tool's
   that break no rule and are listed with the reason. Both are in
@@ -170,16 +201,22 @@ seed that fails.
   are a fault of a store, which the simulator does not make, and two
   rules that need a coincidence which five thousand seeds do not bring.
   Of the 36 rules that the store in memory had then it noticed those of
-  flush and crash, 6: what a store answers is held against a store of
-  the same code. The rules written since, of the log that is sent from
-  where it joins, of the pieces and of the promotion, have yet to be run
-  against the simulator. Two of them were tried by hand. A replica that
-  says it is complete while it lacks objects is noticed within a few
-  hundred seeds. A store that answers an apply which makes an object
-  whole before that is durable is not noticed in twenty thousand: the
-  stores of the simulator flush within milliseconds, and a promotion
-  takes longer than that. The unit tests hold that rule, on the side of
-  the store and on the side of the replica.
+  flush and crash, 6: what a store answers is held against a store of the
+  same code. The rules written since, of the log that is sent from where
+  it joins, of the pieces, of the promotion, of the short logs, of the
+  backfill, of the drop, of the room that a node has for pieces and of
+  the group at rest, have yet to be run against the simulator. Three of
+  them were tried by hand. A replica that says it is complete while it
+  lacks objects is noticed within a few hundred seeds. A store that
+  answers an apply which makes an object whole before that is durable is
+  not noticed in twenty thousand: the stores of the simulator flush
+  within milliseconds, and a promotion takes longer than that. The unit
+  tests hold that rule, on the side of the store and on the side of the
+  replica. A replica that starts with objects missing and asks for none
+  until it is spoken to is not noticed in twelve thousand either:
+  whatever is said to a replica gives it its turn, and a primary asks a
+  learner at intervals whether it is complete. The unit tests of the node
+  hold that rule.
 
 ## 3. The store
 
