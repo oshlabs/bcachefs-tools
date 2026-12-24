@@ -11,8 +11,9 @@
 //! can run its groups apart from them.
 //!
 //! The rules are those of protocol.md, as cluster/spec/group.qnt checked
-//! them. A learner is sent the entries as they are written: one that is
-//! behind is not brought up to date yet (4.3, 4.4).
+//! them. A replica that is behind is sent the log from where it joins the
+//! primary's (4.3). What its entries leave missing is not fetched yet, and
+//! no learner is promoted.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
@@ -36,9 +37,17 @@ pub enum Body {
     /// How far the replica's log is durable and equal to the primary's (G3),
     /// and the commit point that it knows.
     Ack { end: u64, commit: u64 },
+    /// The answer to an append that the replica cannot take (4.3): where its
+    /// log ends, as far as it is durable, and where each run of entries of
+    /// one epoch begins in it. The first is the entry that it begins after.
+    Position { end: u64, runs: BTreeMap<u64, Epoch> },
 }
 
-wire_sum!(Body { Append = 1 { prev, prev_epoch, entries, commit }, Ack = 2 { end, commit } });
+wire_sum!(Body {
+    Append   = 1 { prev, prev_epoch, entries, commit },
+    Ack      = 2 { end, commit },
+    Position = 3 { end, runs },
+});
 
 /// A group as the map has it (3.1).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -92,6 +101,9 @@ pub struct Tuning {
     pub bytes:  usize,
     /// and beyond so many that wait, it is told to come again.
     pub queue:  usize,
+    /// How many entries at a time a replica is sent that lacks what is
+    /// committed (4.3).
+    pub chunk:  u64,
 }
 
 #[derive(Default, Debug)]
@@ -116,15 +128,25 @@ pub enum Want {
 #[derive(Clone)]
 struct Peer {
     /// What it has acknowledged in this epoch,
-    acked:  u64,
+    acked:   u64,
     /// and the commit point it has said it knows.
-    commit: u64,
+    commit:  u64,
+    /// Until it acknowledges an entry, the last that it is taken to hold as
+    /// this log has it: what was committed when the epoch began, which a
+    /// member in sync holds (I3), or less, if it has said so (4.3).
+    holds:   u64,
+    /// The last entry that it was sent. One that is sent every entry as it
+    /// is written holds its bytes, however late it acknowledges.
+    sent:    u64,
+    /// The number under which the store is asked for entries that it lacks,
+    /// which are committed, and the entry that they come after.
+    reading: Option<(u64, u64)>,
     /// When it is sent the commit point, if no entry has taken it there,
-    tell:   Option<Instant>,
+    tell:    Option<Instant>,
     /// and when it is sent what it has not acknowledged, if it stays silent.
-    resend: Option<Instant>,
+    resend:  Option<Instant>,
     /// An entry that it has yet to acknowledge, and by when (3.5).
-    slow:   Option<(u64, Instant)>,
+    slow:    Option<(u64, Instant)>,
 }
 
 #[derive(Default)]
@@ -260,7 +282,8 @@ impl Group {
             return out.reply.extend(was.waiting.into_iter().map(|(entry, _)| busy(entry.request)));
         }
         let slow = (self.end > 0).then_some((self.end, now + self.tuning.slow));
-        let peer = Peer { acked: 0, commit: 0, tell: None, resend: Some(now), slow };
+        let (holds, sent) = (self.commit, self.commit);
+        let peer = Peer { acked: 0, commit: 0, holds, sent, reading: None, tell: None, resend: Some(now), slow };
         let peers = self.config.replicas.keys().filter(|node| **node != self.me.node);
         let mut lead = Lead {
             serving: self.commit == self.end,
@@ -374,6 +397,7 @@ impl Group {
         body: Body,
         out: &mut Out,
     ) {
+        let known = self.config.replicas.get(&from).is_some_and(|(_, start)| *start == incarnation);
         match body {
             Body::Append { prev, prev_epoch, entries, commit } => {
                 let named = Named { node: from, incarnation };
@@ -382,22 +406,55 @@ impl Group {
                 }
             }
             Body::Ack { end, commit } => {
-                let known = self.config.replicas.get(&from).is_some_and(|(_, start)| *start == incarnation);
                 let Some(peer) = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&from)) else { return };
                 // What it has not compared with this log it cannot speak of
                 if !known || end > self.end {
                     return;
                 }
                 peer.acked = peer.acked.max(end);
+                peer.sent = peer.sent.max(peer.acked);
                 peer.commit = peer.commit.max(commit);
                 let behind = peer.acked < self.end || peer.commit < self.commit;
                 peer.resend = behind.then_some(now + self.tuning.resend);
                 if peer.slow.is_some_and(|(seq, _)| peer.acked >= seq) {
                     peer.slow = (peer.acked < self.end).then_some((self.end, now + self.tuning.slow));
                 }
+                // 4.3: one that is brought up to date is sent the next
+                // entries when it has those before
+                if peer.acked == peer.sent && peer.sent < self.end {
+                    self.feed(now, lease, from, out);
+                }
                 self.advance(now, lease, out);
             }
+            Body::Position { end, runs } => {
+                let joins = self.joins(end, &runs);
+                let peer = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&from));
+                let Some(peer) = peer.filter(|_| known) else { return };
+                // It holds less than it was taken to. What says no less is
+                // old, or of entries on their way, which the clock sends again
+                if let Some(holds) = joins.filter(|holds| (peer.acked..peer.holds).contains(holds)) {
+                    (peer.holds, peer.sent, peer.resend) = (holds, holds, Some(now + self.tuning.resend));
+                    self.feed(now, lease, from, out);
+                }
+            }
         }
+    }
+
+    /// 4.3: the last entry that a log holds as this one does, if its runs are
+    /// @runs and it ends at @end: the last at which both have an entry of the
+    /// same epoch, since the logs are equal up to such an entry (I2).
+    fn joins(&self, end: u64, runs: &BTreeMap<u64, Epoch>) -> Option<u64> {
+        let begins = *self.epochs.first_key_value()?.0.max(runs.first_key_value()?.0);
+        let mut seq = self.end.min(end);
+        while seq >= begins {
+            let (mine, theirs) = (self.epochs.range(..=seq).next_back()?, runs.range(..=seq).next_back()?);
+            if mine.1 == theirs.1 {
+                return Some(seq);
+            }
+            // The two differ from where the later of these runs begins
+            seq = mine.0.max(theirs.0).checked_sub(1)?;
+        }
+        None
     }
 
     /// G2, of entries from the primary of the epoch that the replica is in
@@ -412,7 +469,11 @@ impl Group {
     ) {
         let base = *self.epochs.first_key_value().expect("where the log begins").0;
         if prev < base || prev > self.end || self.epoch_at(prev) != prev_epoch {
-            return;
+            // 4.3: the primary is told where this log is, as a crash would
+            // leave it, and finds where the two join
+            let runs = self.epochs.range(..=self.durable).map(|(seq, epoch)| (*seq, *epoch)).collect();
+            let primary = self.config.primary.expect("the primary that sent it").node;
+            return out.send.push((primary, Body::Position { end: self.durable, runs }));
         }
         let last = prev + entries.len() as u64;
         let held = |seq: u64, entry: &Entry| seq <= self.end && self.epoch_at(seq) == entry.epoch;
@@ -516,9 +577,12 @@ impl Group {
         let slow = (self.end, now + self.tuning.slow);
         let lead = self.lead.as_mut().expect("it leads");
         for (node, peer) in &mut lead.peers {
-            let entries = vec![(entry.clone(), bytes.clone())];
-            out.send.push((*node, Body::Append { prev, prev_epoch, entries, commit }));
-            peer.tell = None;
+            // One that is brought up to date is sent what it lacks first
+            if peer.sent == prev {
+                let entries = vec![(entry.clone(), bytes.clone())];
+                out.send.push((*node, Body::Append { prev, prev_epoch, entries, commit }));
+                (peer.sent, peer.tell) = (prev + 1, None);
+            }
             peer.resend = peer.resend.or(Some(now + self.tuning.resend));
             peer.slow = peer.slow.or(Some(slow));
         }
@@ -589,6 +653,16 @@ impl Group {
             lead.peers.values_mut().for_each(|peer| peer.resend = Some(now));
             return self.tick(now, lease, out);
         }
+        let reads = |peer: &Peer| peer.reading.is_some_and(|(read, _)| read == asked);
+        if let Some((to, peer)) = lead.peers.iter_mut().find(|(_, peer)| reads(peer)) {
+            let (Some((_, prev)), Answer::Log(entries)) = (peer.reading.take(), answer) else { return };
+            if now < lease {
+                peer.sent = peer.sent.max(prev + entries.len() as u64);
+                let (to, prev_epoch) = (*to, self.epoch_at(prev));
+                out.send.push((to, Body::Append { prev, prev_epoch, entries, commit: self.commit }));
+            }
+            return;
+        }
         let Some(id) = lead.reads.remove(&asked) else { return };
         let done = match answer {
             // A node that was stopped for a while finds here that its lease
@@ -603,35 +677,49 @@ impl Group {
         out.reply.push((id, done));
     }
 
-    /// The entries after what @to has acknowledged, with the commit point.
-    /// An in-sync member holds what is committed (I3).
-    fn stream(&self, lead: &Lead, to: NodeId) -> Body {
-        let prev = lead.peers[&to].acked.max(self.commit);
-        let entries = lead.held.iter().skip((prev - self.commit) as usize).cloned().collect();
-        Body::Append { prev, prev_epoch: self.epoch_at(prev), entries, commit: self.commit }
+    /// @to is sent the entries after those that it was sent, with the commit
+    /// point. What is not committed the primary holds. The rest the store
+    /// has, a few entries at a time, and without the bytes of their writes:
+    /// it is applied (4.3).
+    fn feed(&mut self, now: Instant, lease: Instant, to: NodeId, out: &mut Out) {
+        let (commit, end) = (self.commit, self.end);
+        let Some(lead) = self.lead.as_mut().filter(|lead| now < lease && lead.loading.is_none()) else { return };
+        let peer = lead.peers.get_mut(&to).expect("a peer");
+        let prev = peer.sent;
+        if prev >= commit {
+            let entries = lead.held.iter().skip((prev - commit) as usize).cloned().collect();
+            peer.sent = end;
+            out.send.push((to, Body::Append { prev, prev_epoch: self.epoch_at(prev), entries, commit }));
+        } else if peer.reading.is_none() {
+            debug_assert!(!self.config.in_sync(&to), "a member in sync holds what is committed (I3)");
+            let upto = commit.min(prev + self.tuning.chunk);
+            let asked = self.ask(store::Request::ReadLog { after: prev, upto, payloads: false }, out);
+            let peer = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&to)).expect("a peer");
+            peer.reading = Some((asked, prev));
+        }
     }
 
     /// What is due by the clock, and what waited for the lease.
     pub fn tick(&mut self, now: Instant, lease: Instant, out: &mut Out) {
-        let acts = self.acts(now, lease);
-        let Some(mut lead) = self.lead.take() else { return };
+        let Some(lead) = &self.lead else { return };
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
         let late: Vec<NodeId> =
             lead.peers.iter().filter(|(_, peer)| due(peer.tell) || due(peer.resend)).map(|(node, _)| *node).collect();
         for node in late {
-            if acts && lead.loading.is_none() {
-                out.send.push((node, self.stream(&lead, node)));
+            let peer = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&node)).expect("a peer");
+            if due(peer.resend) {
+                // What it was sent and has not acknowledged may be lost
+                peer.sent = peer.acked.max(peer.holds);
             }
-            let peer = lead.peers.get_mut(&node).expect("a peer");
             (peer.tell, peer.resend) = (None, Some(now + self.tuning.resend));
+            self.feed(now, lease, node, out);
         }
-        if !acts {
+        if let Some(lead) = self.lead.as_mut().filter(|_| now >= lease) {
             // A member is slow that keeps the primary waiting, not one that
             // the primary sent nothing
             let slow = now + self.tuning.slow;
             lead.peers.values_mut().for_each(|peer| peer.slow = peer.slow.map(|(seq, at)| (seq, at.max(slow))));
         }
-        self.lead = Some(lead);
         self.advance(now, lease, out);
     }
 }
@@ -680,7 +768,7 @@ mod tests {
     }
 
     fn tuning() -> Tuning {
-        Tuning { resend: ms(100), idle: ms(10), slow: ms(1000), window: 4, bytes: 1 << 20, queue: 2 }
+        Tuning { resend: ms(100), idle: ms(10), slow: ms(1000), window: 4, bytes: 1 << 20, queue: 2, chunk: 2 }
     }
 
     fn start(node: u32) -> Named {
@@ -692,6 +780,17 @@ mod tests {
     fn config(epoch: u64) -> Config {
         let replicas = (1..=3).map(|node| (n(node), (Role::InSync, Incarnation(1)))).collect();
         Config { epoch: Epoch(epoch), primary: Some(start(1)), replicas, down: BTreeSet::new(), min: 2, leave: false }
+    }
+
+    /// As config(), with the third replica a learner.
+    fn learns(epoch: u64) -> Config {
+        let mut config = config(epoch);
+        config.replicas.insert(n(3), (Role::Learner, Incarnation(1)));
+        config
+    }
+
+    fn runs(runs: &[(u64, u64)]) -> BTreeMap<u64, Epoch> {
+        runs.iter().map(|(seq, epoch)| (*seq, Epoch(*epoch))).collect()
     }
 
     const NEW: Loaded = Loaded { base: 0, base_epoch: Epoch(0), end: 0, applied: 0, cursor: None };
@@ -906,16 +1005,62 @@ mod tests {
         let mut b = Bench::new();
         let step = |b: &mut Bench, body: Body| {
             b.at(2, |group, now, lease, out| group.step(now, lease, n(1), Incarnation(1), body, out));
-            (b.log(2).0, b.take(1).len())
+            (b.log(2).0, matches!(b.take(1)[..], [Body::Ack { .. }]))
         };
         // G2: beyond the end of its log,
-        assert_eq!(step(&mut b, append(1, 1, vec![entry(1, 2)], 0)), (vec![], 0));
-        assert_eq!(step(&mut b, append(0, 0, vec![entry(1, 1)], 0)), (vec![1], 1));
-        assert_eq!(step(&mut b, append(2, 1, vec![entry(1, 3)], 0)), (vec![1], 0));
+        assert_eq!(step(&mut b, append(1, 1, vec![entry(1, 2)], 0)), (vec![], false));
+        assert_eq!(step(&mut b, append(0, 0, vec![entry(1, 1)], 0)), (vec![1], true));
+        assert_eq!(step(&mut b, append(2, 1, vec![entry(1, 3)], 0)), (vec![1], false));
         // an entry of another epoch where the primary has its own,
-        assert_eq!(step(&mut b, append(1, 2, vec![entry(2, 2)], 0)), (vec![1], 0));
+        assert_eq!(step(&mut b, append(1, 2, vec![entry(2, 2)], 0)), (vec![1], false));
         // and the one at the end of it
-        assert_eq!(step(&mut b, append(1, 1, vec![entry(1, 2)], 0)), (vec![1, 2], 1));
+        assert_eq!(step(&mut b, append(1, 1, vec![entry(1, 2)], 0)), (vec![1, 2], true));
+    }
+
+    #[test]
+    fn a_replica_that_cannot_take_an_append_says_where_its_log_is() {
+        let mut b = Bench::new();
+        let step = |b: &mut Bench, body: Body| {
+            b.at(2, |group, now, lease, out| group.step(now, lease, n(1), Incarnation(1), body, out));
+            b.take(1)
+        };
+        let position = |end: u64, epochs: &[(u64, u64)]| [Body::Position { end, runs: runs(epochs) }];
+        step(&mut b, append(0, 0, vec![entry(1, 1), entry(1, 2)], 0));
+        // 4.3: as a crash would leave it, which may take what is not durable
+        assert_eq!(step(&mut b, append(3, 1, vec![], 0)), position(0, &[(0, 0)]));
+        b.flush(2);
+        b.take(1);
+        assert_eq!(step(&mut b, append(3, 1, vec![], 0)), position(2, &[(0, 0), (1, 1)]));
+        // and may bring back what was dropped
+        step(&mut b, append(1, 1, vec![entry(2, 2), entry(2, 3)], 0));
+        assert_eq!(step(&mut b, append(4, 2, vec![], 0)), position(1, &[(0, 0), (1, 1)]));
+        // Where each run of entries of one epoch begins
+        b.flush(2);
+        b.take(1);
+        assert_eq!(step(&mut b, append(3, 3, vec![], 0)), position(3, &[(0, 0), (1, 1), (2, 2)]));
+    }
+
+    #[test]
+    fn two_logs_join_at_the_last_entry_that_is_of_one_epoch_in_both() {
+        let epochs = [1, 1, 2, 2, 4, 4];
+        let log: Vec<Entry> = epochs.iter().zip(1..).map(|(epoch, number)| entry(*epoch, number).0).collect();
+        let (loaded, now) = (Loaded { end: 6, ..NEW }, Instant::from_nanos(0));
+        let group = Group::new(tuning(), start(2), config(4), now, &loaded, &log, &mut Out::default());
+        let joins = |end: u64, epochs: &[(u64, u64)]| group.joins(end, &runs(epochs));
+        // I2: the same log, one that ends before, and one that goes on
+        assert_eq!(joins(6, &[(0, 0), (1, 1), (3, 2), (5, 4)]), Some(6));
+        assert_eq!(joins(3, &[(0, 0), (1, 1), (3, 2)]), Some(3));
+        assert_eq!(joins(8, &[(0, 0), (1, 1), (3, 2), (5, 4), (8, 5)]), Some(6));
+        // A tail of another epoch, at the end and over several runs,
+        assert_eq!(joins(7, &[(0, 0), (1, 1), (3, 2), (5, 3)]), Some(4));
+        assert_eq!(joins(5, &[(0, 0), (1, 1)]), Some(2));
+        // and nothing in common but where both begin
+        assert_eq!(joins(2, &[(0, 0), (1, 3)]), Some(0));
+        assert_eq!(joins(0, &[(0, 0)]), Some(0));
+        // A log that begins later joins from there on, or nowhere
+        assert_eq!(joins(5, &[(5, 4)]), Some(5));
+        assert_eq!(joins(7, &[(5, 3), (6, 5)]), None);
+        assert_eq!(joins(9, &[(8, 4)]), None);
     }
 
     #[test]
@@ -1186,11 +1331,24 @@ mod tests {
     }
 
     #[test]
+    fn the_commit_point_by_itself_brings_no_entry_that_the_replica_was_sent() {
+        let mut b = Bench::new();
+        b.written(1);
+        (1..=3).for_each(|node| b.flush(node));
+        b.ask(2, put("a", "y"));
+        b.run();
+        assert_eq!((b.group(1).commit(), b.group(1).deadline()), (1, Some(b.now + ms(10))));
+        // 4.2: the second is on its way to being acknowledged, for all the
+        // primary knows
+        b.pass(ms(10));
+        let alone = append(2, 1, vec![], 1);
+        assert_eq!(b.sent, [(n(1), n(2), alone.clone()), (n(1), n(3), alone)]);
+    }
+
+    #[test]
     fn a_learner_is_sent_the_entries_and_is_not_waited_for() {
         let mut b = Bench::new();
-        let mut learns = config(2);
-        learns.replicas.insert(n(3), (Role::Learner, Incarnation(1)));
-        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns.clone(), out)));
+        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns(2), out)));
         b.pass(ms(0));
         b.run();
 
@@ -1202,6 +1360,111 @@ mod tests {
         b.run();
         // G4: the in-sync set
         assert_eq!((b.group(1).commit(), &b.replies), (1, &vec![(rid(1), written(2, 1))]));
+    }
+
+    /// The third replica a learner that holds the first entry of four that
+    /// are committed, in an epoch that has just begun.
+    fn behind() -> Bench {
+        let mut b = Bench::new();
+        b.committed(1);
+        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns(2), out)));
+        b.pass(ms(0));
+        b.run();
+        for number in 2..=4 {
+            b.ask(number, put("a", "x"));
+            b.take(3);
+            b.run();
+            b.flush(1);
+            b.flush(2);
+            b.run();
+        }
+        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns(3), out)));
+        b.pass(ms(0));
+        b
+    }
+
+    fn bare(number: u64) -> (Entry, Option<Bytes>) {
+        (entry(2, number).0, None)
+    }
+
+    #[test]
+    fn a_learner_that_lacks_what_is_committed_is_sent_it_from_where_its_log_joins() {
+        let mut b = behind();
+        // It is taken to hold what is committed, as a member in sync does
+        assert_eq!(b.sent.back(), Some(&(n(1), n(3), append(4, 2, vec![], 4))));
+        b.run();
+        b.hand(1);
+        // 4.3: a few entries at a time, and without the bytes of their
+        // writes, which the primary's store has applied
+        assert_eq!(b.sent, [(n(1), n(3), append(1, 1, vec![bare(2), bare(3)], 4))]);
+        // The next when it has made those durable
+        b.run();
+        assert_eq!(b.replicas[&n(1)].answers.len(), 0);
+        b.flush(3);
+        b.run();
+        b.hand(1);
+        assert_eq!(b.sent, [(n(1), n(3), append(3, 2, vec![bare(4)], 4))]);
+        b.run();
+        b.flush(3);
+        b.run();
+        assert_eq!((b.log(3), b.group(1).deadline()), ((vec![1, 2, 3, 4], 4), None));
+    }
+
+    #[test]
+    fn a_replica_that_is_brought_up_to_date_is_sent_a_new_entry_after_those_before_it() {
+        let mut b = behind();
+        b.run();
+        // 4.2: not as it is written, when it could not take it,
+        b.ask(5, put("a", "y"));
+        assert_eq!(b.take(3), []);
+        for _ in 0..2 {
+            b.hand(1);
+            b.run();
+            b.flush(3);
+            b.run();
+        }
+        // and with its bytes, if it is not committed by then
+        let Answer::Log(log) = b.store(3, Request::ReadLog { after: 3, upto: 5, payloads: true }) else {
+            panic!("no log")
+        };
+        assert_eq!(log.into_iter().map(|(_, bytes)| bytes).collect::<Vec<_>>(), [None, Some(bytes("y"))]);
+    }
+
+    #[test]
+    fn a_learner_that_stays_silent_is_sent_again_what_follows_the_last_entry_that_it_holds() {
+        let mut b = behind();
+        b.run();
+        b.hand(1);
+        let lost = b.take(3);
+        b.pass(ms(99));
+        b.hand(1);
+        assert_eq!(b.sent.len(), 0);
+        b.pass(ms(1));
+        b.hand(1);
+        assert_eq!((b.take(3), lost.len()), (lost, 1));
+    }
+
+    #[test]
+    fn a_position_counts_only_if_the_replica_holds_less_than_it_was_taken_to() {
+        let mut b = behind();
+        b.sent.clear();
+        b.hand(1);
+        // How many times the primary's store is asked for entries
+        let says = |b: &mut Bench, incarnation: u64, end: u64| {
+            let body = Body::Position { end, runs: runs(&[(0, 0), (1, 1), (2, 2)]) };
+            b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(incarnation), body, out));
+            b.replicas[&n(1)].answers.len()
+        };
+        // Not what another start of its node said. And one that holds what
+        // is committed lacks an entry that is on its way, or will come again
+        assert_eq!((says(&mut b, 2, 2), says(&mut b, 1, 4), says(&mut b, 1, 6)), (0, 0, 0));
+        // 4.3: what follows comes from the store, and is asked for once
+        assert_eq!((says(&mut b, 1, 2), says(&mut b, 1, 2)), (1, 1));
+        // What it has acknowledged since, it holds
+        b.hand(1);
+        let ack = Body::Ack { end: 3, commit: 0 };
+        b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), ack, out));
+        assert_eq!(says(&mut b, 1, 1), 0);
     }
 
     #[test]
@@ -1704,8 +1967,7 @@ mod tests {
     #[test]
     fn a_learner_and_the_time_without_a_lease_keep_no_primary_waiting() {
         let mut b = Bench::new();
-        let mut learns = Config { min: 1, ..config(2) };
-        learns.replicas.insert(n(3), (Role::Learner, Incarnation(1)));
+        let learns = Config { min: 1, ..learns(2) };
         (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, learns.clone(), out)));
         b.pass(ms(0));
         b.run();
@@ -1804,6 +2066,7 @@ mod tests {
         let bodies = [
             append(3, 2, vec![entry(2, 1), (entry(2, 2).0, None)], 1),
             Body::Ack { end: 3, commit: 2 },
+            Body::Position { end: 3, runs: runs(&[(0, 0), (2, 2)]) },
         ];
         for body in bodies {
             let message = Message::Group { group: GROUP, epoch: Epoch(2), incarnation: Incarnation(3), body };

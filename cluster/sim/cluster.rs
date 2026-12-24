@@ -73,7 +73,7 @@ fn config() -> node::Config {
     let authority =
         authority::Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
     let (resend, idle) = (ms(150), ms(20));
-    let group = Tuning { resend, idle, slow: SLOW, window: 4, bytes: 3 * PAYLOAD as usize, queue: 4 };
+    let group = Tuning { resend, idle, slow: SLOW, window: 4, bytes: 3 * PAYLOAD as usize, queue: 4, chunk: 3 };
     node::Config { authority, group, limits: limits() }
 }
 

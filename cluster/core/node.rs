@@ -370,7 +370,7 @@ mod tests {
         let authority =
             authority::Config { election: ms(1000), round: ms(100), retain: 64, batch: 16, retry: ms(300), fills: 2 };
         let (resend, idle, slow) = (ms(200), ms(20), ms(5000));
-        let group = group::Tuning { resend, idle, slow, window: 8, bytes: 1 << 20, queue: 8 };
+        let group = group::Tuning { resend, idle, slow, window: 8, bytes: 1 << 20, queue: 8, chunk: 4 };
         Config { authority, group, limits: Limits { payload: 16, ..Limits::default() } }
     }
 
