@@ -308,14 +308,16 @@ at other replicas are not in the first version.
   learner, so that a promotion proposed before lapses and the group's
   primary starts again (3.6).
 - **Promote.** When a learner's log matches the primary's up to the commit
-  point and the learner knows exactly what it is missing (4.1), as its
+  point and the learner is complete as that log leaves it (4.1), as its
   acknowledgements tell, the primary proposes to promote it. A primary
   that has not finished starting (3.6) may know a lower commit point than
   the primary before it reached; until it has, the learner must hold its
   whole log. From the proposal on, the primary counts the learner in G4.
   The authority promotes no learner that is down. A proposal lapses when
   the group's epoch changes, and only then does the primary stop counting
-  the learner.
+  the learner. A primary asks for one change of its group at a time: a
+  member that is lost goes first, then a learner comes in, and then a
+  primary that is to leave lets the group go.
 - **Change of primary.** Planned: P2. On failure: when the authority marks
   the primary down it names, in the same epoch, another member of *S* that
   is up, preferring one that is complete (4.1). The new primary has the
@@ -353,8 +355,9 @@ at other replicas are not in the first version.
 In order:
 
 1. Learn the epoch and hold a lease (P1).
-2. Ask every other member of *S* for the end of its log. Bring each log to
-   match. A member that does not answer is handled as in 3.5.
+2. Send every other member of *S* what follows the commit point, which it
+   holds (I3), and so bring each log to match. A member that does not
+   answer is handled as in 3.5.
 3. Commit and apply the whole log. An entry whose fate was unknown is
    thereby committed; the client that sent it gets its answer when it
    retries (3.7). Below the minimum (3.5) the primary waits here.
@@ -413,10 +416,17 @@ A replica never serves, and never offers to a peer, anything in its missing
 set. No other replica has to know the set: each keeps for itself the rule
 that depends on it (G9), and asks the others for what it lacks.
 
-A learner may be promoted when its log is caught up and its missing set is
-explicit. A replica still being backfilled does not qualify: it does not
-know what it lacks beyond its cursor. Every acknowledgement says which of
-the two it is.
+A learner is promoted when its log is caught up and it is complete: its
+missing set is empty, and no entry that it holds will add to it. A member
+of *S* so holds every object, but for what it has lost since (4.5), and
+counts as a copy, for placement and as the next primary. The log alone
+would allow more: a learner whose missing set is explicit, one that is
+not being backfilled and so knows by name what it lacks, could be counted
+for writes at once and fetch afterwards. The specification shows that to
+be safe. It is not done, because a move could then drop the last copy of
+an object for a member that has yet to fetch it (10). Every
+acknowledgement says whether the replica is complete as the log that it
+names leaves it.
 
 ### 4.2 The stream
 
@@ -435,11 +445,21 @@ applied. A replica trims its log from the oldest entry on, and only entries
 it has applied. A replica that returns holding an entry of the primary's
 retained part (its last one, or an earlier one when it has a tail to drop
 by G2) receives the entries after it. For each it notes the object and the
-range or keys touched in its missing set. Its log is then caught up, it can
-be promoted, and it fetches the missing pieces at their current version
-from the primary or from any complete member. A short outage costs exactly
-what changed during it: for a blob the ranges written, for a map the keys
-written.
+range or keys touched in its missing set. Its log is then caught up. It
+fetches the missing pieces at their current version from the primary or
+from any complete member, and with the last of them it is complete and
+can be promoted (4.1). A short outage costs exactly what changed during
+it: for a blob the ranges written, for a map the keys written.
+
+The primary does not ask where the log of a replica is. It sends each
+replica what follows the commit point, which a member of *S* holds (I3).
+A replica that does not hold the entry before an append answers with the
+position of its log: where it begins and ends, as far as it is durable,
+and the epoch of each run of entries in it. The last entry at which both
+logs have the same epoch is the last that both hold, and the logs are
+equal up to it (I2). The primary sends from there, a bounded number of
+entries at a time. Where there is no such entry it offers a backfill
+(4.4).
 
 Only entries that the primary has applied travel without their payload,
 and only to a learner. An entry that is not committed yet always carries
@@ -455,6 +475,15 @@ such a piece is too old, and the replica asks again. What it takes is then
 the piece exactly as its own log has it. No entry has to be told apart as
 one that the piece reflects already, and the answer that there is no such
 object needs no record of when that was so.
+
+A piece could be too old every time, for an object that is written without
+a pause. So a replica that has asked for pieces applies no entry until
+they have come, and then only as far as each piece needs. The primary has
+applied at least what any other replica knows to be committed, so a piece
+of its is as of a point that the replica has not passed, and is not too
+old; only pieces that pass each other on their way can be, and one that
+is, is asked for again. Nobody waits for what such a replica applies:
+reads are the primary's.
 
 ### 4.4 Backfill
 
@@ -514,7 +543,8 @@ is ahead of its log it keeps until the log is there. That wait matters
 where an object is deleted. A record from after the delete and a learner
 that never had the object agree that there is none, while the learner's
 log still has entries of the object to apply. At the end of the scan the
-learner's missing set is explicit, and it can be promoted.
+learner's missing set is explicit. When it has fetched what the set lists
+it is complete, and can be promoted (4.1).
 
 ### 4.5 Local damage
 
@@ -572,7 +602,8 @@ is made by whoever can tell that it is due:
 1. The leader adds a store of the target as a learner, when the store is up,
    the group has a primary to fill it, and the group has no more than one
    replica beyond its copies.
-2. The primary fills the learner (4.3 or 4.4) and proposes its promotion.
+2. The primary fills the learner (4.3 or 4.4), and proposes its promotion
+   when the learner is complete (4.1).
 3. A store to which the target gives more copies raises its count itself,
    once it has them on its disks.
 4. The leader removes a replica that the target does not name, and lowers
@@ -646,9 +677,9 @@ For the specification and the simulator's checkers.
 | Heartbeat, acknowledgement | node, leader | L1 to L3. |
 | Map request, map | client, any node | The epoch of the client's map; the epoch of the node's, and that map when it is the newer. |
 | Request, reply | client, primary | An operation on an object of a pool, under its request id; its result, or why there is none: "not the primary" with the epoch of the node's map, busy, below the minimum, or too large. |
-| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3), the commit point that the replica knows (3.3), and whether the replica knows what it is missing (4.1). |
-| Log position | primary, replica | Starting as primary (3.6). |
-| Log tail | primary, learner | Entries without payload (4.3). |
+| Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3), the commit point that the replica knows (3.3), and whether the replica is complete as that log leaves it (4.1). |
+| Log position | replica, primary | In answer to an append that the replica cannot take: where its log begins and ends, as far as it is durable, and the epoch of each run of entries in it (4.3). |
+| Log tail | primary, learner | An append of entries that the primary has applied, without their payload (4.3). |
 | Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
 | Scan request, records | learner, replica | A range of hashes; the names and versions in it, and how far the sender has applied (4.4, G12). |
 | Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender does not hold them; how far the sender has applied (G5, G12). |
@@ -681,6 +712,15 @@ Defaults to start the simulation with; none is settled.
   replicas or its clients cannot. The first version lets the primary shrink
   its set and waits for the operator otherwise. Later the authority can
   weigh reports from the other members.
+- **Early promotion.** A learner whose missing set is explicit could be
+  taken into *S* before it is complete (4.1) where the group cannot commit
+  without it: fewer members than the minimum are up. That is the rule of
+  3.5 for taking a member out, the other way round. It makes members that
+  lack objects an everyday state: a write to part of a blob waits until
+  every member has fetched the blob (G9), a primary may be asked for what
+  it has yet to fetch, and whoever moves copies has to know which members
+  are complete. To be tried with local damage (4.5), which makes such
+  members anyway.
 - **Reads at other replicas.** Blobs that are never rewritten, as S3 data
   is, could be read from any complete replica.
 - **Map deltas.** A client whose map is old is sent the whole map. A node

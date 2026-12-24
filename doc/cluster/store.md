@@ -508,8 +508,10 @@ The contract:
    it has applied leave it (I8).
 6. **Completeness.** The store says when an object stops or starts being
    whole, whatever the cause: damage, an entry applied, a note, an install.
-   A core keeps its replica's missing set in memory from that, and reads it
-   once when the node starts.
+   It says so in the order of the changes, and of what a change does before
+   it answers that change. A core keeps its replica's missing set in memory
+   from that, and reads it once when the node starts: with the answer to
+   an apply, it knows the set as the entries up to there leave it.
 7. **Failure.** A change that the store cannot make is the end of the node.
    Staging can fail: no space, no device to write to.
 
