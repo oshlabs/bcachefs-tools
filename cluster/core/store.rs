@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use crate::ids::{Epoch, GroupId};
 use crate::object::{Action, HashKey, Keys, NameHash, ObjectId, RequestId, Version};
-use crate::wire::Bytes;
+use crate::wire::{self, Bytes, DecodeError, Reader, Wire, Writer};
 use crate::wire_struct;
 
 /// A log entry, without the bytes of its write.
@@ -51,6 +51,29 @@ pub enum Payload {
 pub enum Content {
     Blob(Option<(Version, Bytes)>),
     Map(Option<(Version, Keys)>),
+}
+
+impl Wire for Content {
+    fn enc(&self, w: &mut Writer) {
+        match self {
+            Content::Blob(blob) => {
+                1u8.enc(w);
+                blob.enc(w);
+            }
+            Content::Map(map) => {
+                2u8.enc(w);
+                map.enc(w);
+            }
+        }
+    }
+
+    fn dec(r: &mut Reader<'_>) -> wire::Result<Self> {
+        match u8::dec(r)? {
+            1 => Ok(Content::Blob(Wire::dec(r)?)),
+            2 => Ok(Content::Map(Wire::dec(r)?)),
+            _ => Err(DecodeError::Invalid("Content")),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

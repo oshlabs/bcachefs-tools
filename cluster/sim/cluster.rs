@@ -73,8 +73,9 @@ fn config() -> node::Config {
     let authority =
         authority::Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
     let (resend, idle) = (ms(150), ms(20));
-    let group = Tuning { resend, idle, slow: SLOW, window: 4, bytes: 3 * PAYLOAD as usize, queue: 4, chunk: 3 };
-    node::Config { authority, group, limits: limits() }
+    let (window, bytes) = (4, 3 * PAYLOAD as usize);
+    let group = Tuning { resend, idle, slow: SLOW, window, bytes, queue: 4, chunk: 3, pieces: 2 };
+    node::Config { authority, group, limits: limits(), page: 2 }
 }
 
 fn limits() -> Limits {
@@ -167,12 +168,17 @@ impl Host {
     /// The store is asked what the node has for it, and the clients are
     /// sent what it has for them.
     fn serve(&mut self, now: Instant) {
-        for persist in mem::take(&mut self.io.persist) {
-            self.store.persist(persist);
-        }
-        for (group, asked, request) in mem::take(&mut self.io.ask) {
-            let answer = self.store.request(group, request);
-            self.later(now, ANSWER, Due::Answer(group, asked, answer));
+        while !(self.io.persist.is_empty() && self.io.ask.is_empty()) {
+            for persist in mem::take(&mut self.io.persist) {
+                self.store.persist(persist);
+            }
+            for (group, asked, request) in mem::take(&mut self.io.ask) {
+                let answer = self.store.request(group, request);
+                // What the request does to an object the store says before
+                // it answers (store.md, the seam)
+                self.told(now);
+                self.later(now, ANSWER, Due::Answer(group, asked, answer));
+            }
         }
         // One flush at a time, of what was asked for when it begins
         if !self.flushing && self.store.asked() > 0 {
@@ -185,6 +191,20 @@ impl Host {
             }
         }
         self.node.events();
+    }
+
+    /// The node hears what the store has to tell.
+    fn told(&mut self, now: Instant) {
+        for event in self.store.events() {
+            match event {
+                Event::Persisted(seq) => {
+                    self.io.persisted(seq);
+                    self.node.persisted(now, seq, &mut self.io);
+                }
+                Event::Flushed(group, count) => self.node.flushed(now, group, count, &mut self.io),
+                Event::Whole(group, object, whole) => self.node.whole(now, group, object, whole, &mut self.io),
+            }
+        }
     }
 
     fn message(&mut self, now: Instant, from: NodeId, message: Message) {
@@ -204,16 +224,7 @@ impl Host {
                 Due::Flushed(changes) => {
                     self.flushing = false;
                     self.store.flush(changes.min(self.store.asked()));
-                    for event in self.store.events() {
-                        match event {
-                            Event::Persisted(seq) => {
-                                self.io.persisted(seq);
-                                self.node.persisted(now, seq, &mut self.io);
-                            }
-                            Event::Flushed(group, count) => self.node.flushed(now, group, count, &mut self.io),
-                            Event::Whole(..) => {}
-                        }
-                    }
+                    self.told(now);
                 }
             }
             self.serve(now);

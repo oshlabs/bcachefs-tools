@@ -16,14 +16,14 @@ use core::mem;
 
 use crate::authority::{self, Authority};
 use crate::client;
-use crate::group::{self, Group, Out, Want};
+use crate::group::{self, Group, Held, Out, Want};
 use crate::ids::{Epoch, GroupId, NodeId, PoolId};
 use crate::io::Io;
 use crate::map::{Change, Map, Named};
 use crate::msg::Message;
-use crate::object::{Error, Limits, Op, RequestId};
+use crate::object::{Error, Limits, NameHash, ObjectId, Op, RequestId};
 use crate::record::RecordKey;
-use crate::store::{Answer, Entry, Loaded, Request};
+use crate::store::{Answer, Loaded, Request};
 use crate::time::Instant;
 use crate::wire::{self, Bytes};
 
@@ -32,6 +32,8 @@ pub struct Config {
     pub authority: authority::Config,
     pub group:     group::Tuning,
     pub limits:    Limits,
+    /// How many names of a missing set the store is asked for at a time.
+    pub page:      u32,
 }
 
 /// What the node itself asks the store of a group goes under this number.
@@ -46,9 +48,8 @@ pub struct Node {
     /// The groups that the store holds a replica of.
     held:      BTreeSet<GroupId>,
     /// Of those that the map gives this node: the ones that the store is
-    /// asked about, each with what it has said of the replica so far, to
-    /// which the entries of the log are to come;
-    loading:   BTreeMap<GroupId, Option<Loaded>>,
+    /// asked about, each with what it has said of the replica so far;
+    loading:   BTreeMap<GroupId, Option<Held>>,
     /// and the ones that run.
     groups:    BTreeMap<GroupId, Group>,
     /// The epoch of the map that the groups were last told of.
@@ -148,9 +149,9 @@ impl Node {
     }
 
     /// A replica runs, on what the store holds of it.
-    fn run(&mut self, now: Instant, id: GroupId, config: group::Config, loaded: &Loaded, log: &[Entry], io: &mut Io) {
+    fn run(&mut self, now: Instant, id: GroupId, config: group::Config, held: &Held, io: &mut Io) {
         let mut out = Out::default();
-        let group = Group::new(self.cfg.group.clone(), self.me(), config, now, loaded, log, &mut out);
+        let group = Group::new(self.cfg.group.clone(), self.me(), config, now, held, &mut out);
         self.groups.insert(id, group);
         self.hand(now, id, out, io);
     }
@@ -187,7 +188,7 @@ impl Node {
             }
         }
         for (id, config) in new {
-            self.run(now, id, config, &NEW, &[], io);
+            self.run(now, id, config, &Held { loaded: NEW, log: Vec::new(), missing: Vec::new() }, io);
         }
         for (id, config) in changed {
             self.at(now, id, io, |group, lease, out| {
@@ -275,6 +276,12 @@ impl Node {
         self.at(now, id, io, |group, lease, out| group.flushed(now, lease, count, out));
     }
 
+    /// The store's word that an object of @id is not whole, or is whole
+    /// again.
+    pub fn whole(&mut self, now: Instant, id: GroupId, object: ObjectId, whole: bool, io: &mut Io) {
+        self.at(now, id, io, |group, _, out| group.whole(now, object, whole, out));
+    }
+
     /// What the store answers to the request for @id that went under
     /// @asked.
     pub fn answered(&mut self, now: Instant, id: GroupId, asked: u64, answer: Answer, io: &mut Io) {
@@ -282,15 +289,22 @@ impl Node {
             return self.at(now, id, io, |group, lease, out| group.answer(now, lease, asked, answer, out));
         }
         match (self.loading.get_mut(&id), answer) {
-            (Some(loaded @ None), Answer::Loaded(found)) => {
-                io.ask.push((id, OWN, Request::ReadLog { after: found.base, upto: found.end, payloads: false }));
-                *loaded = Some(found);
+            (Some(held @ None), Answer::Loaded(loaded)) => {
+                io.ask.push((id, OWN, Request::ReadLog { after: loaded.base, upto: loaded.end, payloads: false }));
+                *held = Some(Held { loaded, log: Vec::new(), missing: Vec::new() });
             }
-            (Some(Some(_)), Answer::Log(log)) => {
-                let log: Vec<_> = log.into_iter().map(|(entry, _)| entry).collect();
+            (Some(Some(held)), Answer::Log(log)) => {
+                held.log = log.into_iter().map(|(entry, _)| entry).collect();
+                io.ask.push((id, OWN, Request::Missing { from: NameHash(0), limit: self.cfg.page }));
+            }
+            (Some(Some(held)), Answer::Missing(names, next)) => {
+                held.missing.extend(names);
+                if let Some(from) = next {
+                    return io.ask.push((id, OWN, Request::Missing { from, limit: self.cfg.page }));
+                }
                 let config = config(self.authority.map(), id).expect("a group of the map");
-                let loaded = self.loading.remove(&id).flatten().expect("what the store holds of it");
-                self.run(now, id, config, &loaded, &log, io);
+                let held = self.loading.remove(&id).flatten().expect("what the store holds of it");
+                self.run(now, id, config, &held, io);
             }
             _ => {}
         }
@@ -320,7 +334,7 @@ mod tests {
     use crate::object::{Action, Done, HashKey, Version};
     use crate::raft;
     use crate::record::{Persist, RecordOp};
-    use crate::store::{Event, Payload};
+    use crate::store::{Entry, Event, Payload};
     use crate::time::Duration;
 
     const POOL: PoolId = PoolId(1);
@@ -370,8 +384,8 @@ mod tests {
         let authority =
             authority::Config { election: ms(1000), round: ms(100), retain: 64, batch: 16, retry: ms(300), fills: 2 };
         let (resend, idle, slow) = (ms(200), ms(20), ms(5000));
-        let group = group::Tuning { resend, idle, slow, window: 8, bytes: 1 << 20, queue: 8, chunk: 4 };
-        Config { authority, group, limits: Limits { payload: 16, ..Limits::default() } }
+        let group = group::Tuning { resend, idle, slow, window: 8, bytes: 1 << 20, queue: 8, chunk: 4, pieces: 2 };
+        Config { authority, group, limits: Limits { payload: 16, ..Limits::default() }, page: 2 }
     }
 
     fn garbled(message: Message) -> Message {
@@ -490,25 +504,32 @@ mod tests {
                         any = true;
                     }
                     host.io.persist.drain(..).for_each(|persist| host.store.persist(persist));
+                    let told = |node: &mut Node, io: &mut Io, store: &mut Model| {
+                        let events = store.events();
+                        for event in events.iter().cloned() {
+                            match event {
+                                Event::Persisted(seq) => {
+                                    io.persisted(seq);
+                                    node.persisted(self.now, seq, io);
+                                }
+                                Event::Flushed(group, count) => node.flushed(self.now, group, count, io),
+                                Event::Whole(group, object, whole) => node.whole(self.now, group, object, whole, io),
+                            }
+                        }
+                        !events.is_empty()
+                    };
                     if !host.stuck {
                         for (group, asked, request) in mem::take(&mut host.io.ask) {
                             let answer = host.store.request(group, request);
+                            // What the request does to an object the store
+                            // says before it answers
+                            told(node, &mut host.io, &mut host.store);
                             node.answered(self.now, group, asked, answer, &mut host.io);
                             any = true;
                         }
                     }
                     host.store.flush(host.store.asked());
-                    for event in host.store.events() {
-                        match event {
-                            Event::Persisted(seq) => {
-                                host.io.persisted(seq);
-                                node.persisted(self.now, seq, &mut host.io);
-                            }
-                            Event::Flushed(group, count) => node.flushed(self.now, group, count, &mut host.io),
-                            Event::Whole(..) => {}
-                        }
-                        any = true;
-                    }
+                    any |= told(node, &mut host.io, &mut host.store);
                     let from = node.authority().id();
                     let heard = self.mute != Some(*key);
                     self.mail.extend(host.io.send.drain(..).filter(|_| heard).map(|(to, message)| (from, to, message)));
@@ -862,6 +883,29 @@ mod tests {
         b.ask(1, 3, Op::Read { name: bytes("a"), at: 0, len: 9 });
         let blob = Some((bytes("y"), 1, Version { epoch, seq: 2 }));
         assert_eq!(b.told(), [(1, reply(3, Ok(Done::Read { blob })))]);
+    }
+
+    #[test]
+    fn a_replica_that_starts_again_asks_for_what_its_store_lists_as_missing() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1]);
+        let names = ["a", "b", "c"];
+        (1..).zip(names).for_each(|(number, name)| b.ask(1, number, put(name, "x")));
+        // Objects that are not as the others have them: more than the store
+        // names at a time
+        let missing = Request::Missing { from: NameHash(0), limit: u32::MAX };
+        let store = &mut b.hosts.get_mut(&3).unwrap().store;
+        names.iter().for_each(|name| drop(store.request(g(0), Request::Differs { object: put(name, "").object() })));
+        store.flush(store.asked());
+        let Answer::Missing(listed, None) = store.read(g(0), missing.clone()) else { panic!("not all") };
+        assert_eq!(listed.len(), 3);
+        b.crash(3);
+        b.start(3);
+        b.run(6000);
+        // 4.3
+        assert_eq!(b.hosts[&3].store.read(g(0), missing), Answer::Missing(vec![], None));
+        let read = Request::Read { name: bytes("c"), at: 0, len: 9 };
+        assert_eq!(b.hosts[&3].store.read(g(0), read.clone()), b.hosts[&1].store.read(g(0), read));
     }
 
     #[test]

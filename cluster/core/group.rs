@@ -12,8 +12,8 @@
 //!
 //! The rules are those of protocol.md, as cluster/spec/group.qnt checked
 //! them. A replica that is behind is sent the log from where it joins the
-//! primary's (4.3). What its entries leave missing is not fetched yet, and
-//! no learner is promoted.
+//! primary's, and asks the primary for what its entries leave missing
+//! (4.3). No learner is promoted yet.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
@@ -22,8 +22,8 @@ use core::mem;
 
 use crate::ids::{Epoch, Incarnation, NodeId};
 use crate::map::{Named, Role};
-use crate::object::{Action, Done, Error, Op, RequestId, Version};
-use crate::store::{self, Answer, Entry, Loaded, Payload};
+use crate::object::{Action, Done, Error, ObjectId, Op, RequestId, Version};
+use crate::store::{self, Answer, Content, Entry, Loaded, Payload};
 use crate::time::{Duration, Instant};
 use crate::wire::{self, Bytes};
 use crate::wire_sum;
@@ -41,12 +41,20 @@ pub enum Body {
     /// log ends, as far as it is durable, and where each run of entries of
     /// one epoch begins in it. The first is the entry that it begins after.
     Position { end: u64, runs: BTreeMap<u64, Epoch> },
+    /// The replica asks for an object that it is missing (4.3),
+    Fetch { object: ObjectId },
+    /// and the primary answers with the object as its store has it and how
+    /// far that had applied the log, or with nothing if it is missing there
+    /// too.
+    Piece { object: ObjectId, piece: Option<(u64, Content)> },
 }
 
 wire_sum!(Body {
     Append   = 1 { prev, prev_epoch, entries, commit },
     Ack      = 2 { end, commit },
     Position = 3 { end, runs },
+    Fetch    = 4 { object },
+    Piece    = 5 { object, piece },
 });
 
 /// A group as the map has it (3.1).
@@ -102,8 +110,18 @@ pub struct Tuning {
     /// and beyond so many that wait, it is told to come again.
     pub queue:  usize,
     /// How many entries at a time a replica is sent that lacks what is
-    /// committed (4.3).
+    /// committed (4.3),
     pub chunk:  u64,
+    /// and how many objects at a time it asks the primary for.
+    pub pieces: usize,
+}
+
+/// What the store holds of a replica when its node starts.
+pub struct Held {
+    pub loaded:  Loaded,
+    pub log:     Vec<Entry>,
+    /// The objects that are not whole (4.1).
+    pub missing: Vec<ObjectId>,
 }
 
 #[derive(Default, Debug)]
@@ -164,11 +182,24 @@ struct Lead {
     /// that did not write them, until it has answered.
     loading: Option<u64>,
     /// The reads that the store has yet to answer, by the number each was
-    /// asked under.
+    /// asked under,
     reads:   BTreeMap<u64, RequestId>,
+    /// and the pieces, each with the replica that asked for it.
+    fetches: BTreeMap<u64, (NodeId, ObjectId)>,
     /// The authority was asked for a change of the group as it is in this
     /// epoch. Its answer is the next one.
     wanted:  bool,
+}
+
+/// A piece that the replica has asked the primary for (4.3).
+enum Fetch {
+    /// When it asks again.
+    Asked(Instant),
+    /// The object as the primary had it with its log applied up to this
+    /// entry. It waits until the log is applied as far here (G5).
+    Came(u64, Content),
+    /// The number under which the store is asked to take it.
+    Installing(u64),
 }
 
 pub struct Group {
@@ -193,25 +224,25 @@ pub struct Group {
     /// and how far the primary has been told so.
     matched:  u64,
     told:     u64,
-    /// The store is asked to apply as soon as this moves.
+    /// The commit point, as far as the replica knows it,
     commit:   u64,
+    /// and how far the store is asked to apply: all of that, or less while
+    /// the replica waits for pieces (4.3).
+    applied:  u64,
+    /// The objects that the store has said are not whole (4.1), and those
+    /// of them that the primary is asked for.
+    listed:   BTreeSet<ObjectId>,
+    fetches:  BTreeMap<ObjectId, Fetch>,
 
     lead:  Option<Lead>,
     asked: u64,
 }
 
 impl Group {
-    /// A replica as its store has it: new, or with the entries of its log
-    /// when the node has started again.
-    pub fn new(
-        tuning: Tuning,
-        me: Named,
-        config: Config,
-        now: Instant,
-        loaded: &Loaded,
-        log: &[Entry],
-        out: &mut Out,
-    ) -> Group {
+    /// A replica as its store has it: new, or with what it held when the
+    /// node started again.
+    pub fn new(tuning: Tuning, me: Named, config: Config, now: Instant, held: &Held, out: &mut Out) -> Group {
+        let Held { loaded, log, missing } = held;
         let mut g = Group {
             tuning,
             me,
@@ -225,6 +256,9 @@ impl Group {
             matched: 0,
             told: 0,
             commit: loaded.applied,
+            applied: loaded.applied,
+            listed: missing.iter().cloned().collect(),
+            fetches: BTreeMap::new(),
             lead: None,
             asked: 0,
         };
@@ -260,10 +294,15 @@ impl Group {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        let lead = self.lead.as_ref()?;
+        let asks = self.fetches.values().filter_map(|fetch| match fetch {
+            Fetch::Asked(again) => Some(*again),
+            _ => None,
+        });
+        let Some(lead) = &self.lead else { return asks.min() };
         let waited = |node: &NodeId| !lead.wanted && self.config.spares(node);
         let slow = |node: &NodeId, peer: &Peer| peer.slow.filter(|_| waited(node)).map(|(_, at)| at);
-        lead.peers.iter().flat_map(|(node, peer)| [peer.tell, peer.resend, slow(node, peer)]).flatten().min()
+        let peers = lead.peers.iter().flat_map(|(node, peer)| [peer.tell, peer.resend, slow(node, peer)]).flatten();
+        peers.chain(asks).min()
     }
 
     fn epoch_at(&self, seq: u64) -> Epoch {
@@ -279,8 +318,14 @@ impl Group {
         let busy = |request: RequestId| (request, Err(Error::Busy));
         out.reply.extend(was.reads.into_values().map(busy));
         if self.config.primary != Some(self.me) {
-            return out.reply.extend(was.waiting.into_iter().map(|(entry, _)| busy(entry.request)));
+            out.reply.extend(was.waiting.into_iter().map(|(entry, _)| busy(entry.request)));
+            // What the primary before was asked for, this one is asked for
+            self.fetches.retain(|_, fetch| !matches!(fetch, Fetch::Asked(_)));
+            return self.fetch(now, out);
         }
+        // 3.4: a primary has applied what is committed
+        self.fetches.clear();
+        self.apply(self.commit, out);
         let slow = (self.end > 0).then_some((self.end, now + self.tuning.slow));
         let (holds, sent) = (self.commit, self.commit);
         let peer = Peer { acked: 0, commit: 0, holds, sent, reading: None, tell: None, resend: Some(now), slow };
@@ -289,6 +334,7 @@ impl Group {
             serving: self.commit == self.end,
             peers: peers.map(|node| (*node, peer.clone())).collect(),
             reads: BTreeMap::new(),
+            fetches: BTreeMap::new(),
             wanted: false,
             ..was
         };
@@ -355,11 +401,59 @@ impl Group {
         self.ask(store::Request::Truncate { end }, out);
     }
 
-    /// G5: the entries up to @point are applied.
+    /// G5: the entries up to @point are committed, and the store applies
+    /// them. A replica that waits for pieces holds back: a piece is the
+    /// object as the entries up to some point left it, and the store has no
+    /// use for it once a later entry has passed the object (4.3). So the
+    /// replica applies as far as each piece that has come, has the store
+    /// take it, and applies the rest when it waits for none.
     fn apply(&mut self, point: u64, out: &mut Out) {
-        if point > self.commit {
-            self.commit = point;
-            self.ask(store::Request::Apply { upto: point }, out);
+        self.commit = self.commit.max(point);
+        let came = |(object, fetch): (&ObjectId, &Fetch)| match fetch {
+            Fetch::Came(as_of, _) if *as_of <= self.commit => Some((*as_of, object.clone())),
+            _ => None,
+        };
+        let mut came: Vec<(u64, ObjectId)> = self.fetches.iter().filter_map(came).collect();
+        came.sort();
+        for (as_of, object) in came {
+            self.apply_to(as_of, out);
+            let Some(Fetch::Came(_, content)) = self.fetches.remove(&object) else { unreachable!("a piece that came") };
+            let asked = self.ask(store::Request::Install { name: object.name.clone(), as_of, content }, out);
+            self.fetches.insert(object, Fetch::Installing(asked));
+        }
+        if self.fetches.is_empty() {
+            self.apply_to(self.commit, out);
+        }
+    }
+
+    fn apply_to(&mut self, upto: u64, out: &mut Out) {
+        if upto > self.applied {
+            self.applied = upto;
+            self.ask(store::Request::Apply { upto }, out);
+        }
+    }
+
+    /// The store's word that @object is not whole, or is whole again (4.1).
+    pub fn whole(&mut self, now: Instant, object: ObjectId, whole: bool, out: &mut Out) {
+        if !whole {
+            self.listed.insert(object);
+        } else if self.listed.remove(&object) && !matches!(self.fetches.get(&object), Some(Fetch::Installing(_))) {
+            // An entry made it whole, and there is no use for the piece
+            self.fetches.remove(&object);
+            self.apply(self.commit, out);
+        }
+        self.fetch(now, out);
+    }
+
+    /// 4.3: the primary is asked for what is missing, a few objects at a
+    /// time.
+    fn fetch(&mut self, now: Instant, out: &mut Out) {
+        let Some(primary) = self.config.primary.filter(|primary| *primary != self.me) else { return };
+        let room = self.tuning.pieces.saturating_sub(self.fetches.len());
+        let new = self.listed.iter().filter(|object| !self.fetches.contains_key(*object)).take(room);
+        for object in new.cloned().collect::<Vec<_>>() {
+            out.send.push((primary.node, Body::Fetch { object: object.clone() }));
+            self.fetches.insert(object, Fetch::Asked(now + self.tuning.resend));
         }
     }
 
@@ -435,6 +529,23 @@ impl Group {
                 if let Some(holds) = joins.filter(|holds| (peer.acked..peer.holds).contains(holds)) {
                     (peer.holds, peer.sent, peer.resend) = (holds, holds, Some(now + self.tuning.resend));
                     self.feed(now, lease, from, out);
+                }
+            }
+            Body::Fetch { object } => {
+                // The store has the object as entries that are committed
+                // left it, lease or no lease
+                if known && self.lead.as_ref().is_some_and(|lead| lead.peers.contains_key(&from)) {
+                    let asked = self.ask(store::Request::Fetch { object: object.clone() }, out);
+                    self.lead.as_mut().expect("it leads").fetches.insert(asked, (from, object));
+                }
+            }
+            Body::Piece { object, piece } => {
+                let primary = self.config.primary == Some(Named { node: from, incarnation });
+                let asked = matches!(self.fetches.get(&object), Some(Fetch::Asked(_)));
+                // One that the primary is missing too is asked for again
+                if let Some((as_of, content)) = piece.filter(|_| primary && asked) {
+                    self.fetches.insert(object, Fetch::Came(as_of, content));
+                    self.apply(self.commit, out);
                 }
             }
         }
@@ -644,6 +755,13 @@ impl Group {
 
     /// What the store answers to the request that was asked under @asked.
     pub fn answer(&mut self, now: Instant, lease: Instant, asked: u64, answer: Answer, out: &mut Out) {
+        if let Answer::Installed(_) = answer {
+            // Taken or not, the piece is done with: an object that is still
+            // missing is asked for again
+            self.fetches.retain(|_, fetch| !matches!(fetch, Fetch::Installing(under) if *under == asked));
+            self.apply(self.commit, out);
+            return self.fetch(now, out);
+        }
         let Some(lead) = &mut self.lead else { return };
         if lead.loading == Some(asked) {
             let Answer::Log(log) = answer else { return };
@@ -662,6 +780,10 @@ impl Group {
                 out.send.push((to, Body::Append { prev, prev_epoch, entries, commit: self.commit }));
             }
             return;
+        }
+        if let Some((to, object)) = lead.fetches.remove(&asked) {
+            let Answer::Fetched(found) = answer else { return };
+            return out.send.push((to, Body::Piece { object, piece: found.ok() }));
         }
         let Some(id) = lead.reads.remove(&asked) else { return };
         let done = match answer {
@@ -701,6 +823,15 @@ impl Group {
 
     /// What is due by the clock, and what waited for the lease.
     pub fn tick(&mut self, now: Instant, lease: Instant, out: &mut Out) {
+        // 4.3: a piece that has not come is asked for again
+        let primary = self.config.primary.filter(|primary| *primary != self.me);
+        for (object, fetch) in &mut self.fetches {
+            let Fetch::Asked(again) = fetch else { continue };
+            if *again <= now {
+                *again = now + self.tuning.resend;
+                out.send.extend(primary.map(|primary| (primary.node, Body::Fetch { object: object.clone() })));
+            }
+        }
         let Some(lead) = &self.lead else { return };
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
         let late: Vec<NodeId> =
@@ -730,7 +861,7 @@ mod tests {
     use crate::ids::{GroupId, PoolId};
     use crate::model::Model;
     use crate::msg::Message;
-    use crate::object::{HashKey, Kind, ObjectId};
+    use crate::object::{HashKey, Keys, Kind, NameHash};
     use crate::store::{Event, Request};
 
     const GROUP: GroupId = GroupId { pool: PoolId(0), index: 0 };
@@ -767,8 +898,33 @@ mod tests {
         Body::Append { prev, prev_epoch: Epoch(prev_epoch), entries, commit }
     }
 
+    fn blob(name: &str) -> ObjectId {
+        ObjectId { kind: Kind::Blob, name: bytes(name) }
+    }
+
+    /// An entry of the first epoch that puts @name, with these bytes or
+    /// without any.
+    fn write(number: u64, name: &str, data: Option<&str>) -> (Entry, Option<Bytes>) {
+        (Entry { name: bytes(name), ..entry(1, number).0 }, data.map(bytes))
+    }
+
+    fn fetch(name: &str) -> Body {
+        Body::Fetch { object: blob(name) }
+    }
+
+    /// The blob as a primary has it that has applied its log up to @as_of.
+    fn piece(name: &str, as_of: u64) -> Body {
+        let version = Version { epoch: Epoch(1), seq: as_of };
+        Body::Piece { object: blob(name), piece: Some((as_of, Content::Blob(Some((version, bytes("x")))))) }
+    }
+
     fn tuning() -> Tuning {
-        Tuning { resend: ms(100), idle: ms(10), slow: ms(1000), window: 4, bytes: 1 << 20, queue: 2, chunk: 2 }
+        let (resend, idle, slow) = (ms(100), ms(10), ms(1000));
+        Tuning { resend, idle, slow, window: 4, bytes: 1 << 20, queue: 2, chunk: 2, pieces: 2 }
+    }
+
+    fn held(loaded: Loaded, log: Vec<Entry>) -> Held {
+        Held { loaded, log, missing: Vec::new() }
     }
 
     fn start(node: u32) -> Named {
@@ -820,7 +976,8 @@ mod tests {
             let replica = |node: u32| {
                 let mut store = Model::default();
                 store.request(GROUP, Request::Create { key: HashKey([0; 16]) });
-                let group = Group::new(tuning(), start(node), config(1), now, &NEW, &[], &mut Out::default());
+                let new = held(NEW, Vec::new());
+                let group = Group::new(tuning(), start(node), config(1), now, &new, &mut Out::default());
                 (n(node), Replica { group, store, answers: VecDeque::new() })
             };
             let replicas = (1..=3).map(replica).collect();
@@ -842,16 +999,40 @@ mod tests {
             let mut out = Out::default();
             let replica = self.replicas.get_mut(&n(node)).expect("a replica");
             call(&mut replica.group, self.now, self.lease, &mut out);
-            for (asked, request) in out.ask {
-                replica.answers.push_back((asked, replica.store.request(GROUP, request)));
-            }
             self.sent.extend(out.send.into_iter().map(|(to, body)| (n(node), to, body)));
             self.replies.extend(out.reply);
             self.wants.extend(out.want.into_iter().map(|want| (n(node), want)));
+            for (asked, request) in out.ask {
+                let answer = self.replicas.get_mut(&n(node)).expect("a replica").store.request(GROUP, request);
+                // What the request does to an object the store says before
+                // it answers
+                self.told(node);
+                self.replicas.get_mut(&n(node)).expect("a replica").answers.push_back((asked, answer));
+            }
+        }
+
+        /// @node hears what its store has to tell.
+        fn told(&mut self, node: u32) {
+            for event in self.replicas.get_mut(&n(node)).expect("a replica").store.events() {
+                match event {
+                    Event::Flushed(_, count) => {
+                        self.at(node, |group, now, lease, out| group.flushed(now, lease, count, out));
+                    }
+                    Event::Whole(_, object, whole) => {
+                        self.at(node, |group, now, _, out| group.whole(now, object, whole, out));
+                    }
+                    Event::Persisted(_) => {}
+                }
+            }
         }
 
         fn ask(&mut self, number: u64, op: Op) {
             self.at(1, |group, now, lease, out| group.request(now, lease, rid(number), op, out));
+        }
+
+        /// @to hears this from the primary.
+        fn tell(&mut self, to: u32, body: Body) {
+            self.at(to, |group, now, lease, out| group.step(now, lease, n(1), Incarnation(1), body, out));
         }
 
         /// The next message arrives.
@@ -871,11 +1052,7 @@ mod tests {
         fn flush(&mut self, node: u32) {
             let store = &mut self.replicas.get_mut(&n(node)).expect("a replica").store;
             store.flush(store.asked());
-            for event in store.events() {
-                if let Event::Flushed(_, count) = event {
-                    self.at(node, |group, now, lease, out| group.flushed(now, lease, count, out));
-                }
-            }
+            self.told(node);
         }
 
         /// @node is handed what its store has answered.
@@ -928,6 +1105,26 @@ mod tests {
             let (taken, left) = mem::take(&mut self.sent).into_iter().partition(|(_, node, _)| *node == n(to));
             self.sent = left;
             taken.into_iter().map(|(_, _, body)| body).collect()
+        }
+
+        /// The entries that are on their way to @to.
+        fn appends(&self, to: u32) -> Vec<Body> {
+            let sent = self.sent.iter().filter(|(_, node, body)| *node == n(to) && matches!(body, Body::Append { .. }));
+            sent.map(|(.., body)| body.clone()).collect()
+        }
+
+        /// The objects that @to is asked for, which are taken off their way
+        /// with all else that it is sent.
+        fn asked(&mut self, to: u32) -> Vec<Body> {
+            self.take(to).into_iter().filter(|body| matches!(body, Body::Fetch { .. })).collect()
+        }
+
+        /// What the store of @node lists as missing.
+        fn missing(&mut self, node: u32) -> Vec<ObjectId> {
+            let all = Request::Missing { from: NameHash(0), limit: u32::MAX };
+            let Answer::Missing(mut names, None) = self.store(node, all) else { panic!("not all that is missing") };
+            names.sort();
+            names
         }
     }
 
@@ -1044,8 +1241,8 @@ mod tests {
     fn two_logs_join_at_the_last_entry_that_is_of_one_epoch_in_both() {
         let epochs = [1, 1, 2, 2, 4, 4];
         let log: Vec<Entry> = epochs.iter().zip(1..).map(|(epoch, number)| entry(*epoch, number).0).collect();
-        let (loaded, now) = (Loaded { end: 6, ..NEW }, Instant::from_nanos(0));
-        let group = Group::new(tuning(), start(2), config(4), now, &loaded, &log, &mut Out::default());
+        let (held, now) = (held(Loaded { end: 6, ..NEW }, log), Instant::from_nanos(0));
+        let group = Group::new(tuning(), start(2), config(4), now, &held, &mut Out::default());
         let joins = |end: u64, epochs: &[(u64, u64)]| group.joins(end, &runs(epochs));
         // I2: the same log, one that ends before, and one that goes on
         assert_eq!(joins(6, &[(0, 0), (1, 1), (3, 2), (5, 4)]), Some(6));
@@ -1391,19 +1588,20 @@ mod tests {
     fn a_learner_that_lacks_what_is_committed_is_sent_it_from_where_its_log_joins() {
         let mut b = behind();
         // It is taken to hold what is committed, as a member in sync does
-        assert_eq!(b.sent.back(), Some(&(n(1), n(3), append(4, 2, vec![], 4))));
+        assert_eq!(b.appends(3), [append(4, 2, vec![], 4)]);
         b.run();
         b.hand(1);
         // 4.3: a few entries at a time, and without the bytes of their
         // writes, which the primary's store has applied
-        assert_eq!(b.sent, [(n(1), n(3), append(1, 1, vec![bare(2), bare(3)], 4))]);
+        assert_eq!(b.appends(3), [append(1, 1, vec![bare(2), bare(3)], 4)]);
         // The next when it has made those durable
         b.run();
-        assert_eq!(b.replicas[&n(1)].answers.len(), 0);
+        b.hand(1);
+        assert_eq!(b.appends(3), []);
         b.flush(3);
         b.run();
         b.hand(1);
-        assert_eq!(b.sent, [(n(1), n(3), append(3, 2, vec![bare(4)], 4))]);
+        assert_eq!(b.appends(3), [append(3, 2, vec![bare(4)], 4)]);
         b.run();
         b.flush(3);
         b.run();
@@ -1465,6 +1663,126 @@ mod tests {
         let ack = Body::Ack { end: 3, commit: 0 };
         b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), ack, out));
         assert_eq!(says(&mut b, 1, 1), 0);
+    }
+
+    #[test]
+    fn a_replica_asks_the_primary_for_what_its_entries_leave_missing() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "b", None), write(3, "c", None)], 3));
+        // 4.3: a few objects at a time,
+        assert_eq!(b.asked(1), [fetch("a"), fetch("b")]);
+        // and the next when the store has taken one
+        b.tell(3, piece("a", 3));
+        assert_eq!((b.asked(1), b.missing(3)), (vec![], vec![blob("b"), blob("c")]));
+        b.hand(3);
+        assert_eq!(b.asked(1), [fetch("c")]);
+    }
+
+    #[test]
+    fn a_primary_answers_with_the_object_as_its_store_has_it() {
+        let mut b = Bench::new();
+        b.committed(1);
+        let asks = |b: &mut Bench, of: u32, from: u32, incarnation: u64, name: &str| {
+            let (from, start) = (n(from), Incarnation(incarnation));
+            b.at(of, |group, now, lease, out| group.step(now, lease, from, start, fetch(name), out));
+            b.hand(of);
+            b.take(from.0)
+        };
+        // 4.3: and how far that has applied the log; or that there is no
+        // such object
+        assert_eq!(asks(&mut b, 1, 3, 1, "a"), [piece("a", 1)]);
+        let none = Body::Piece { object: blob("none"), piece: Some((1, Content::Blob(None))) };
+        assert_eq!(asks(&mut b, 1, 3, 1, "none"), [none]);
+        // Not another start of the node, a node that holds no replica, or
+        // a replica that is not the primary
+        let deaf = [asks(&mut b, 1, 3, 2, "a"), asks(&mut b, 1, 4, 1, "a"), asks(&mut b, 2, 3, 1, "a")];
+        assert_eq!(deaf, [vec![], vec![], vec![]]);
+        // What entries that are committed left is that without a lease too
+        b.lease = b.now;
+        assert_eq!(asks(&mut b, 1, 3, 1, "a"), [piece("a", 1)]);
+        // An object that is missing here as well
+        b.store(1, Request::Differs { object: blob("a") });
+        assert_eq!(asks(&mut b, 1, 3, 1, "a"), [Body::Piece { object: blob("a"), piece: None }]);
+    }
+
+    #[test]
+    fn a_replica_that_waits_for_a_piece_applies_no_further_than_the_piece_needs() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        // G5: the store takes a piece when the log here is applied as far as
+        // it was there,
+        b.tell(3, piece("a", 3));
+        let more = (2..=4).map(|number| write(number, "b", Some("x"))).collect();
+        b.tell(3, append(1, 1, more, 2));
+        assert_eq!((b.group(3).commit(), b.log(3).1, b.missing(3)), (2, 1, vec![blob("a")]));
+        // 4.3: and not when it is applied further, so that is not done
+        b.tell(3, append(4, 1, vec![], 4));
+        assert_eq!((b.group(3).commit(), b.log(3).1, b.missing(3)), (4, 3, vec![]));
+        // With no piece to wait for, what is committed is applied
+        b.hand(3);
+        assert_eq!(b.log(3).1, 4);
+    }
+
+    #[test]
+    fn a_piece_that_the_store_does_not_take_is_asked_for_again() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "b", None), write(3, "a", None)], 3));
+        assert_eq!(b.asked(1), [fetch("a"), fetch("b")]);
+        // 4.3: one that passed another on its way, which took the log here
+        // beyond an entry that the piece does not have
+        b.tell(3, piece("a", 1));
+        b.hand(3);
+        assert_eq!((b.asked(1), b.missing(3)), (vec![fetch("a")], vec![blob("a"), blob("b")]));
+    }
+
+    #[test]
+    fn a_piece_that_does_not_come_is_asked_for_again() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        assert_eq!((b.asked(1), b.group(3).deadline()), (vec![fetch("a")], Some(b.now + ms(100))));
+        // 4.3: when the primary has been silent for a while, or is missing
+        // the object too,
+        b.pass(ms(99));
+        assert_eq!(b.asked(1), []);
+        b.pass(ms(1));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        b.tell(3, Body::Piece { object: blob("a"), piece: None });
+        b.pass(ms(100));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        // and at once of the primary of another epoch
+        b.at(3, |group, now, _, out| group.configure(now, Config { primary: Some(start(2)), ..config(2) }, out));
+        assert_eq!(b.asked(2), [fetch("a")]);
+        // With no primary there is nobody to ask
+        b.at(3, |group, now, _, out| group.configure(now, Config { primary: None, ..config(3) }, out));
+        b.pass(ms(100));
+        assert_eq!((b.asked(1), b.asked(2), b.group(3).deadline()), (vec![], vec![], None));
+    }
+
+    #[test]
+    fn an_object_that_an_entry_makes_whole_is_not_waited_for() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "b", None), write(3, "a", Some("x"))], 2));
+        b.tell(3, append(3, 1, vec![], 3));
+        assert_eq!((b.asked(1), b.log(3).1), (vec![fetch("a"), fetch("b")], 2));
+        // The piece of the one takes the log to the entry that puts the
+        // other
+        b.tell(3, piece("b", 3));
+        b.hand(3);
+        assert_eq!((b.missing(3), b.group(3).deadline()), (vec![], None));
+        // ... whose piece, if it comes, is of no use
+        b.tell(3, piece("a", 3));
+        assert_eq!(b.replicas[&n(3)].answers.len(), 0);
+    }
+
+    #[test]
+    fn a_replica_that_becomes_primary_waits_for_no_piece() {
+        let mut b = Bench::new();
+        b.tell(2, append(0, 0, vec![write(1, "a", None), write(2, "b", Some("x"))], 1));
+        b.tell(2, append(2, 1, vec![], 2));
+        assert_eq!((b.group(2).commit(), b.log(2).1), (2, 1));
+        // 3.4: what a primary reads has every entry that is committed
+        b.at(2, |group, now, _, out| group.configure(now, Config { primary: Some(start(2)), ..config(2) }, out));
+        assert_eq!(b.log(2).1, 2);
     }
 
     #[test]
@@ -1701,8 +2019,8 @@ mod tests {
         let Answer::Loaded(loaded) = replica.store.request(GROUP, Request::Load) else { panic!("not loaded") };
         let read = Request::ReadLog { after: loaded.base, upto: loaded.end, payloads: false };
         let Answer::Log(log) = replica.store.request(GROUP, read) else { panic!("no log") };
-        let log: Vec<Entry> = log.into_iter().map(|(entry, _)| entry).collect();
-        replica.group = Group::new(tuning(), start(2), config(1), b.now, &loaded, &log, &mut Out::default());
+        let held = held(loaded, log.into_iter().map(|(entry, _)| entry).collect());
+        replica.group = Group::new(tuning(), start(2), config(1), b.now, &held, &mut Out::default());
         let g = b.group(2);
         assert_eq!((g.end(), g.durable(), g.commit(), g.matched), (2, 2, 1, 0));
         assert_eq!(g.requests, BTreeMap::from([(rid(1), 1), (rid(2), 2)]));
@@ -1781,11 +2099,10 @@ mod tests {
 
     #[test]
     fn a_primary_alone_in_the_in_sync_set_commits_what_its_store_holds() {
-        let loaded = Loaded { end: 2, applied: 1, ..NEW };
-        let log = [entry(1, 1).0, entry(1, 2).0];
+        let held = held(Loaded { end: 2, applied: 1, ..NEW }, vec![entry(1, 1).0, entry(1, 2).0]);
         let (now, mut out) = (Instant::from_nanos(1), Out::default());
         let lease = now + ms(1000);
-        let mut g = Group::new(tuning(), start(1), alone(2, 1), now, &loaded, &log, &mut out);
+        let mut g = Group::new(tuning(), start(1), alone(2, 1), now, &held, &mut out);
         assert_eq!(out.ask, [(1, Request::ReadLog { after: 1, upto: 2, payloads: true })]);
         g.tick(now, lease, &mut out);
         assert_eq!((g.commit(), g.leads(now, lease)), (1, false));
@@ -2063,10 +2380,17 @@ mod tests {
 
     #[test]
     fn a_message_is_what_it_was_when_it_has_crossed_the_wire() {
+        let version = Version { epoch: Epoch(2), seq: 3 };
+        let keys = Keys::from([(bytes("k"), (version, bytes("v")))]);
         let bodies = [
             append(3, 2, vec![entry(2, 1), (entry(2, 2).0, None)], 1),
             Body::Ack { end: 3, commit: 2 },
             Body::Position { end: 3, runs: runs(&[(0, 0), (2, 2)]) },
+            fetch("a"),
+            piece("a", 3),
+            Body::Piece { object: blob("a"), piece: None },
+            Body::Piece { object: blob("a"), piece: Some((3, Content::Blob(None))) },
+            Body::Piece { object: blob("a"), piece: Some((3, Content::Map(Some((version, keys))))) },
         ];
         for body in bodies {
             let message = Message::Group { group: GROUP, epoch: Epoch(2), incarnation: Incarnation(3), body };
