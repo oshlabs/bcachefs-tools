@@ -253,6 +253,14 @@ What the store adds:
 Repair writes the fetched bytes like any other write, staged and then
 applied, and the transaction that applies them clears the mark.
 
+The model store has the rule and no more. It has disks; the bytes of a
+blob are on as many of them as its group keeps local copies; and a blob
+whose last disk dies, or that meets a media error with no good copy, is
+missing as of what the replica had applied. What a dead disk leaves short
+of a copy is copied again at once. Maps, headers and the log are on no
+disk of the model: they are metadata, and a store that loses its metadata
+is a node that is gone.
+
 ## What the generic code has to learn
 
 A third data btree mostly works: device removal, gc of bucket generations,
@@ -480,10 +488,11 @@ The contract:
    it, never between two entries or inside one.
 3. **Durability.** The store reports in order how many of the appends, tail
    drops and restarts that a replica asked for since the node started are
-   durable. An install and a move of the cursor are answered when they are
-   durable, and so is an apply that leaves an object missing or makes one
-   whole: a replica says that it is whole, or done with its backfill, only
-   of what a crash cannot take back. A drop is answered when it is durable,
+   durable. An install, a move of the cursor and a change of the local
+   copies are answered when they are durable, and so is an apply that
+   leaves an object missing or makes one whole: a replica says that it is
+   whole, or done with its backfill, or that it keeps more copies, only of
+   what a crash cannot take back. A drop is answered when it is durable,
    and the store reports nothing of the replica after that: one that is
    made again in its place counts from nothing. Nothing waits for another
    apply, or for a trim, to be durable.
@@ -504,9 +513,11 @@ The contract:
    one (4.3, G12). What a backfill has not reached is not listed: an
    object there that a scan finds to differ is noted first, and is then
    missing as of what the replica has applied. Where a log starts again,
-   what was listed before is missing as of the point where it starts. So
-   what a replica holds whole is at every moment the object as the entries
-   it has applied leave it (I8).
+   what was listed before is missing as of the point where it starts. What
+   damage takes is missing as of what the replica has applied then, and is
+   recorded after all that was asked before. So what a replica holds whole
+   is at every moment the object as the entries it has applied leave it
+   (I8).
 6. **Completeness.** The store says when an object stops or starts being
    whole, whatever the cause: damage, an entry applied, a note, an install.
    It says so in the order of the changes, and of what a change does before
@@ -573,3 +584,10 @@ Not run: a raw device, a real disk pulled, erasure-coded object data.
   allocator; and who sets a device read-write again.
 - A checksum of an object's data in its header. It would say which of two
   objects that claim one space is right.
+- A staged payload that a disk takes before its entry is applied. The
+  replica that applies the entry is left with its object missing, which is
+  the rule above. A primary that has to send the entry to a member cannot,
+  and committing without that member would commit a write that nobody
+  holds: it has to let the group go to a member that lacks the entry, which
+  leads without it. The cores stage nothing yet, and the model keeps every
+  payload with the log.
