@@ -53,15 +53,15 @@ in the tree that is worked in.
 |---|---|
 | authority.json | 76 |
 | client.json | 12 |
-| group.json | 61 |
-| map.json | 61 |
+| group.json | 67 |
+| map.json | 63 |
 | model.json | 36 |
 | node.json | 21 |
 | placement.json | 30 |
 | raft.json | 23 |
 | voters.json | 19 |
 
-As of 2026-12-23. The unit tests catch every rule, and that is kept: a
+As of 2026-12-24. The unit tests catch every rule, and that is kept: a
 rule comes with a test that catches it. What a simulator notices is not
 kept, since it measures the simulator rather than sets a bar: of 236
 rules that the simulators were run against before the tables were cut,
@@ -72,15 +72,18 @@ say where the votes and the copies are to be, notice some more.
 
 The tables of the group, the client, the node and the store in memory
 are run against the simulator of the cluster: its random runs over five
-thousand seeds, and then those and its two scenarios over two hundred.
-It noticed 31 rules of the group, 6 of the client, 15 of the node and 6
-of the store. Of the 42 of the first three that it did not notice, half
-only cost time or messages. Others stand behind a second rule: a read
-passes the lease when it is taken and when it is answered, and the
-simulator notices a stale read only with both checks taken out. It
-brings no learner up to date yet, so it sees no rule for one; and it
-holds what its stores answer against a store of the same code, so of
-their rules it sees those of flush and crash.
+thousand seeds, and then those and its three scenarios over two hundred.
+It noticed 35 rules of the group, 6 of the client, 16 of the node and 6
+of the store. Of the 43 of the first three that it did not notice,
+nearly half only cost time or messages. Others stand behind a second
+rule: a read passes the lease when it is taken and when it is answered,
+and the simulator notices a stale read only with both checks taken out.
+No run has a group with fewer members in sync than its pool asks for,
+since no member is taken out of one that needs it, so what such a group
+may not do is left to the unit tests. The simulator brings no learner
+up to date yet, so it sees no rule for one; and it holds what its
+stores answer against a store of the same code, so of their rules it
+sees those of flush and crash.
 
 ## What is left to the tool
 

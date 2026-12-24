@@ -167,8 +167,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        if self.below_minimum() {\n            return;\n        }\n        let Group { config, lead, .. } = self;",
-          "        let Group { config, lead, .. } = self;"
+          "        let members = config.replicas.keys().filter(|node| config.in_sync(node)).count();\n        if members < config.min as usize || lead.loading.is_some() {\n",
+          "        if lead.loading.is_some() {\n"
         ]
       ]
     },
@@ -177,8 +177,28 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        if self.below_minimum() {\n            out.reply.push((id, Err(Error::BelowMinimum)));",
-          "        if false {\n            out.reply.push((id, Err(Error::BelowMinimum)));"
+          "        if self.config.up().count() < self.config.min as usize {\n",
+          "        if false {\n"
+        ]
+      ]
+    },
+    {
+      "name": "a write is taken that too few members are up to commit",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if self.config.up().count() < self.config.min as usize {\n",
+          "        if self.config.replicas.keys().filter(|node| self.config.in_sync(node)).count() < self.config.min as usize {\n"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waited is written while too few members are up",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "lead.serving && enough && fits(lead)",
+          "lead.serving && fits(lead)"
         ]
       ]
     },
@@ -407,8 +427,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        self.lead.as_ref().is_some_and(|lead| lead.serving && fits(lead))",
-          "        self.lead.as_ref().is_some_and(fits)"
+          "        self.lead.as_ref().is_some_and(|lead| lead.serving && enough && fits(lead))",
+          "        self.lead.as_ref().is_some_and(|lead| enough && fits(lead))"
         ]
       ]
     },
@@ -471,8 +491,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "config.in_sync(node) && (config.down.contains(node) || late(peer));",
-          "config.in_sync(node) && late(peer);"
+          "config.spares(node) && (config.down.contains(node) || late(peer));",
+          "config.spares(node) && late(peer);"
         ]
       ]
     },
@@ -481,8 +501,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "config.in_sync(node) && (config.down.contains(node) || late(peer));",
-          "config.in_sync(node) && config.down.contains(node);"
+          "config.spares(node) && (config.down.contains(node) || late(peer));",
+          "config.spares(node) && config.down.contains(node);"
         ]
       ]
     },
@@ -491,8 +511,48 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "config.in_sync(node) && (config.down.contains(node) || late(peer));",
-          "config.down.contains(node) || late(peer);"
+          "        self.in_sync(node) && self.up().filter(|other| *other != node).count() >= self.min as usize\n",
+          "        self.up().filter(|other| *other != node).count() >= self.min as usize\n"
+        ]
+      ]
+    },
+    {
+      "name": "a member is to go that the group does not commit without",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "config.spares(node) && (config.down.contains(node) || late(peer));",
+          "config.in_sync(node) && (config.down.contains(node) || late(peer));"
+        ]
+      ]
+    },
+    {
+      "name": "a member that is down counts for a group that is to commit without another",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.in_sync(node) && self.up().filter(|other| *other != node).count() >= self.min as usize\n",
+          "        self.in_sync(node)\n            && self.replicas.keys().filter(|other| self.in_sync(other) && *other != node).count() >= self.min as usize\n"
+        ]
+      ]
+    },
+    {
+      "name": "the member that is to go counts for the group that commits without it",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.in_sync(node) && self.up().filter(|other| *other != node).count() >= self.min as usize\n",
+          "        self.in_sync(node) && self.up().count() >= self.min as usize\n"
+        ]
+      ]
+    },
+    {
+      "name": "a primary wakes for a slow member that is to stay",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "let waited = |node: &NodeId| !lead.wanted && self.config.spares(node);",
+          "let waited = |node: &NodeId| !lead.wanted && self.config.in_sync(node);"
         ]
       ]
     },

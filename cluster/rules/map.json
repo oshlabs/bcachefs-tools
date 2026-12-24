@@ -213,12 +213,32 @@
       ]
     },
     {
-      "name": "the last member is shrunk away",
+      "name": "a member is taken out of a group that does not commit without it",
       "file": "cluster/core/map.rs",
       "edits": [
         [
-          "                if g.in_sync().count() == 1 {\n                    return Err(Refused::LastMember);\n                }\n                g.replicas.insert(*node, Replica { role: Role::Learner",
-          "                g.replicas.insert(*node, Replica { role: Role::Learner"
+          "                let stays = |n: &NodeId| n != node && self.nodes.get(n).is_some_and(|n| n.up);\n                if g.in_sync().filter(stays).count() < self.pools[&group.pool].policy.min as usize {\n                    return Err(Refused::BelowMinimum);\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a member that is down counts for the group that commits without another",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let stays = |n: &NodeId| n != node && self.nodes.get(n).is_some_and(|n| n.up);\n",
+          "                let stays = |n: &NodeId| n != node;\n"
+        ]
+      ]
+    },
+    {
+      "name": "the member that is taken out counts for the group that commits without it",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let stays = |n: &NodeId| n != node && self.nodes.get(n).is_some_and(|n| n.up);\n",
+          "                let stays = |n: &NodeId| self.nodes.get(n).is_some_and(|n| n.up);\n"
         ]
       ]
     },
