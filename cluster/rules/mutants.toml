@@ -46,4 +46,8 @@ exclude_re = [
     # The disks that a blob is put on beside those that it is on are
     # others: or and xor add them alike.
     'replace \| with \^ in spread',
+
+    # No entry deletes a map and sets a key of it: what changed a key is
+    # never the entry that deleted its map.
+    'replace > with >= in Group::finds',
 ]

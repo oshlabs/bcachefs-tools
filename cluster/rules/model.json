@@ -63,6 +63,16 @@
       ]
     },
     {
+      "name": "a write to a blob that is being filled does not give it its version",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                    data[at..end].copy_from_slice(&bytes.0[..end - at]);\n                    *held = version;",
+          "                    data[at..end].copy_from_slice(&bytes.0[..end - at]);\n                    let _ = (held, version);"
+        ]
+      ]
+    },
+    {
       "name": "a batch leaves a map whole that was not",
       "file": "cluster/core/model.rs",
       "edits": [
@@ -227,8 +237,8 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "            (Content::Blob(Some((version, bytes))), _) if first => {",
-          "            (Content::Blob(Some((version, bytes))), _) if first && !self.held.contains_key(&name) => {"
+          "            Content::Blob(Some((version, bytes))) if first => {",
+          "            Content::Blob(Some((version, bytes))) if first && !self.held.contains_key(&name) => {"
         ]
       ]
     },
@@ -237,48 +247,28 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "                data.extend(bytes.0);\n                *held = version;",
-          "                *data = bytes.0;\n                *held = version;"
+          "                data.extend(bytes.0);",
+          "                *data = bytes.0;"
         ]
       ]
     },
     {
-      "name": "a later piece does not give its blob its version",
+      "name": "the first piece of a map is added to what the replica held",
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "                data.extend(bytes.0);\n                *held = version;",
-          "                data.extend(bytes.0);\n                let _ = (held, version);"
+          "            Content::Map(Some((version, keys))) if first => {\n                self.held.insert(name.clone(), (version, Data::Map(keys)));\n            }",
+          "            Content::Map(Some((version, keys))) if first && !self.held.contains_key(&name) => {\n                self.held.insert(name.clone(), (version, Data::Map(keys)));\n            }"
         ]
       ]
     },
     {
-      "name": "a piece of a map leaves the keys that the map held from there on",
+      "name": "a later piece of a map takes the place of what was filled",
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "                held.retain(|key, _| *key < from);\n",
-          ""
-        ]
-      ]
-    },
-    {
-      "name": "a piece of a map takes away the keys before it",
-      "file": "cluster/core/model.rs",
-      "edits": [
-        [
-          "held.retain(|key, _| *key < from);",
-          "held.clear();"
-        ]
-      ]
-    },
-    {
-      "name": "a piece does not give its map its version",
-      "file": "cluster/core/model.rs",
-      "edits": [
-        [
-          "                held.extend(keys);\n                map.0 = version;",
-          "                held.extend(keys);"
+          "                map.extend(keys);",
+          "                *map = keys;"
         ]
       ]
     },
