@@ -31,6 +31,15 @@ map and gives it the next epoch. The implementation is our own and small:
 leader election with pre-vote, log replication, snapshots (the whole map),
 membership changes one server at a time, and non-voting followers.
 
+The leader sends an entry to a member once. While entries are on their
+way to a member it is sent no others: what is proposed meanwhile goes
+together when it has answered. The commit point is sent as it moves, and
+so is every round (2.3), in appends without entries that begin after
+those on their way. A member that does not hold what an append begins
+after says how far its log goes, and is sent the entries from there
+again. So a member that is slow or away is sent one append a round, and
+no answer sets off more than one append to a member.
+
 A store node keeps its Raft state in its instance, in the cluster
 personality's state btree. A witness keeps it in a file.
 

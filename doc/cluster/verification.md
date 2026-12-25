@@ -83,8 +83,10 @@ seed that fails.
   the faults end the cluster has to settle and to answer whoever asks, and
   once more after fewer than half of the voters have gone for good. So it
   is shown safe throughout and live at its quiet ends, not among the
-  faults. Raft and the authority have each passed a million seeds, as
-  release builds with debug assertions on.
+  faults. A leader of Raft is held to send an entry to a member once, and
+  again only when the member has said that it does not hold what it was
+  sent (protocol.md, 2.1). Raft and the authority have each passed a
+  million seeds, as release builds with debug assertions on.
   Where the group cores would be, this simulator stands in for
   them: a store raises its copies as its target has them, and a primary
   promotes the learners that it would have filled and lets go of a group
