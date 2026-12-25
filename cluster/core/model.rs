@@ -224,10 +224,11 @@ impl Group {
             // changes. A later piece has the rest as this entry leaves it
             (Action::Write { at }, Some(bytes)) => {
                 let filled = self.missing.get(&name).is_some_and(|lack| lack.fill.is_some());
-                if let Some((_, Data::Blob(Bytes(data), _))) = self.held.get_mut(&name).filter(|_| filled) {
+                if let Some((held, Data::Blob(Bytes(data), _))) = self.held.get_mut(&name).filter(|_| filled) {
                     let within = |at: usize| at.min(data.len());
                     let (at, end) = (within(at as usize), within(at as usize + bytes.0.len()));
                     data[at..end].copy_from_slice(&bytes.0[..end - at]);
+                    *held = version;
                 }
                 self.passed(id, name, seq, events);
             }
@@ -278,31 +279,35 @@ impl Group {
             Content::Map(map) => map.as_ref().map(|(version, _)| *version),
         };
         assert!(version.is_none_or(|version| version.seq <= as_of), "{:?} as of {as_of} is at {version:?}", name.1);
-        match (piece.content, piece.from) {
-            (Content::Blob(None) | Content::Map(None), _) => {
+        // What is filled is the object as the entries leave it that the
+        // replica has applied, and a piece that it takes is of the same
+        let held = self.held.get(&name).map(|(version, _)| *version);
+        assert!(first || held == version, "{:?} is filled at {held:?}, and a piece of it is at {version:?}", name.1);
+        match piece.content {
+            Content::Blob(None) | Content::Map(None) => {
                 self.held.remove(&name);
             }
-            (Content::Blob(Some((version, bytes))), _) if first => {
+            Content::Blob(Some((version, bytes))) if first => {
                 let on = spread(0, disks, self.copies, name.0);
                 self.held.insert(name.clone(), (version, Data::Blob(bytes, on)));
             }
-            (Content::Blob(Some((version, bytes))), _) => {
-                let Some((held, Data::Blob(Bytes(data), _))) = self.held.get_mut(&name) else {
+            Content::Blob(Some((_, bytes))) => {
+                let Some((_, Data::Blob(Bytes(data), _))) = self.held.get_mut(&name) else {
                     unreachable!("a blob that is filled")
                 };
                 data.extend(bytes.0);
-                *held = version;
             }
-            // From where the piece begins on, the map has the keys of the
-            // piece and no others: what it held there, a later piece has
-            (Content::Map(Some((version, keys))), Place::Key(from)) => {
-                let map = self.held.entry(name.clone()).or_insert((version, Data::Map(Keys::new())));
-                let Data::Map(held) = &mut map.1 else { unreachable!("a map") };
-                held.retain(|key, _| *key < from);
-                held.extend(keys);
-                map.0 = version;
+            Content::Map(Some((version, keys))) if first => {
+                self.held.insert(name.clone(), (version, Data::Map(keys)));
             }
-            (Content::Map(Some(_)), Place::Byte(_)) => unreachable!("a piece of a map from a key"),
+            // The keys that the map holds from here on, batches have set
+            // since its first piece: this one is as of them, and has them
+            Content::Map(Some((_, keys))) => {
+                let Some((_, Data::Map(map))) = self.held.get_mut(&name) else {
+                    unreachable!("a map that is filled")
+                };
+                map.extend(keys);
+            }
         }
         match piece.next {
             Some(next) => self.missing.get_mut(&name).expect("it is listed").fill = Some(next),
@@ -1301,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn a_piece_of_a_map_takes_the_place_of_the_keys_from_where_it_begins() {
+    fn with_its_first_piece_a_map_has_the_keys_of_the_piece_and_no_others() {
         let mut b = Bench::new();
         let old = [("a", Some("old")), ("c", Some("old")), ("e", Some("old")), ("g", Some("old"))];
         b.run("m", Action::Batch, Some(batch(&old)));
@@ -1798,12 +1803,18 @@ mod tests {
             9 => Request::Differs { object: written(r, 1).0.object() },
             10 | 11 => {
                 let (as_of, object) = (r.range(group.base, group.applied), written(r, 1).0.object());
-                let version = Version { epoch: Epoch(1), seq: r.range(0, as_of) };
                 let nine = Bytes(vec![9]);
-                // Where the replica has the object filled, or from the start
-                let fill = group.missing.get(&group.name(object.clone())).and_then(|lack| lack.fill.clone());
-                let from = fill.filter(|_| r.chance(1, 2)).unwrap_or(Place::start(object.kind));
-                let (none, last) = (r.chance(1, 4), r.chance(1, 2));
+                // Where the replica has the object filled, at the version
+                // that it has there, or from the start, at a version that
+                // the object may have had when the log last passed it
+                let name = group.name(object.clone());
+                let lack = group.missing.get(&name);
+                let seq = r.range(0, lack.map_or(as_of, |lack| lack.x.min(as_of)));
+                let fill = lack.and_then(|lack| lack.fill.clone());
+                let fill = fill.filter(|_| r.chance(1, 2)).map(|fill| (fill, group.held[&name].0));
+                let first = (Place::start(object.kind), Version { epoch: Epoch(1), seq });
+                let (none, last) = (fill.is_none() && r.chance(1, 4), r.chance(1, 2));
+                let (from, version) = fill.unwrap_or(first);
                 let (content, next) = match &from {
                     Place::Byte(_) if none => (Content::Blob(None), None),
                     Place::Key(_) if none => (Content::Map(None), None),
