@@ -42,4 +42,8 @@ exclude_re = [
     # A replica that waits for room would be asked when there is none: it
     # takes none, at a cost.
     'replace < with <= in Node::share',
+
+    # The disks that a blob is put on beside those that it is on are
+    # others: or and xor add them alike.
+    'replace \| with \^ in spread',
 ]
