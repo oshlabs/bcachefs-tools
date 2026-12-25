@@ -60,7 +60,7 @@ use bcachefs_cluster_core::object::{self, Action, Expect, HashKey, Limits, NameH
 use bcachefs_cluster_core::placement;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::record::{Persist, RecordOp};
-use bcachefs_cluster_core::store::{Answer, Content, Entry, Event, Request};
+use bcachefs_cluster_core::store::{Answer, Content, Entry, Event, Place, Request};
 use bcachefs_cluster_core::time::{Duration, Instant};
 use bcachefs_cluster_core::wire::Bytes;
 
@@ -70,6 +70,9 @@ use crate::{Delay, Machine, Records, World, MS, SEC};
 
 /// The most bytes that a node takes in one write.
 const PAYLOAD: u64 = 32;
+/// The most bytes of an object that a replica gives another at a time: fewer
+/// than most objects have, so that they come in pieces.
+const PIECE: u32 = 12;
 /// How long a store takes to answer, and to make durable what it was asked
 /// for.
 const ANSWER: Delay = Delay { from: MS / 50, to: MS / 2, slow: 50 };
@@ -101,8 +104,8 @@ fn config(tries: u32) -> node::Config {
     // worst rates of the clocks
     let fast = 1_000_000 + settings().rho as u64;
     let (kept, repeat) = (4, ms(2 * 100 * tries as u64).scale_up(fast, 2_000_000 - fast));
-    let (queue, chunk, pieces, names) = (4, 3, 2, 2);
-    let group = Tuning { resend, idle, slow: SLOW, window, bytes, queue, chunk, pieces, kept, repeat, names };
+    let (queue, chunk, pieces, piece, names) = (4, 3, 2, PIECE, 2);
+    let group = Tuning { resend, idle, slow: SLOW, window, bytes, queue, chunk, pieces, piece, kept, repeat, names };
     node::Config { authority, group, limits: limits(), fetches: FETCHES }
 }
 
@@ -499,12 +502,17 @@ fn store(w: &World<Party>, id: NodeId) -> &Model {
     }
 }
 
+/// All of @object in one piece.
+fn all(object: &ObjectId) -> Request {
+    Request::Fetch { object: object.clone(), from: Place::start(object.kind), limit: u32::MAX }
+}
+
 /// Every object that a replica holds, as it would give it to another.
 fn objects(store: &Model, group: GroupId) -> Vec<(ObjectId, Answer)> {
-    let all = Request::Scan { from: NameHash(0), limit: u32::MAX };
-    let Answer::Scan { objects, next: None, .. } = store.read(group, all) else { panic!("a scan of everything") };
+    let names = Request::Scan { from: NameHash(0), limit: u32::MAX };
+    let Answer::Scan { objects, next: None, .. } = store.read(group, names) else { panic!("a scan of everything") };
     let fetch = |(object, _): (ObjectId, _)| {
-        let fetched = store.read(group, Request::Fetch { object: object.clone() });
+        let fetched = store.read(group, all(&object));
         (object, fetched)
     };
     objects.into_iter().map(fetch).collect()
@@ -794,9 +802,9 @@ impl Checker {
             }
             history::apply(asked, &mut made.store, group, seq, &entry);
             let object = entry.object();
-            let fetched = made.store.read(group, Request::Fetch { object: object.clone() });
-            let Answer::Fetched(Ok((_, content))) = fetched else { panic!("{object:?} is {fetched:?}") };
-            made.was.entry(object).or_default().push((seq, content));
+            let fetched = made.store.read(group, all(&object));
+            let Answer::Fetched(Ok((_, piece))) = fetched else { panic!("{object:?} is {fetched:?}") };
+            made.was.entry(object).or_default().push((seq, piece.content));
             log.push((entry, self.events));
         }
     }
@@ -898,7 +906,7 @@ impl Checker {
             }
         }
         let whole = |(object, fetched): &(ObjectId, Answer)| match fetched {
-            Answer::Fetched(Ok((_, content))) => Some((object.clone(), content.clone())),
+            Answer::Fetched(Ok((_, piece))) => Some((object.clone(), piece.content.clone())),
             _ => None,
         };
         let holds: BTreeMap<ObjectId, Content> = objects(&host.store, group).iter().filter_map(whole).collect();

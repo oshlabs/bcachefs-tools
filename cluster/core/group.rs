@@ -26,7 +26,7 @@ use core::mem;
 use crate::ids::{Epoch, Incarnation, NodeId};
 use crate::map::{Named, Role};
 use crate::object::{Action, Batch, Done, Error, Expect, HashKey, Kind, NameHash, ObjectId, Op, RequestId, Version};
-use crate::store::{self, Answer, Content, Entry, Loaded, Missing, Payload};
+use crate::store::{self, Answer, Entry, Loaded, Missing, Payload, Piece, Place};
 use crate::time::{Duration, Instant};
 use crate::wire::{self, Bytes};
 use crate::wire_sum;
@@ -45,12 +45,13 @@ pub enum Body {
     /// log ends, as far as it is durable, and where each run of entries of
     /// one epoch begins in it. The first is the entry that it begins after.
     Position { end: u64, runs: BTreeMap<u64, Epoch> },
-    /// A replica asks another for an object that it is missing (4.3),
-    Fetch { object: ObjectId },
+    /// A replica asks another for the piece of an object that it is missing
+    /// which begins at @from (4.3),
+    Fetch { object: ObjectId, from: Place },
     /// and that one answers with how far its store had applied the log, and
-    /// with the object as it has it; with the first alone if the object is
+    /// with the piece as it has it; with the first alone if the object is
     /// missing there too.
-    Piece { object: ObjectId, piece: Result<(u64, Content), u64> },
+    Piece { object: ObjectId, piece: Result<(u64, Piece), u64> },
     /// A backfill (4.4): the primary's log begins after @base, an entry of
     /// @epoch, and the learner's is to begin there too.
     Offer { base: u64, epoch: Epoch },
@@ -66,7 +67,7 @@ wire_sum!(Body {
     Append   = 1 { prev, prev_epoch, entries, commit },
     Ack      = 2 { end, commit, complete },
     Position = 3 { end, runs },
-    Fetch    = 4 { object },
+    Fetch    = 4 { object, from },
     Piece    = 5 { object, piece },
     Offer    = 6 { base, epoch },
     Scan     = 7 { from },
@@ -133,8 +134,10 @@ pub struct Tuning {
     /// How many entries at a time a replica is sent that lacks what is
     /// committed (4.3),
     pub chunk:  u64,
-    /// and how many objects at a time it asks for.
+    /// how many objects at a time it asks for,
     pub pieces: usize,
+    /// and how many bytes of an object it gives another at a time.
+    pub piece:  u32,
     /// How many entries of its log a replica keeps once they are applied
     /// (4.3),
     pub kept:   u64,
@@ -312,11 +315,12 @@ enum Fetch {
     /// It is asked for, and this is when the replica has waited for long
     /// enough.
     Asked(Round, Instant),
-    /// The object as the replica that was asked had it with its log applied
+    /// The piece as the replica that was asked had it with its log applied
     /// up to this entry. It waits until the log is applied as far here (G5).
-    Came(Round, u64, Content),
-    /// The number under which the store is asked to take it.
-    Installing(Round, u64),
+    Came(Round, u64, Piece),
+    /// The number under which the store is asked to take it, and where the
+    /// next one begins if it is not the last.
+    Installing(Round, u64, Option<Place>),
 }
 
 /// What the primary has of the names from a cursor on, up to @next or to the
@@ -373,12 +377,13 @@ pub struct Group {
     /// and how far the store is asked to apply: all of that, or less while
     /// the replica waits for pieces (4.3).
     applied:  u64,
-    /// The objects that the store has said are not whole (4.1). Of them:
-    /// those that a replica is asked for; those that every replica was
-    /// asked for in vain, each with when that begins again; and among these
-    /// the ones of which every other replica has said that it holds none
-    /// (4.6).
-    listed:   BTreeSet<ObjectId>,
+    /// The objects that the store has said are not whole (4.1), each with
+    /// where the next piece of it is to begin (4.3): the store may have
+    /// kept less, and then takes no piece from there. Of them: those that
+    /// a replica is asked for; those that every replica was asked for in
+    /// vain, each with when that begins again; and among these the ones of
+    /// which every other replica has said that it holds none (4.6).
+    listed:   BTreeMap<ObjectId, Place>,
     fetches:  BTreeMap<ObjectId, Fetch>,
     resting:  BTreeMap<ObjectId, Instant>,
     unfound:  BTreeSet<ObjectId>,
@@ -435,7 +440,7 @@ impl Group {
             told: 0,
             commit: loaded.applied,
             applied: loaded.applied,
-            listed: missing.iter().cloned().collect(),
+            listed: missing.iter().map(|object| (object.clone(), Place::start(object.kind))).collect(),
             fetches: BTreeMap::new(),
             resting: BTreeMap::new(),
             unfound: BTreeSet::new(),
@@ -686,11 +691,12 @@ impl Group {
         came.sort();
         for (as_of, object) in came {
             self.apply_to(as_of, out);
-            let Some(Fetch::Came(round, _, content)) = self.fetches.remove(&object) else {
+            let Some(Fetch::Came(round, _, piece)) = self.fetches.remove(&object) else {
                 unreachable!("a piece that came")
             };
-            let asked = self.ask(store::Request::Install { name: object.name.clone(), as_of, content }, out);
-            self.fetches.insert(object, Fetch::Installing(round, asked));
+            let next = piece.next.clone();
+            let asked = self.ask(store::Request::Install { name: object.name.clone(), as_of, piece }, out);
+            self.fetches.insert(object, Fetch::Installing(round, asked, next));
         }
         if self.fetches.is_empty() {
             self.apply_to(self.commit, out);
@@ -740,8 +746,9 @@ impl Group {
     pub fn whole(&mut self, now: Instant, object: ObjectId, whole: bool, out: &mut Out) {
         self.unsettled = self.unsettled.max(self.applied);
         if !whole {
-            self.listed.insert(object);
-        } else if self.listed.remove(&object) {
+            let first = Place::start(object.kind);
+            self.listed.insert(object, first);
+        } else if self.listed.remove(&object).is_some() {
             self.resting.remove(&object);
             self.unfound.remove(&object);
             if !matches!(self.fetches.get(&object), Some(Fetch::Installing(..))) {
@@ -779,7 +786,7 @@ impl Group {
 
     /// The objects that the replica is missing and has yet to ask for.
     fn unasked_for(&self) -> impl Iterator<Item = &ObjectId> {
-        self.listed.iter().filter(|object| !self.fetches.contains_key(*object) && !self.resting.contains_key(*object))
+        self.listed.keys().filter(|object| !self.fetches.contains_key(*object) && !self.resting.contains_key(*object))
     }
 
     pub fn unasked(&self) -> bool {
@@ -811,7 +818,7 @@ impl Group {
     }
 
     fn ask_of(&mut self, now: Instant, object: ObjectId, round: Round, out: &mut Out) {
-        out.send.push((round.of, Body::Fetch { object: object.clone() }));
+        out.send.push((round.of, Body::Fetch { object: object.clone(), from: self.listed[&object].clone() }));
         self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));
     }
 
@@ -853,7 +860,7 @@ impl Group {
             Fetch::Asked(..) => false,
             // 4.6: if the store does not take the piece, the replicas that
             // are asked after its giver are not all that may hold the object
-            Fetch::Came(round, ..) | Fetch::Installing(round, _) => {
+            Fetch::Came(round, ..) | Fetch::Installing(round, ..) => {
                 round.unheard = true;
                 true
             }
@@ -951,11 +958,12 @@ impl Group {
                     self.feed(now, lease, from, out);
                 }
             }
-            Body::Fetch { object } => {
+            Body::Fetch { object, from: at } => {
                 // What a store holds whole is the object as entries that are
                 // committed left it, whoever leads, lease or no lease
-                if known {
-                    let asked = self.ask(store::Request::Fetch { object: object.clone() }, out);
+                if known && at.kind() == object.kind {
+                    let limit = self.tuning.piece;
+                    let asked = self.ask(store::Request::Fetch { object: object.clone(), from: at, limit }, out);
                     self.gives.insert(asked, (from, object, self.applied));
                 }
             }
@@ -966,8 +974,10 @@ impl Group {
                 };
                 let round = *round;
                 match piece {
-                    Ok((as_of, content)) => {
-                        self.fetches.insert(object, Fetch::Came(round, as_of, content));
+                    // One that was asked for before, and has come already
+                    Ok((_, piece)) if self.listed.get(&object) != Some(&piece.from) => {}
+                    Ok((as_of, piece)) => {
+                        self.fetches.insert(object, Fetch::Came(round, as_of, piece));
                         self.apply(self.commit, out);
                     }
                     // 4.6: it is behind, and is asked once more when it may
@@ -1162,7 +1172,7 @@ impl Group {
     fn short(&self, entry: &Entry) -> Option<Error> {
         let Action::Write { .. } = entry.action else { return None };
         let blob = ObjectId { kind: Kind::Blob, name: entry.name.clone() };
-        self.listed.contains(&blob).then(|| self.lacks(&blob))
+        self.listed.contains_key(&blob).then(|| self.lacks(&blob))
     }
 
     /// What a write is told that the primary does not take.
@@ -1369,19 +1379,30 @@ impl Group {
             return self.trim(now, out);
         }
         if let Answer::Installed(taken) = answer {
-            let under = |fetch: &Fetch| matches!(fetch, Fetch::Installing(_, under) if *under == asked);
+            let under = |fetch: &Fetch| matches!(fetch, Fetch::Installing(_, under, _) if *under == asked);
             let object = self.fetches.iter().find(|(_, fetch)| under(fetch)).map(|(object, _)| object.clone());
             let piece = object.and_then(|object| Some((self.fetches.remove(&object)?, object)));
-            let refused = |(_, object): &(Fetch, ObjectId)| !taken && self.listed.contains(object);
-            if let Some((Fetch::Installing(round, _), object)) = piece.filter(refused) {
-                // 4.3: the piece was too old. The replica that gave it has
-                // not applied what this one has, and is asked once more
-                // when it may have; after that, the next one is
-                if round.again {
-                    self.follow(now, object, round, false, out);
-                } else {
-                    self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));
+            // One that an entry has made whole meanwhile is fetched no more
+            match piece.filter(|(_, object)| self.listed.contains_key(object)) {
+                // 4.3: the one that gave this piece is asked for the next
+                Some((Fetch::Installing(round, _, Some(next)), object)) if taken => {
+                    self.listed.insert(object.clone(), next);
+                    self.ask_of(now, object, Round { again: false, ..round }, out);
                 }
+                // 4.3: the piece was too old, or the store has not kept
+                // what it took before, and the object begins anew. The
+                // replica that gave the piece has not applied what this one
+                // has, and is asked once more when it may have; after that,
+                // the next one is
+                Some((Fetch::Installing(round, ..), object)) if !taken => {
+                    self.listed.insert(object.clone(), Place::start(object.kind));
+                    if round.again {
+                        self.follow(now, object, round, false, out);
+                    } else {
+                        self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));
+                    }
+                }
+                _ => {}
             }
             self.apply(self.commit, out);
             return self.fetch(now, out);
@@ -1565,7 +1586,7 @@ mod tests {
     use crate::model::Model;
     use crate::msg::Message;
     use crate::object::{HashKey, Keys, Kind, NameHash};
-    use crate::store::{Event, Request};
+    use crate::store::{Content, Event, Request};
 
     const GROUP: GroupId = GroupId { pool: PoolId(0), index: 0 };
     const KEY: HashKey = HashKey([0; 16]);
@@ -1618,19 +1639,38 @@ mod tests {
     }
 
     fn fetch(name: &str) -> Body {
-        Body::Fetch { object: blob(name) }
+        fetch_from(name, 0)
+    }
+
+    fn fetch_from(name: &str, at: u64) -> Body {
+        Body::Fetch { object: blob(name), from: Place::Byte(at) }
+    }
+
+    /// The bytes from @at on of the blob @name, which the first entry put, as
+    /// a replica has them that has applied its log up to @as_of. The next
+    /// piece begins at @next.
+    fn piece_at(name: &str, as_of: u64, at: u64, data: &str, next: Option<u64>) -> Body {
+        let content = Content::Blob(Some((Version { epoch: Epoch(1), seq: 1 }, bytes(data))));
+        let piece = Piece { from: Place::Byte(at), content, next: next.map(Place::Byte) };
+        Body::Piece { object: blob(name), piece: Ok((as_of, piece)) }
+    }
+
+    /// An object in one piece.
+    fn whole(content: Content) -> Piece {
+        Piece { from: Place::start(content.kind()), content, next: None }
     }
 
     /// The blob as a primary has it that has applied its log up to @as_of.
     fn piece(name: &str, as_of: u64) -> Body {
         let version = Version { epoch: Epoch(1), seq: as_of };
-        Body::Piece { object: blob(name), piece: Ok((as_of, Content::Blob(Some((version, bytes("x")))))) }
+        Body::Piece { object: blob(name), piece: Ok((as_of, whole(Content::Blob(Some((version, bytes("x"))))))) }
     }
 
     fn tuning() -> Tuning {
         let (resend, idle, slow) = (ms(100), ms(10), ms(1000));
         let (kept, repeat) = (100, ms(60_000));
-        Tuning { resend, idle, slow, window: 4, bytes: 1 << 20, queue: 2, chunk: 2, pieces: 2, kept, repeat, names: 2 }
+        let (window, bytes, queue, chunk, pieces, piece) = (4, 1 << 20, 2, 2, 2, 1 << 20);
+        Tuning { resend, idle, slow, window, bytes, queue, chunk, pieces, piece, kept, repeat, names: 2 }
     }
 
     fn held(loaded: Loaded, log: Vec<Entry>) -> Held {
@@ -2612,7 +2652,7 @@ mod tests {
         // such object
         assert_eq!(asks(&mut b, 1, 3, 1, "a"), [piece("a", 1)]);
         let absent = |as_of: u64, name: &str| {
-            Body::Piece { object: blob(name), piece: Ok((as_of, Content::Blob(None))) }
+            Body::Piece { object: blob(name), piece: Ok((as_of, whole(Content::Blob(None)))) }
         };
         assert_eq!(asks(&mut b, 1, 3, 1, "none"), [absent(1, "none")]);
         // So does one that is not the primary: this one has yet to learn
@@ -2699,6 +2739,153 @@ mod tests {
     /// log applied up to @as_of.
     fn none(name: &str, as_of: u64) -> Body {
         Body::Piece { object: blob(name), piece: Err(as_of) }
+    }
+
+    #[test]
+    fn an_object_is_fetched_piece_by_piece_of_the_replica_that_gave_the_last() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        // 4.3: when the store has taken a piece, the next is asked for from
+        // where that one ended
+        b.tell(3, piece_at("a", 1, 0, "0123", Some(4)));
+        assert_eq!(b.asked(1), []);
+        b.hand(3);
+        assert_eq!((b.asked(1), b.missing(3), b.group(3).fetching()), (vec![fetch_from("a", 4)], vec![blob("a")], 1));
+        b.tell(3, piece_at("a", 1, 4, "4567", Some(8)));
+        b.hand(3);
+        assert_eq!(b.asked(1), [fetch_from("a", 8)]);
+        b.tell(3, piece_at("a", 1, 8, "89", None));
+        b.hand(3);
+        assert_eq!((b.asked(1), b.missing(3), b.group(3).fetching()), (vec![], vec![], 0));
+        let all = Request::Fetch { object: blob("a"), from: Place::Byte(0), limit: u32::MAX };
+        let Body::Piece { piece: Ok(held), .. } = piece_at("a", 1, 0, "0123456789", None) else { unreachable!() };
+        assert_eq!(b.store(3, all), Answer::Fetched(Ok(held)));
+    }
+
+    #[test]
+    fn a_piece_is_taken_that_begins_where_the_object_is_asked_for() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        b.tell(3, piece_at("a", 1, 0, "0123", Some(4)));
+        b.hand(3);
+        assert_eq!(b.asked(1), [fetch("a"), fetch_from("a", 4)]);
+        // Not the one before it, which was sent twice, nor a later one
+        b.tell(3, piece_at("a", 1, 0, "0123", Some(4)));
+        b.tell(3, piece_at("a", 1, 8, "89", None));
+        assert_eq!((b.replicas[&n(3)].answers.len(), b.group(3).fetching()), (0, 1));
+        // The piece that it is to have is asked for as one that has not come
+        b.pass(ms(100));
+        assert_eq!(b.asked(1), [fetch_from("a", 4)]);
+        b.tell(3, piece_at("a", 1, 4, "4567", None));
+        assert_eq!(b.missing(3), []);
+    }
+
+    #[test]
+    fn an_object_begins_anew_when_the_store_does_not_take_a_piece_of_it() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        b.tell(3, piece_at("a", 1, 0, "0123", Some(4)));
+        b.hand(3);
+        assert_eq!(b.asked(1), [fetch("a"), fetch_from("a", 4)]);
+        // 4.3: the store has not kept what it took: a media error
+        b.lose(3, "a");
+        b.tell(3, piece_at("a", 1, 4, "4567", None));
+        b.hand(3);
+        assert_eq!((b.asked(1), b.missing(3), b.group(3).fetching()), (vec![], vec![blob("a")], 1));
+        b.pass(ms(100));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        b.tell(3, piece_at("a", 1, 0, "0123", Some(4)));
+        b.hand(3);
+        assert_eq!(b.asked(1), [fetch_from("a", 4)]);
+    }
+
+    #[test]
+    fn the_next_replica_is_asked_for_an_object_from_where_its_last_piece_ended() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        b.pass(ms(100));
+        assert_eq!(b.asked(1), [fetch("a"), fetch("a")]);
+        b.tell(3, piece_at("a", 1, 0, "0123", Some(4)));
+        b.hand(3);
+        assert_eq!(b.asked(1), [fetch_from("a", 4)]);
+        // 4.3: a replica is asked once more for each piece that does not come
+        b.pass(ms(100));
+        assert_eq!((b.asked(1), b.asked(2)), (vec![fetch_from("a", 4)], vec![]));
+        b.pass(ms(100));
+        assert_eq!((b.asked(1), b.asked(2)), (vec![], vec![fetch_from("a", 4)]));
+        // The one that gives a piece is asked for the next
+        b.hears(3, 2, piece_at("a", 1, 4, "45", Some(6)));
+        b.hand(3);
+        assert_eq!((b.asked(1), b.asked(2)), (vec![], vec![fetch_from("a", 6)]));
+        // What the replica holds of the object it keeps while every replica
+        // is asked in vain, and when the group is another
+        b.hears(3, 2, none("a", 1));
+        assert_eq!(b.group(3).fetching(), 0);
+        b.pass(ms(1000));
+        assert_eq!(b.asked(1), [fetch_from("a", 6)]);
+        b.at(3, |group, now, _, out| group.configure(now, config(2), out));
+        assert_eq!(b.asked(1), [fetch_from("a", 6)]);
+    }
+
+    #[test]
+    fn between_the_pieces_of_an_object_a_replica_applies_no_further_than_each_needs() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        b.tell(3, piece_at("a", 1, 0, "0123", Some(4)));
+        b.hand(3);
+        let more = (2..=4).map(|number| write(number, "b", Some("x"))).collect();
+        b.tell(3, append(1, 1, more, 4));
+        assert_eq!((b.group(3).commit(), b.log(3).1), (4, 1));
+        // G5: the next piece is as of an entry that the log here has yet to
+        // pass
+        b.tell(3, piece_at("a", 3, 4, "4567", None));
+        assert_eq!((b.log(3).1, b.missing(3)), (3, vec![]));
+        b.hand(3);
+        assert_eq!(b.log(3).1, 4);
+    }
+
+    #[test]
+    fn a_replica_gives_an_object_in_pieces_of_as_many_bytes_as_it_is_to() {
+        let mut b = Bench::with(Tuning { piece: 4, ..tuning() });
+        b.ask(1, put("a", "0123456789"));
+        b.run();
+        (1..=3).for_each(|node| b.flush(node));
+        b.run();
+        let mut gives = |at: u64| {
+            b.hears(1, 3, fetch_from("a", at));
+            b.hand(1);
+            b.take(3)
+        };
+        assert_eq!(gives(0), [piece_at("a", 1, 0, "0123", Some(4))]);
+        assert_eq!(gives(4), [piece_at("a", 1, 4, "4567", Some(8))]);
+        assert_eq!(gives(8), [piece_at("a", 1, 8, "89", None)]);
+        // A blob has nothing from a key on
+        b.hears(1, 3, Body::Fetch { object: blob("a"), from: Place::Key(bytes("k")) });
+        b.hand(1);
+        assert_eq!(b.take(3), []);
+    }
+
+    #[test]
+    fn a_map_is_fetched_by_its_keys() {
+        let mut b = Bench::new();
+        let map = ObjectId { kind: Kind::Map, name: bytes("m") };
+        let batch = Entry { name: bytes("m"), action: Action::Batch, ..entry(1, 1).0 };
+        b.tell(3, append(0, 0, vec![(batch, None)], 1));
+        let from = |key: &str| Body::Fetch { object: map.clone(), from: Place::Key(bytes(key)) };
+        assert_eq!(b.asked(1), [from("")]);
+        let version = Version { epoch: Epoch(1), seq: 1 };
+        let some = |from: &str, key: &str, next: Option<&str>| {
+            let content = Content::Map(Some((version, Keys::from([(bytes(key), (version, bytes("v")))]))));
+            let piece = Piece { from: Place::Key(bytes(from)), content, next: next.map(|key| Place::Key(bytes(key))) };
+            Body::Piece { object: map.clone(), piece: Ok((1, piece)) }
+        };
+        b.tell(3, some("", "a", Some("b")));
+        b.hand(3);
+        assert_eq!(b.asked(1), [from("b")]);
+        b.tell(3, some("b", "c", None));
+        b.hand(3);
+        assert_eq!((b.asked(1), b.missing(3), b.group(3).fetching()), (vec![], vec![], 0));
     }
 
     #[test]
@@ -4741,6 +4928,13 @@ mod tests {
     fn a_message_is_what_it_was_when_it_has_crossed_the_wire() {
         let version = Version { epoch: Epoch(2), seq: 3 };
         let keys = Keys::from([(bytes("k"), (version, bytes("v")))]);
+        let part = |data: &str, at: u64| Piece {
+            from:    Place::Byte(at),
+            content: Content::Blob(Some((version, bytes(data)))),
+            next:    None,
+        };
+        let some = Content::Map(Some((version, keys.clone())));
+        let some = Piece { from: Place::Key(bytes("k")), content: some, next: None };
         let bodies = [
             append(3, 2, vec![entry(2, 1), (entry(2, 2).0, None)], 1),
             ack(3, 2),
@@ -4748,8 +4942,11 @@ mod tests {
             fetch("a"),
             piece("a", 3),
             none("a", 3),
-            Body::Piece { object: blob("a"), piece: Ok((3, Content::Blob(None))) },
-            Body::Piece { object: blob("a"), piece: Ok((3, Content::Map(Some((version, keys))))) },
+            Body::Piece { object: blob("a"), piece: Ok((3, whole(Content::Blob(None)))) },
+            Body::Piece { object: blob("a"), piece: Ok((3, whole(Content::Map(Some((version, keys.clone())))))) },
+            Body::Fetch { object: ObjectId { kind: Kind::Map, name: bytes("m") }, from: Place::Key(bytes("k")) },
+            Body::Piece { object: blob("a"), piece: Ok((3, Piece { next: Some(Place::Byte(4)), ..part("wxyz", 0) })) },
+            Body::Piece { object: blob("a"), piece: Ok((3, Piece { next: Some(Place::Key(bytes("l"))), ..some })) },
             Body::Offer { base: 3, epoch: Epoch(2) },
             Body::Scan { from: NameHash(7) },
             Body::Records { from: NameHash(7), as_of: 3, objects: vec![], next: None },

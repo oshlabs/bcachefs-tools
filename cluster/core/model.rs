@@ -22,7 +22,9 @@ use core::mem;
 use crate::ids::{Epoch, GroupId};
 use crate::object::{Action, Batch, HashKey, Keys, Kind, NameHash, ObjectId, Version};
 use crate::record::{self, Persist, RecordKey};
-use crate::store::{Answer, Content, DataId, Entry, Event, Found, Loaded, Missing, NoSpace, Payload, Request};
+use crate::store::{
+    Answer, Content, DataId, Entry, Event, Found, Loaded, Missing, NoSpace, Payload, Piece, Place, Request,
+};
 use crate::wire::{self, Bytes};
 
 /// Objects are kept in the order of their hashes, as a backfill walks them.
@@ -33,6 +35,18 @@ enum Data {
     /// With the disks that its bytes are on, a bit each.
     Blob(Bytes, u8),
     Map(Keys),
+}
+
+/// How an object stands that is listed as missing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Lack {
+    /// The log has passed none of the object's entries after this one, and
+    /// an install is as of it or later.
+    x:    u64,
+    /// Where the next piece is to begin: below it the replica holds the
+    /// object as the entries up to @x leave it. None if it holds nothing
+    /// that it can keep.
+    fill: Option<Place>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -48,10 +62,8 @@ struct Group {
     log:        VecDeque<(Entry, Option<Bytes>)>,
     applied:    u64,
     held:       BTreeMap<Name, (Version, Data)>,
-    /// The missing set as far as it is listed. With each name an entry: the
-    /// log has passed none of the object's after it, and an install is as
-    /// of it or later.
-    missing:    BTreeMap<Name, u64>,
+    /// The missing set as far as it is listed.
+    missing:    BTreeMap<Name, Lack>,
     /// Of a backfill. What hashes here or beyond is missing without being
     /// listed.
     cursor:     Option<NameHash>,
@@ -73,6 +85,36 @@ fn spread(on: u8, disks: u8, copies: u8, hash: NameHash) -> u8 {
     let more = disks.count_ones().min(copies as u32) - on.count_ones();
     let first = (hash.0 >> 16) as usize % free.len().max(1);
     free.iter().cycle().skip(first).take(more as usize).fold(on, |on, disk| on | disk)
+}
+
+/// What @held has from @from on, as far as @limit goes.
+fn piece(held: Option<&(Version, Data)>, from: Place, limit: u32) -> Piece {
+    assert!(limit > 0, "a piece of nothing");
+    let limit = limit as usize;
+    let (content, next) = match (held, &from) {
+        (Some((version, Data::Blob(Bytes(data), _))), Place::Byte(at)) => {
+            let at = data.len().min(*at as usize);
+            let end = data.len().min(at.saturating_add(limit));
+            let next = (end < data.len()).then_some(Place::Byte(end as u64));
+            (Content::Blob(Some((*version, Bytes(data[at..end].to_vec())))), next)
+        }
+        (Some((version, Data::Map(keys))), Place::Key(from)) => {
+            let (mut size, mut taken, mut next) = (0, Keys::new(), None);
+            for (key, held) in keys.range(from.clone()..) {
+                size += key.0.len() + held.1.0.len();
+                if size > limit && !taken.is_empty() {
+                    next = Some(Place::Key(key.clone()));
+                    break;
+                }
+                taken.insert(key.clone(), held.clone());
+            }
+            (Content::Map(Some((*version, taken))), next)
+        }
+        (None, Place::Byte(_)) => (Content::Blob(None), None),
+        (None, Place::Key(_)) => (Content::Map(None), None),
+        (Some(_), _) => unreachable!("a place of its kind"),
+    };
+    Piece { from, content, next }
 }
 
 /// The first @limit of @names, and then those that hash as the last of them
@@ -107,9 +149,20 @@ impl Group {
         !self.missing.contains_key(name) && self.cursor.is_none_or(|cursor| name.0 < cursor)
     }
 
+    /// @name is missing as of @x, and the replica holds nothing of it that it
+    /// can keep.
     fn lost(&mut self, id: GroupId, name: Name, x: u64, events: &mut Vec<Event>) {
-        if self.missing.insert(name.clone(), x).is_none() {
+        if self.missing.insert(name.clone(), Lack { x, fill: None }).is_none() {
             events.push(Event::Whole(id, name.1, false));
+        }
+    }
+
+    /// The entry @x has passed @name, which is not whole, and has left what
+    /// is filled of it as that entry leaves it.
+    fn passed(&mut self, id: GroupId, name: Name, x: u64, events: &mut Vec<Event>) {
+        match self.missing.get_mut(&name) {
+            Some(lack) => lack.x = x,
+            None => self.lost(id, name, x, events),
         }
     }
 
@@ -167,6 +220,17 @@ impl Group {
                 data[at..end].copy_from_slice(&bytes.0);
                 blob.0 = version;
             }
+            // 4.3: of a blob that is being filled, the part that is filled
+            // changes. A later piece has the rest as this entry leaves it
+            (Action::Write { at }, Some(bytes)) => {
+                let filled = self.missing.get(&name).is_some_and(|lack| lack.fill.is_some());
+                if let Some((_, Data::Blob(Bytes(data), _))) = self.held.get_mut(&name).filter(|_| filled) {
+                    let within = |at: usize| at.min(data.len());
+                    let (at, end) = (within(at as usize), within(at as usize + bytes.0.len()));
+                    data[at..end].copy_from_slice(&bytes.0[..end - at]);
+                }
+                self.passed(id, name, seq, events);
+            }
             // What is not whole takes the keys all the same: the replica has
             // acknowledged them, and may be the only one left that did.
             (Action::Batch, Some(bytes)) => {
@@ -181,9 +245,11 @@ impl Group {
                 }
                 map.0 = version;
                 if !whole {
-                    self.lost(id, name, seq, events);
+                    self.passed(id, name, seq, events);
                 }
             }
+            // An entry without its bytes leaves nothing filled: what was is
+            // the object as it was before
             _ => self.lost(id, name, seq, events),
         }
     }
@@ -193,34 +259,55 @@ impl Group {
         id: GroupId,
         name: Bytes,
         as_of: u64,
-        content: Content,
+        piece: Piece,
         disks: u8,
         events: &mut Vec<Event>,
     ) -> bool {
-        let kind = match content {
-            Content::Blob(_) => Kind::Blob,
-            Content::Map(_) => Kind::Map,
-        };
+        let kind = piece.content.kind();
         let name = self.name(ObjectId { kind, name });
-        let on = spread(0, disks, self.copies, name.0);
-        let held = match content {
-            Content::Blob(blob) => blob.map(|(version, bytes)| (version, Data::Blob(bytes, on))),
-            Content::Map(map) => map.map(|(version, keys)| (version, Data::Map(keys))),
-        };
         assert!(as_of <= self.applied, "{:?} as of {as_of} is ahead: {}", name.1, self.span());
-        if self.missing.get(&name).is_none_or(|x| as_of < *x) {
+        // 4.3: a piece is taken where the one before it ended, and the first
+        // one whatever the replica holds: with it the object begins anew
+        let first = piece.from == Place::start(kind);
+        let taken = |lack: &Lack| lack.x <= as_of && (first || lack.fill.as_ref() == Some(&piece.from));
+        if !self.missing.get(&name).is_some_and(taken) {
             return false;
         }
-        match held {
-            Some((version, data)) => {
-                assert!(version.seq <= as_of, "{:?} as of {as_of} is at {version:?}", name.1);
-                self.held.insert(name.clone(), (version, data));
-            }
-            None => {
+        let version = match &piece.content {
+            Content::Blob(blob) => blob.as_ref().map(|(version, _)| *version),
+            Content::Map(map) => map.as_ref().map(|(version, _)| *version),
+        };
+        assert!(version.is_none_or(|version| version.seq <= as_of), "{:?} as of {as_of} is at {version:?}", name.1);
+        match (piece.content, piece.from) {
+            (Content::Blob(None) | Content::Map(None), _) => {
                 self.held.remove(&name);
             }
+            (Content::Blob(Some((version, bytes))), _) if first => {
+                let on = spread(0, disks, self.copies, name.0);
+                self.held.insert(name.clone(), (version, Data::Blob(bytes, on)));
+            }
+            (Content::Blob(Some((version, bytes))), _) => {
+                let Some((held, Data::Blob(Bytes(data), _))) = self.held.get_mut(&name) else {
+                    unreachable!("a blob that is filled")
+                };
+                data.extend(bytes.0);
+                *held = version;
+            }
+            // From where the piece begins on, the map has the keys of the
+            // piece and no others: what it held there, a later piece has
+            (Content::Map(Some((version, keys))), Place::Key(from)) => {
+                let map = self.held.entry(name.clone()).or_insert((version, Data::Map(Keys::new())));
+                let Data::Map(held) = &mut map.1 else { unreachable!("a map") };
+                held.retain(|key, _| *key < from);
+                held.extend(keys);
+                map.0 = version;
+            }
+            (Content::Map(Some(_)), Place::Byte(_)) => unreachable!("a piece of a map from a key"),
         }
-        self.found(id, name, events);
+        match piece.next {
+            Some(next) => self.missing.get_mut(&name).expect("it is listed").fill = Some(next),
+            None => self.found(id, name, events),
+        }
         true
     }
 
@@ -249,7 +336,7 @@ impl Group {
                 self.log.clear();
                 (self.base, self.base_epoch, self.applied) = (base, epoch, base);
                 // No source that has applied less can fill this replica (G12).
-                self.missing.values_mut().for_each(|x| *x = base);
+                self.missing.values_mut().for_each(|lack| *lack = Lack { x: base, fill: None });
                 self.cursor = Some(NameHash(0));
             }
             Request::Apply { upto } => {
@@ -263,8 +350,8 @@ impl Group {
                 let name = self.name(object);
                 self.lost(id, name, self.applied, events);
             }
-            Request::Install { name, as_of, content } => {
-                return Answer::Installed(self.install(id, name, as_of, content, disks, events));
+            Request::Install { name, as_of, piece } => {
+                return Answer::Installed(self.install(id, name, as_of, piece, disks, events));
             }
             Request::Scanned { upto } => {
                 let cursor = self.cursor.expect("a backfill");
@@ -341,15 +428,11 @@ impl Group {
                     (page.collect(), keys.next().is_some())
                 })
             })),
-            Request::Fetch { object } => Answer::Fetched(self.find(object.kind, object.name).map(|held| {
-                let content = match (object.kind, held.cloned()) {
-                    (_, Some((version, Data::Blob(bytes, _)))) => Content::Blob(Some((version, bytes))),
-                    (_, Some((version, Data::Map(keys)))) => Content::Map(Some((version, keys))),
-                    (Kind::Blob, None) => Content::Blob(None),
-                    (Kind::Map, None) => Content::Map(None),
-                };
-                (self.applied, content)
-            })),
+            Request::Fetch { object, from, limit } => {
+                assert_eq!(object.kind, from.kind(), "{object:?} has no {from:?}");
+                let held = self.find(object.kind, object.name);
+                Answer::Fetched(held.map(|held| (self.applied, piece(held, from, limit))))
+            }
             Request::Scan { from, limit } => {
                 let mut names: BTreeMap<&Name, Result<Version, Missing>> =
                     self.held.range(first(from)..).map(|(name, (version, _))| (name, Ok(*version))).collect();
@@ -676,6 +759,30 @@ mod tests {
 
     const DELETE: Action = Action::Delete { kind: Kind::Blob };
 
+    /// An object in one piece.
+    fn whole(content: Content) -> Piece {
+        Piece { from: Place::start(content.kind()), content, next: None }
+    }
+
+    /// All of @object.
+    fn fetch(object: ObjectId) -> Request {
+        Request::Fetch { from: Place::start(object.kind), object, limit: u32::MAX }
+    }
+
+    /// The bytes of a blob from @at on, as entry @seq left it. The next piece
+    /// begins at @next.
+    fn part(at: u64, data: &str, seq: u64, next: Option<u64>) -> Piece {
+        let content = Content::Blob(Some((v(seq), bytes(data))));
+        Piece { from: Place::Byte(at), content, next: next.map(Place::Byte) }
+    }
+
+    /// The keys of a map from @from on, as entry @seq left it. The next piece
+    /// begins at @next.
+    fn some(from: &str, seq: u64, of: &[(&str, u64, &str)], next: Option<&str>) -> Piece {
+        let next = next.map(|key| Place::Key(bytes(key)));
+        Piece { from: Place::Key(bytes(from)), content: Content::Map(Some((v(seq), keys(of)))), next }
+    }
+
     /// A store with a replica of G.
     struct Bench(Model);
 
@@ -718,8 +825,21 @@ mod tests {
             }
         }
 
+        /// Whether the replica takes @piece of the object @name.
+        fn takes(&mut self, name: &str, as_of: u64, piece: Piece) -> bool {
+            self.ask(Request::Install { name: bytes(name), as_of, piece }) == Answer::Installed(true)
+        }
+
         fn install(&mut self, name: &str, as_of: u64, content: Content) -> bool {
-            self.ask(Request::Install { name: bytes(name), as_of, content }) == Answer::Installed(true)
+            self.takes(name, as_of, whole(content))
+        }
+
+        /// The bytes that the replica holds of the blob @name, whole or not.
+        fn bytes(&self, name: &str) -> Bytes {
+            match &self.group().held[&self.group().name(blob(name))].1 {
+                Data::Blob(bytes, _) => bytes.clone(),
+                Data::Map(_) => panic!("a map"),
+            }
         }
 
         fn stage(&mut self, name: &str, data: &str) -> Result<DataId, NoSpace> {
@@ -756,7 +876,7 @@ mod tests {
         assert_eq!(b.read("a"), Ok(None));
         let put = b.append("a", Action::Put, Some(bytes("hello")));
         assert_eq!(b.read("a"), Ok(None));
-        assert_eq!(b.ask(Request::Fetch { object: blob("a") }), Answer::Fetched(Ok((0, Content::Blob(None)))));
+        assert_eq!(b.ask(fetch(blob("a"))), Answer::Fetched(Ok((0, whole(Content::Blob(None))))));
         b.ask(Request::Apply { upto: put });
         assert_eq!(b.read("a"), has("hello", 1));
 
@@ -920,7 +1040,7 @@ mod tests {
         b.0.request(H, Request::Create { key: KEY, copies: 1 });
         let empty = Loaded { base: 0, base_epoch: Epoch(0), end: 0, applied: 0, cursor: None };
         assert_eq!(b.0.request(H, Request::Load), Answer::Loaded(empty));
-        assert_eq!(b.0.request(H, Request::Fetch { object: blob("a") }), Answer::Fetched(Ok((0, Content::Blob(None)))));
+        assert_eq!(b.0.request(H, fetch(blob("a"))), Answer::Fetched(Ok((0, whole(Content::Blob(None))))));
         b.0.request(H, put(Payload::Inline(bytes("again"))));
         b.0.flush(b.0.asked());
         assert_eq!(b.events(), [Event::Flushed(G, 1), Event::Flushed(H, 1)]);
@@ -962,16 +1082,16 @@ mod tests {
             assert_eq!(b.ask(Request::Stat { object: object.clone() }), Answer::Stat(Err(Missing)));
             let versions = Request::Versions { object: object.clone(), keys: vec![] };
             assert_eq!(b.ask(versions), Answer::Versions(Err(Missing)));
-            assert_eq!(b.ask(Request::Fetch { object }), Answer::Fetched(Err(Missing)));
+            assert_eq!(b.ask(fetch(object)), Answer::Fetched(Err(Missing)));
         }
         assert_eq!(b.ask(Request::Get { name: bytes("m"), keys: vec![bytes("k")] }), Answer::Got(Err(Missing)));
         let scan = Request::ScanKeys { name: bytes("m"), from: bytes(""), to: None, limit: 1 };
         assert_eq!(b.ask(scan), Answer::Keys(Err(Missing)));
 
         // What there is none of is whole, and so is what a delete took
-        assert_eq!(b.ask(Request::Fetch { object: map("none") }), Answer::Fetched(Ok((6, Content::Map(None)))));
+        assert_eq!(b.ask(fetch(map("none"))), Answer::Fetched(Ok((6, whole(Content::Map(None))))));
         b.run("w", DELETE, None);
-        assert_eq!(b.ask(Request::Fetch { object: blob("w") }), Answer::Fetched(Ok((7, Content::Blob(None)))));
+        assert_eq!(b.ask(fetch(blob("w"))), Answer::Fetched(Ok((7, whole(Content::Blob(None))))));
         assert_eq!(b.events(), []);
     }
 
@@ -1032,8 +1152,8 @@ mod tests {
         let theirs = keys(&[("a", 2, "one"), ("c", 3, "3")]);
         assert!(!b.install("m", x, Content::Map(Some((v(2), keys(&[("a", 2, "one"), ("b", 1, "2")]))))));
         assert!(b.install("m", 3, Content::Map(Some((v(3), theirs.clone())))));
-        let whole = Content::Map(Some((v(3), theirs)));
-        assert_eq!(b.ask(Request::Fetch { object: map("m") }), Answer::Fetched(Ok((3, whole))));
+        let all = whole(Content::Map(Some((v(3), theirs))));
+        assert_eq!(b.ask(fetch(map("m"))), Answer::Fetched(Ok((3, all))));
     }
 
     #[test]
@@ -1059,6 +1179,157 @@ mod tests {
         assert!(!b.install("a", x - 1, Content::Blob(None)));
         assert!(b.install("a", x, Content::Blob(None)));
         assert_eq!((b.read("a"), b.missing()), (Ok(None), vec![]));
+    }
+
+    #[test]
+    fn an_object_is_given_in_pieces_of_no_more_than_the_bytes_asked_for() {
+        fn given(b: &mut Bench, object: ObjectId, from: Place, limit: u32) -> Piece {
+            match b.ask(Request::Fetch { object, from, limit }) {
+                Answer::Fetched(Ok((2, piece))) => piece,
+                other => panic!("{other:?} of an object that is whole"),
+            }
+        }
+        let mut b = Bench::new();
+        b.put("a", "0123456789");
+        let sized = [("a", Some("11")), ("b", Some("2")), ("c", Some("333")), ("d", Some(""))];
+        b.run("m", Action::Batch, Some(batch(&sized)));
+
+        let of_blob = |b: &mut Bench, at: u64, limit: u32| given(b, blob("a"), Place::Byte(at), limit);
+        assert_eq!(of_blob(&mut b, 0, 4), part(0, "0123", 1, Some(4)));
+        assert_eq!(of_blob(&mut b, 4, 4), part(4, "4567", 1, Some(8)));
+        assert_eq!(of_blob(&mut b, 8, 4), part(8, "89", 1, None));
+        assert_eq!(of_blob(&mut b, 6, 4), part(6, "6789", 1, None));
+        assert_eq!(of_blob(&mut b, 0, u32::MAX), part(0, "0123456789", 1, None));
+        // At its end, and after it, there is no more of it
+        assert_eq!(of_blob(&mut b, 10, 4), part(10, "", 1, None));
+        assert_eq!(of_blob(&mut b, 12, 4), part(12, "", 1, None));
+
+        // Of a map, the bytes of the keys and of their values; and one key,
+        // whatever it has
+        let of_map = |b: &mut Bench, from: &str, limit: u32| given(b, map("m"), Place::Key(bytes(from)), limit);
+        let [k1, k2, k3, k4] = [("a", 2, "11"), ("b", 2, "2"), ("c", 2, "333"), ("d", 2, "")];
+        assert_eq!(of_map(&mut b, "", 5), some("", 2, &[k1, k2], Some("c")));
+        assert_eq!(of_map(&mut b, "c", 5), some("c", 2, &[k3, k4], None));
+        assert_eq!(of_map(&mut b, "", 1), some("", 2, &[k1], Some("b")));
+        assert_eq!(of_map(&mut b, "b0", 4), some("b0", 2, &[k3], Some("d")));
+        assert_eq!(of_map(&mut b, "e", 4), some("e", 2, &[], None));
+
+        // What is not there is one piece, from wherever it is asked for
+        let none = Piece { from: Place::Byte(7), content: Content::Blob(None), next: None };
+        assert_eq!(given(&mut b, blob("none"), Place::Byte(7), 1), none);
+    }
+
+    #[test]
+    fn a_piece_is_taken_where_the_one_before_it_ended_and_the_last_makes_the_object_whole() {
+        let mut b = Bench::new();
+        b.put("a", "old");
+        let x = b.run("a", Action::Put, None);
+        b.events();
+        // The replica holds nothing that this one follows
+        assert!(!b.takes("a", x, part(4, "4567", 2, Some(8))));
+        assert!(b.takes("a", x, part(0, "0123", 2, Some(4))));
+        assert_eq!((b.read("a"), b.missing(), b.events()), (Err(Missing), vec![blob("a")], vec![]));
+        // Nor one that begins before the end of what it holds, or after it
+        assert!(!b.takes("a", x, part(2, "2345", 2, Some(6))));
+        assert!(!b.takes("a", x, part(6, "67", 2, Some(8))));
+        assert!(b.takes("a", x, part(4, "4567", 2, Some(8))));
+        assert!(!b.takes("a", x, part(4, "4567", 2, Some(8))));
+        assert!(b.takes("a", x, part(8, "89", 2, None)));
+        assert_eq!((b.told(), b.read("a")), (vec![Event::Whole(G, blob("a"), true)], has("0123456789", 2)));
+        assert!(!b.takes("a", x, part(0, "0123", 2, Some(4))));
+    }
+
+    #[test]
+    fn with_its_first_piece_an_object_begins_anew() {
+        let mut b = Bench::new();
+        let x = b.run("a", Action::Put, None);
+        assert!(b.takes("a", x, part(0, "ab", 1, Some(2))));
+        assert!(b.takes("a", x, part(2, "cd", 1, Some(4))));
+        // Whatever the replica holds of it
+        assert!(b.takes("a", x, part(0, "AB", 1, Some(2))));
+        assert!(!b.takes("a", x, part(4, "ef", 1, None)));
+        assert!(b.takes("a", x, part(2, "CD", 1, None)));
+        assert_eq!(b.read("a"), has("ABCD", 1));
+    }
+
+    #[test]
+    fn a_write_changes_of_a_blob_that_is_being_filled_what_is_filled() {
+        let mut b = Bench::new();
+        let x = b.run("a", Action::Put, None);
+        assert!(b.takes("a", x, part(0, "0123", 1, Some(4))));
+        b.events();
+        // 4.3: the entry is the last that the blob did not get, and what is
+        // held of the blob is as that entry leaves it
+        let y = b.run("a", Action::Write { at: 2 }, Some(bytes("wxyz")));
+        assert_eq!((b.bytes("a"), b.told(), b.read("a")), (bytes("01wx"), vec![], Err(Missing)));
+        // A piece of before the entry is too old, and one as of it follows
+        assert!(!b.takes("a", x, part(4, "4567", 1, Some(8))));
+        assert!(b.takes("a", y, part(4, "yz67", 2, Some(8))));
+        // What is not filled yet comes with a later piece
+        let z = b.run("a", Action::Write { at: 8 }, Some(bytes("XYZ")));
+        assert_eq!(b.bytes("a"), bytes("01wxyz67"));
+        assert!(b.takes("a", z, part(8, "XYZ", 3, None)));
+        assert_eq!(b.read("a"), has("01wxyz67XYZ", 3));
+    }
+
+    #[test]
+    fn what_is_filled_of_an_object_goes_when_it_is_lost_again() {
+        for how in 0..4 {
+            let mut b = Bench::new();
+            let x = b.run("a", Action::Put, None);
+            assert!(b.takes("a", x, part(0, "0123", 1, Some(4))));
+            let x = match how {
+                0 => b.run("a", Action::Write { at: 0 }, None),
+                1 => {
+                    b.ask(Request::Differs { object: blob("a") });
+                    x
+                }
+                2 => {
+                    b.0.lose(G, bytes("a"));
+                    x
+                }
+                _ => {
+                    b.ask(Request::Restart { base: x, epoch: Epoch(1) });
+                    x
+                }
+            };
+            assert!(!b.takes("a", x, part(4, "4567", 1, None)), "{how}");
+            assert!(b.takes("a", x, part(0, "0123", 1, Some(4))), "{how}");
+            assert!(b.takes("a", x, part(4, "4567", 1, None)), "{how}");
+            assert_eq!((b.bytes("a"), b.missing()), (bytes("01234567"), vec![]), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_piece_of_a_map_takes_the_place_of_the_keys_from_where_it_begins() {
+        let mut b = Bench::new();
+        let old = [("a", Some("old")), ("c", Some("old")), ("e", Some("old")), ("g", Some("old"))];
+        b.run("m", Action::Batch, Some(batch(&old)));
+        let x = b.run("m", Action::Batch, None);
+        assert!(b.takes("m", x, some("", 2, &[("b", 2, "2"), ("c", 1, "old")], Some("f"))));
+        let held = |b: &Bench| b.group().held[&b.group().name(map("m"))].clone();
+        assert_eq!(held(&b), (v(2), Data::Map(keys(&[("b", 2, "2"), ("c", 1, "old")]))));
+        assert_eq!(b.missing(), [map("m")]);
+        assert!(!b.takes("m", x, some("d", 2, &[("f", 2, "6")], None)));
+        assert!(b.takes("m", x, some("f", 2, &[("f", 2, "6")], None)));
+        let all = whole(Content::Map(Some((v(2), keys(&[("b", 2, "2"), ("c", 1, "old"), ("f", 2, "6")])))));
+        assert_eq!(b.ask(fetch(map("m"))), Answer::Fetched(Ok((2, all))));
+    }
+
+    #[test]
+    fn a_batch_leaves_a_map_filled_as_far_as_it_was() {
+        let mut b = Bench::new();
+        let x = b.run("m", Action::Batch, None);
+        assert!(b.takes("m", x, some("", 1, &[("b", 1, "2"), ("c", 1, "3")], Some("f"))));
+        b.events();
+        // 4.3: its keys are set and deleted where the map is filled and where
+        // it is not, and the pieces that follow are as of it
+        let y = b.run("m", Action::Batch, Some(batch(&[("a", Some("A")), ("c", None), ("h", Some("H"))])));
+        assert_eq!((b.told(), b.missing()), (vec![], vec![map("m")]));
+        assert!(!b.takes("m", x, some("f", 1, &[("f", 1, "6")], None)));
+        assert!(b.takes("m", y, some("f", 2, &[("f", 1, "6"), ("h", 2, "H")], None)));
+        let all = keys(&[("a", 2, "A"), ("b", 1, "2"), ("f", 1, "6"), ("h", 2, "H")]);
+        assert_eq!(b.ask(fetch(map("m"))), Answer::Fetched(Ok((2, whole(Content::Map(Some((v(2), all))))))));
     }
 
     #[test]
@@ -1106,7 +1377,7 @@ mod tests {
 
         // All of it is missing, and what was listed before is listed still
         assert_eq!((b.read("a"), b.read("none"), b.missing()), (Err(Missing), Err(Missing), vec![blob("lost")]));
-        assert_eq!(b.ask(Request::Fetch { object: blob("a") }), Answer::Fetched(Err(Missing)));
+        assert_eq!(b.ask(fetch(blob("a"))), Answer::Fetched(Err(Missing)));
         assert_eq!(b.events(), []);
 
         // A whole put and a delete are applied; a part is not, and lists its object
@@ -1346,7 +1617,7 @@ mod tests {
         assert_eq!(listed, lost);
         for object in lost {
             assert_eq!(b.ask(Request::Stat { object: object.clone() }), Answer::Stat(Err(Missing)));
-            assert_eq!(b.ask(Request::Fetch { object }), Answer::Fetched(Err(Missing)));
+            assert_eq!(b.ask(fetch(object)), Answer::Fetched(Err(Missing)));
         }
         // A map is no bytes on a disk
         let got = Answer::Got(Ok(Some(vec![Some((v(applied), bytes("1")))])));
@@ -1515,13 +1786,21 @@ mod tests {
                 let (as_of, object) = (r.range(group.base, group.applied), written(r, 1).0.object());
                 let version = Version { epoch: Epoch(1), seq: r.range(0, as_of) };
                 let nine = Bytes(vec![9]);
-                let content = match (object.kind, r.chance(1, 4)) {
-                    (Kind::Blob, false) => Content::Blob(Some((version, nine))),
-                    (Kind::Blob, true) => Content::Blob(None),
-                    (Kind::Map, false) => Content::Map(Some((version, [(nine.clone(), (version, nine))].into()))),
-                    (Kind::Map, true) => Content::Map(None),
+                // Where the replica has the object filled, or from the start
+                let fill = group.missing.get(&group.name(object.clone())).and_then(|lack| lack.fill.clone());
+                let from = fill.filter(|_| r.chance(1, 2)).unwrap_or(Place::start(object.kind));
+                let (none, last) = (r.chance(1, 4), r.chance(1, 2));
+                let (content, next) = match &from {
+                    Place::Byte(_) if none => (Content::Blob(None), None),
+                    Place::Key(_) if none => (Content::Map(None), None),
+                    Place::Byte(at) => (Content::Blob(Some((version, nine))), (!last).then(|| Place::Byte(at + 1))),
+                    Place::Key(Bytes(key)) => {
+                        let (key, next) = (Bytes([&key[..], &[9]].concat()), Bytes([&key[..], &[9, 0]].concat()));
+                        let keys = Keys::from([(key, (version, nine))]);
+                        (Content::Map(Some((version, keys))), (!last).then_some(Place::Key(next)))
+                    }
                 };
-                Request::Install { name: object.name, as_of, content }
+                Request::Install { name: object.name, as_of, piece: Piece { from, content, next } }
             }
             12 => match group.cursor {
                 Some(NameHash(cursor)) => {
@@ -1586,9 +1865,10 @@ mod tests {
     /// learner gets the entries late, and some without their bytes; it
     /// fetches what its missing set lists, and when its log has fallen behind
     /// the source's it is filled by scanning, noting what differs. Fetched
-    /// objects arrive late, in any order, and some twice. They wait, as the
-    /// pages of the scan do, until the learner's log is where the source's
-    /// was (G5, G12). The learner crashes, and goes on from what was durable.
+    /// objects arrive in pieces: late, in any order, and some twice. They
+    /// wait, as the pages of the scan do, until the learner's log is where the
+    /// source's was (G5, G12). The learner crashes, and goes on from what was
+    /// durable.
     #[test]
     fn a_replica_that_fetches_what_it_misses_ends_as_its_source() {
         fn receive(source: &Bench, learner: &mut Bench, entries: &[(Entry, Option<Bytes>)], r: &mut Rng) -> bool {
@@ -1605,10 +1885,36 @@ mod tests {
             false
         }
 
-        fn fetch(source: &mut Bench, object: ObjectId) -> (Bytes, u64, Content) {
-            match source.ask(Request::Fetch { object: object.clone() }) {
-                Answer::Fetched(Ok((as_of, content))) => (object.name, as_of, content),
+        /// The piece of @object that the learner is to have next, as the
+        /// source has it: a few bytes of it.
+        fn part(source: &mut Bench, learner: &Bench, object: ObjectId, r: &mut Rng) -> (Bytes, u64, Piece) {
+            let fill = learner.group().missing[&learner.group().name(object.clone())].fill.clone();
+            let from = fill.unwrap_or(Place::start(object.kind));
+            match source.ask(Request::Fetch { object: object.clone(), from, limit: r.range(1, 3) as u32 }) {
+                Answer::Fetched(Ok((as_of, piece))) => (object.name, as_of, piece),
                 other => panic!("{other:?} from a source that is whole"),
+            }
+        }
+
+        /// All of @object as @of holds it, if it is whole there, and how
+        /// far that has applied its log.
+        fn held(of: &mut Bench, object: &ObjectId) -> Option<(u64, Content)> {
+            match of.ask(fetch(object.clone())) {
+                Answer::Fetched(Ok((as_of, piece))) => Some((as_of, piece.content)),
+                _ => None,
+            }
+        }
+
+        /// What @content has below @fill.
+        fn below(content: &Content, fill: &Place) -> Data {
+            match (content, fill) {
+                (Content::Blob(Some((_, Bytes(data)))), Place::Byte(fill)) => {
+                    Data::Blob(Bytes(data[..data.len().min(*fill as usize)].to_vec()), 1)
+                }
+                (Content::Map(Some((_, keys))), Place::Key(fill)) => {
+                    Data::Map(keys.range(..fill.clone()).map(|(key, held)| (key.clone(), held.clone())).collect())
+                }
+                other => panic!("{other:?} is filled"),
             }
         }
 
@@ -1663,15 +1969,17 @@ mod tests {
             _ => map(&format!("map{}", at / 2)),
         });
         let (mut restarts, mut differ, mut taken, mut stale, mut bare, mut crashes) = (0, 0, 0, 0, 0, 0);
+        let mut filled = 0;
         for seed in 0..300 {
             let mut r = Rng::new(seed);
             let (mut source, mut learner) = (Bench::new(), Bench::new());
             learner.0.flush(1);
             let mut entries: Vec<(Entry, Option<Bytes>)> = Vec::new();
-            let mut fetched: Vec<(Bytes, u64, Content)> = Vec::new();
+            let mut fetched: Vec<(Bytes, u64, Piece)> = Vec::new();
             let mut scanned = None;
             // Every object as the source had it after each entry
-            let mut history = vec![all.clone().map(|object| fetch(&mut source, object).2)];
+            let whole = |source: &mut Bench| all.clone().map(|object| held(source, &object).expect("a whole source").1);
+            let mut history = vec![whole(&mut source)];
 
             for _ in 0..r.range(50, 400) {
                 match r.below(10) {
@@ -1681,7 +1989,7 @@ mod tests {
                         source.ask(Request::Append { entries: vec![(entry.clone(), inline)] });
                         entries.push((entry, payload));
                         source.ask(Request::Apply { upto: entries.len() as u64 });
-                        history.push(all.clone().map(|object| fetch(&mut source, object).2));
+                        history.push(whole(&mut source));
                         if r.chance(1, 8) {
                             let upto = r.range(source.group().base, source.group().applied);
                             source.ask(Request::Trim { upto });
@@ -1703,7 +2011,8 @@ mod tests {
                     5 | 6 => {
                         let listed = learner.missing();
                         if !listed.is_empty() {
-                            fetched.push(fetch(&mut source, listed[r.below(listed.len() as u64) as usize].clone()));
+                            let object = listed[r.below(listed.len() as u64) as usize].clone();
+                            fetched.push(part(&mut source, &learner, object, &mut r));
                         }
                     }
                     7 => {
@@ -1711,13 +2020,13 @@ mod tests {
                         let ready: Vec<usize> = (0..fetched.len()).filter(|at| fetched[*at].1 <= end).collect();
                         if !ready.is_empty() {
                             let at = ready[r.below(ready.len() as u64) as usize];
-                            let (name, as_of, content) = match r.chance(1, 4) {
+                            let (name, as_of, piece) = match r.chance(1, 4) {
                                 true => fetched[at].clone(),
                                 false => fetched.swap_remove(at),
                             };
                             learner.ask(Request::Apply { upto: as_of.max(learner.group().applied) });
                             let listed = learner.missing().iter().any(|object| object.name == name);
-                            match (learner.ask(Request::Install { name, as_of, content }), listed) {
+                            match (learner.ask(Request::Install { name, as_of, piece }), listed) {
                                 (Answer::Installed(true), _) => taken += 1,
                                 (_, true) => stale += 1,
                                 (_, false) => bare += 1,
@@ -1737,16 +2046,27 @@ mod tests {
                 // What is listed is missing as of the last entry that the
                 // log has passed which is of it, or of a later one (4.3)
                 let mine = learner.group();
-                for ((_, object), x) in &mine.missing {
+                for (name, Lack { x, fill }) in &mine.missing {
+                    let object = &name.1;
                     let passed = (mine.base..mine.applied).rev().find(|at| entries[*at as usize].0.object() == *object);
                     assert!(passed.is_none_or(|at| at < *x), "seed {seed}: {object:?} as of {x}, {passed:?}");
+                    // and as far as it is filled, it is the object as the
+                    // entries that are applied leave it
+                    let Some(fill) = fill else { continue };
+                    let at = all.iter().position(|of| of == object).expect("one of them");
+                    let is = below(&history[mine.applied as usize][at], fill);
+                    let has = match &mine.held[name].1 {
+                        Data::Blob(bytes, _) => Data::Blob(bytes.clone(), 1),
+                        Data::Map(keys) => below(&Content::Map(Some((v(0), keys.clone()))), fill),
+                    };
+                    assert_eq!(has, is, "seed {seed}: {object:?} up to {fill:?} with {} applied", mine.applied);
+                    filled += 1;
                 }
 
                 // What it holds whole is the object as the entries that it
                 // has applied leave it (I8)
                 for (at, object) in all.iter().enumerate() {
-                    let fetched = learner.ask(Request::Fetch { object: object.clone() });
-                    if let Answer::Fetched(Ok((as_of, content))) = fetched {
+                    if let Some((as_of, content)) = held(&mut learner, object) {
                         assert_eq!(content, history[as_of as usize][at], "seed {seed}: {object:?} as of {as_of}");
                     }
                 }
@@ -1765,8 +2085,8 @@ mod tests {
                 } else if cursor.is_some() {
                     differ += fill(&mut source, &mut learner, &mut scanned, &mut r);
                 } else if let Some(object) = learner.missing().pop() {
-                    let (name, as_of, content) = fetch(&mut source, object);
-                    let installed = learner.ask(Request::Install { name, as_of, content });
+                    let (name, as_of, piece) = part(&mut source, &learner, object, &mut r);
+                    let installed = learner.ask(Request::Install { name, as_of, piece });
                     assert_eq!(installed, Answer::Installed(true), "seed {seed}");
                 } else {
                     break;
@@ -1780,13 +2100,13 @@ mod tests {
             same(&source, &learner);
 
             // What arrives after that changes nothing
-            for (name, as_of, content) in fetched {
-                let installed = learner.ask(Request::Install { name, as_of, content });
+            for (name, as_of, piece) in fetched {
+                let installed = learner.ask(Request::Install { name, as_of, piece });
                 assert_eq!(installed, Answer::Installed(false), "seed {seed}");
             }
             same(&source, &learner);
         }
-        let seen = [restarts, differ, taken, stale, bare, crashes];
+        let seen = [restarts, differ, taken, stale, bare, crashes, filled];
         assert!(seen.iter().all(|seen| *seen > 100), "{seen:?}");
     }
 }
