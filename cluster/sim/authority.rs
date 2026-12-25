@@ -71,7 +71,10 @@ impl Machine for Node {
 
     fn start(id: NodeId, seed: u64, now: Instant, records: &Records, _: ()) -> Self {
         let ms = Duration::from_millis;
-        let cfg = Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
+        // What placement names for the groups of a run goes into one command
+        // when one node leads, and into several when another does
+        let command = 1 + (seed % 4) as usize;
+        let cfg = Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2, command };
         let a = Authority::new(cfg, seed, now, records).expect("records that the authority wrote");
         assert_eq!(a.id(), id, "the records are another node's");
         Node { a, io: Io::default(), events: Vec::new(), born: seed }

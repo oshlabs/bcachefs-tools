@@ -56,6 +56,8 @@ pub struct Config {
     /// The groups that a store fills at a time, as far as the leader sees
     /// to it: it gives a store no learner beyond them.
     pub fills:    usize,
+    /// About how many changes go into one command: one at the least.
+    pub command:  usize,
 }
 
 /// What became of each change of a command.
@@ -212,11 +214,9 @@ fn leaders(change: &Change) -> bool {
     matches!(change, Change::Register { .. } | Change::Down { .. } | Change::Up { .. } | Change::Name { .. })
 }
 
-/// Heartbeats held for a node, proposals held for all, and about how many
-/// changes go into one command.
+/// Heartbeats held for a node, and proposals held for all.
 const BEATS: usize = 4;
 const QUEUE: usize = 1024;
-const BATCH: usize = 256;
 
 impl Lead {
     fn take(&mut self, from: NodeId, id: u64, changes: Vec<Change>) {
@@ -234,7 +234,7 @@ impl Lead {
     }
 
     /// What the leader has to change itself.
-    fn duties(&mut self, map: &Map, now: Instant) -> Vec<Change> {
+    fn duties(&mut self, map: &Map, now: Instant, cfg: &Config) -> Vec<Change> {
         let settings = map.settings();
         self.nodes.retain(|id, _| map.nodes().contains_key(id));
 
@@ -293,7 +293,7 @@ impl Lead {
 
         // P2
         for id in &self.orphans {
-            if changes.len() >= BATCH {
+            if changes.len() >= cfg.command {
                 break;
             }
             let Some(g) = map.groups().get(id).filter(|g| g.primary().is_none()) else { continue };
@@ -312,7 +312,7 @@ impl Lead {
     /// map does not have, a step for each group that is not at its target
     /// and has one to take. Placement goes by the targets that the map has,
     /// so it is asked again when those that it named are there.
-    fn place(&mut self, map: &Map, fills: usize) -> Vec<Change> {
+    fn place(&mut self, map: &Map, cfg: &Config) -> Vec<Change> {
         if self.plan.is_empty() && self.stale {
             let other = |(id, (target, home)): &(GroupId, (placement::Target, NodeId))| {
                 let g = &map.groups()[id];
@@ -323,7 +323,7 @@ impl Lead {
             self.stale = false;
         }
         if !self.plan.is_empty() {
-            return self.plan.drain(..self.plan.len().min(BATCH)).collect();
+            return self.plan.drain(..self.plan.len().min(cfg.command)).collect();
         }
 
         // A learner that nobody fills takes no turn from one that can be
@@ -333,10 +333,10 @@ impl Lead {
         learners.for_each(|(n, _)| *filling.entry(*n).or_default() += 1);
         let mut changes = Vec::new();
         for id in &self.moving {
-            if changes.len() >= BATCH {
+            if changes.len() >= cfg.command {
                 break;
             }
-            let step = placement::step(map, *id, |n| filling.get(&n).is_none_or(|groups| *groups < fills));
+            let step = placement::step(map, *id, |n| filling.get(&n).is_none_or(|groups| *groups < cfg.fills));
             if let Some(Change::AddLearner { node, .. }) = &step {
                 *filling.entry(*node).or_default() += 1;
             }
@@ -346,10 +346,10 @@ impl Lead {
     }
 
     /// What others ask for goes after the leader's own @changes.
-    fn fill(&mut self, changes: &mut Vec<Change>) -> Flight {
+    fn fill(&mut self, changes: &mut Vec<Change>, cfg: &Config) -> Flight {
         let mut flight = Flight { own: changes.len(), ..Flight::default() };
         while let Some(p) = self.queue.front() {
-            if !flight.parts.is_empty() && changes.len() + p.changes.len() > BATCH {
+            if !flight.parts.is_empty() && changes.len() + p.changes.len() > cfg.command {
                 break;
             }
             let p = self.queue.pop_front().expect("the front");
@@ -778,7 +778,7 @@ impl Authority {
         lead.dirty = false;
 
         let mut out = Out::default();
-        let mut changes = lead.duties(&self.map, now);
+        let mut changes = lead.duties(&self.map, now, &self.cfg);
         let mut voters = None;
         let turn = !lead.stepped || lead.queue.is_empty();
         if changes.is_empty() && turn && now >= lead.looked + self.cfg.round && self.raft.voters_settled() {
@@ -810,9 +810,9 @@ impl Authority {
                 // After what the leader has to change, a group is not as
                 // placement saw it
                 if changes.is_empty() {
-                    changes = lead.place(&self.map, self.cfg.fills);
+                    changes = lead.place(&self.map, &self.cfg);
                 }
-                let flight = lead.fill(&mut changes);
+                let flight = lead.fill(&mut changes, &self.cfg);
                 (!changes.is_empty()).then(|| {
                     let index = self.raft.propose(now, Bytes(wire::pack(&changes)), io, &mut out);
                     Flight { index: index.expect("this node leads"), ..flight }
@@ -977,6 +977,8 @@ mod tests {
     type Records = BTreeMap<RecordKey, Vec<u8>>;
     type Park = fn(NodeId, NodeId, &msg::Message) -> bool;
 
+    const COMMAND: usize = 256;
+
     fn n(id: u32) -> NodeId {
         NodeId(id)
     }
@@ -1072,7 +1074,7 @@ mod tests {
             let m = self.nodes.get_mut(&n(id)).unwrap();
             m.starts += 1;
             let (election, round, retry) = (ms(1000), ms(100), ms(300));
-            let cfg = Config { election, round, retain: 64, batch: self.batch, retry, fills: 2 };
+            let cfg = Config { election, round, retain: 64, batch: self.batch, retry, fills: 2, command: COMMAND };
             m.a = Some(Authority::new(cfg, id as u64 * 1000 + m.starts, self.now, &m.records).unwrap());
         }
 
@@ -1724,11 +1726,12 @@ mod tests {
         let rises = |b: &mut Bench, heard: Instant| {
             let (map, now) = (b.led().clone(), b.now);
             let (incarnation, nonce) = (map.nodes()[&n(3)].incarnation, map.nodes()[&n(3)].nonce);
-            let lead = b.nodes.get_mut(&n(1)).unwrap().a.as_mut().unwrap().lead.as_mut().unwrap();
+            let a = b.nodes.get_mut(&n(1)).unwrap().a.as_mut().unwrap();
+            let lead = a.lead.as_mut().unwrap();
             let known = lead.nodes.entry(n(3)).or_default();
             known.heard = Some(heard);
             known.beats.push_back(Beat { incarnation, nonce, sent: now, round: 0 });
-            let changes = lead.duties(&map, now);
+            let changes = lead.duties(&map, now, &a.cfg);
             lead.nodes.remove(&n(3));
             changes.contains(&Change::Up { node: n(3) })
         };
@@ -1962,7 +1965,7 @@ mod tests {
             Event::Applied { changes, .. } => changes.len(),
             _ => 0,
         };
-        assert_eq!(b.nodes[&n(1)].events.iter().map(changes).max(), Some(BATCH));
+        assert_eq!(b.nodes[&n(1)].events.iter().map(changes).max(), Some(COMMAND));
         assert!(b.led().groups().values().all(|g| g.target == stores(&[(1, 1), (2, 1)])));
     }
 
@@ -2648,7 +2651,7 @@ mod tests {
             Event::Applied { changes, .. } if !changes.is_empty() => Some(changes.len()),
             _ => None,
         }).collect();
-        assert_eq!(sizes, [1, BATCH, BATCH, BATCH, BATCH]);
+        assert_eq!(sizes, [1, COMMAND, COMMAND, COMMAND, COMMAND]);
         assert!(b.lead().asked.is_empty());
     }
 

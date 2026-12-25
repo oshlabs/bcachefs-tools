@@ -96,11 +96,12 @@ fn settings() -> Settings {
     Settings { heartbeat: ms(100), lease: ms(1500), rho: 50_000, down_out: ms(600_000) }
 }
 
-/// For nodes whose clients try an operation @tries times at the most.
-fn config(tries: u32) -> node::Config {
+/// For nodes whose clients try an operation @tries times at the most, and
+/// that put @command changes into a command when they lead the authority.
+fn config(tries: u32, command: usize) -> node::Config {
     let ms = Duration::from_millis;
     let authority =
-        authority::Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2 };
+        authority::Config { election: ELECTION, round: ms(50), retain: 8, batch: 4, retry: ms(250), fills: 2, command };
     let (resend, idle) = (ms(150), ms(20));
     let (window, bytes) = (4, 3 * PAYLOAD as usize);
     // 3.7: twice the time for which the most patient client tries, at the
@@ -190,7 +191,10 @@ pub struct Host {
 impl Host {
     fn start(seed: u64, now: Instant, store: Model, tries: u32, parts: usize) -> Host {
         let held = store.groups().collect();
-        let node = Node::new(config(tries), seed, now, store.records(), held).expect("records that the node wrote");
+        // The targets of the pool's two groups go into one command when one
+        // node leads the authority, and into two when another does
+        let cfg = config(tries, 1 + (seed % 2) as usize);
+        let node = Node::new(cfg, seed, now, store.records(), held).expect("records that the node wrote");
         Host {
             node,
             io: Io::default(),

@@ -505,8 +505,9 @@ mod tests {
     }
 
     fn cfg() -> Config {
-        let authority =
-            authority::Config { election: ms(1000), round: ms(100), retain: 64, batch: 16, retry: ms(300), fills: 2 };
+        let authority = authority::Config {
+            election: ms(1000), round: ms(100), retain: 64, batch: 16, retry: ms(300), fills: 2, command: 256,
+        };
         let (resend, idle, slow) = (ms(200), ms(20), ms(5000));
         let (window, bytes, queue, chunk, pieces, piece) = (8, 1 << 20, 8, 4, 2, 1 << 20);
         let (kept, repeat, names, steady) = (100, ms(60_000), 2, ms(600_000));
