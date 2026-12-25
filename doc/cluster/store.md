@@ -517,17 +517,19 @@ The contract:
    and only if it is as of the noted entry or a later one (4.3, G12). An
    object is installed in pieces, and the store keeps with what is missing
    how far it is filled: it takes the first piece whatever it holds of the
-   object, and another only where the one before it ended. From where a
-   piece of a map begins, the map has the keys of the piece and no others.
-   With the last piece the object is whole. An entry without payload,
-   damage and a log that starts again leave nothing filled. What a
-   backfill has not reached is not listed: an object there that a scan
-   finds to differ is noted first, and is then missing as of what the
-   replica has applied. Where a log starts again, what was listed before
-   is missing as of the point where it starts. What damage takes is
-   missing as of what the replica has applied then, and is recorded after
-   all that was asked before. So what a replica holds whole is at every
-   moment the object as the entries it has applied leave it (I8).
+   object, in the place of that, and another only where the one before it
+   ended, added to it. What it holds of such an object is the object as
+   the entries that it has applied leave it, as far as it is filled, and a
+   piece that it takes after the first is of that version. With the last
+   piece the object is whole. An entry without payload, damage and a log
+   that starts again leave nothing filled. What a backfill has not reached
+   is not listed: an object there that a scan finds to differ is noted
+   first, and is then missing as of what the replica has applied. Where a
+   log starts again, what was listed before is missing as of the point
+   where it starts. What damage takes is missing as of what the replica
+   has applied then, and is recorded after all that was asked before. So
+   what a replica holds whole is at every moment the object as the entries
+   it has applied leave it (I8).
 6. **Completeness.** The store says when an object stops or starts being
    whole, whatever the cause: damage, an entry applied, a note, an install.
    It says so in the order of the changes, and of what a change does before
