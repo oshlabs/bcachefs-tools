@@ -317,6 +317,15 @@ impl Group {
                     Data::Map(keys) => (*version, keys.len() as u64),
                 })
             })),
+            Request::Versions { object, keys } => Answer::Versions(self.find(object.kind, object.name).map(|held| {
+                held.map(|(version, data)| {
+                    let of = |key: &Bytes| match data {
+                        Data::Map(held) => held.get(key).map(|(version, _)| *version),
+                        Data::Blob(..) => None,
+                    };
+                    (*version, keys.iter().map(of).collect())
+                })
+            })),
             Request::Get { name, keys } => Answer::Got(self.find(Kind::Map, name).map(|map| {
                 map.map(|(_, data)| {
                     let Data::Map(held) = data else { unreachable!("a map") };
@@ -459,6 +468,7 @@ impl Model {
             | Request::ReadLog { .. }
             | Request::Read { .. }
             | Request::Stat { .. }
+            | Request::Versions { .. }
             | Request::Get { .. }
             | Request::ScanKeys { .. }
             | Request::Fetch { .. }
@@ -777,6 +787,15 @@ mod tests {
         let got = vec![None, Some((v(2), bytes("two"))), Some((v(1), bytes("3"))), None];
         assert_eq!(b.ask(get.clone()), Answer::Got(Ok(Some(got))));
         assert_eq!(b.ask(Request::Stat { object: map("m") }), Answer::Stat(Ok(Some((v(2), 2)))));
+        let versions = |b: &mut Bench, object: ObjectId| {
+            b.ask(Request::Versions { object, keys: ["a", "b", "c"].map(bytes).into() })
+        };
+        assert_eq!(versions(&mut b, map("m")), Answer::Versions(Ok(Some((v(2), vec![None, Some(v(2)), Some(v(1))])))));
+        assert_eq!(versions(&mut b, map("none")), Answer::Versions(Ok(None)));
+        // A blob has no keys
+        b.put("m", "blob");
+        assert_eq!(versions(&mut b, blob("m")), Answer::Versions(Ok(Some((v(3), vec![None; 3])))));
+        b.run("m", DELETE, None);
 
         let scan = |b: &mut Bench, from: &str, to: Option<&str>, limit| {
             b.ask(Request::ScanKeys { name: bytes("m"), from: bytes(from), to: to.map(bytes), limit })
@@ -790,12 +809,11 @@ mod tests {
 
         // The blob of that name is another object
         assert_eq!(b.read("m"), Ok(None));
-        b.run("m", DELETE, None);
         assert!(matches!(b.ask(get.clone()), Answer::Got(Ok(Some(_)))));
 
         // A map with no key left is a map still
         b.run("m", Action::Batch, Some(batch(&[("b", None), ("c", None)])));
-        assert_eq!(b.ask(Request::Stat { object: map("m") }), Answer::Stat(Ok(Some((v(4), 0)))));
+        assert_eq!(b.ask(Request::Stat { object: map("m") }), Answer::Stat(Ok(Some((v(5), 0)))));
         b.run("m", Action::Delete { kind: Kind::Map }, None);
         assert_eq!(b.ask(get), Answer::Got(Ok(None)));
     }
@@ -941,6 +959,7 @@ mod tests {
         assert_eq!((b.read("a"), b.read("b"), b.read("w")), (Err(Missing), Err(Missing), has("whole", 2)));
         for object in lost.clone() {
             assert_eq!(b.ask(Request::Stat { object: object.clone() }), Answer::Stat(Err(Missing)));
+            assert_eq!(b.ask(Request::Versions { object: object.clone(), keys: vec![] }), Answer::Versions(Err(Missing)));
             assert_eq!(b.ask(Request::Fetch { object }), Answer::Fetched(Err(Missing)));
         }
         assert_eq!(b.ask(Request::Get { name: bytes("m"), keys: vec![bytes("k")] }), Answer::Got(Err(Missing)));

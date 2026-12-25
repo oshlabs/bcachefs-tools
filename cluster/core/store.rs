@@ -116,6 +116,9 @@ pub enum Request {
     ReadLog { after: u64, upto: u64, payloads: bool },
     Read { name: Bytes, at: u64, len: u64 },
     Stat { object: ObjectId },
+    /// For what a write expects (3.3): the version of the object, and of
+    /// each of @keys if it is a map.
+    Versions { object: ObjectId, keys: Vec<Bytes> },
     Get { name: Bytes, keys: Vec<Bytes> },
     /// The keys from @from to before @to, @limit at most.
     ScanKeys { name: Bytes, from: Bytes, to: Option<Bytes>, limit: u32 },
@@ -161,6 +164,8 @@ pub enum Answer {
     Read(Found<(Bytes, u64, Version)>),
     /// The version, and the size: the bytes of a blob, the keys of a map.
     Stat(Found<(Version, u64)>),
+    /// The version, and that of each key asked for.
+    Versions(Found<(Version, Vec<Option<Version>>)>),
     /// What each key asked for has.
     Got(Found<Vec<Option<(Version, Bytes)>>>),
     /// The keys, and whether there are more before @to.
