@@ -936,16 +936,20 @@ impl Checker {
     /// A fault has taken @object from the replica of @group on @id.
     fn lost(&mut self, w: &World<Party>, id: NodeId, group: GroupId, object: ObjectId) {
         w.note(|| format!("{}: a fault takes {object:?} of {group:?}", id.0));
+        self.damaged.insert(object.clone());
+        self.out.damaged += 1;
+        // The node may have dropped the replica in the step that told it
         let store = store(w, id);
+        if !store.groups().any(|held| held == group) {
+            return;
+        }
         let Answer::Loaded(loaded) = store.read(group, Request::Load) else { panic!("no replica") };
         let after = loaded.applied.max(loaded.base);
         let tail = Request::ReadLog { after, upto: loaded.end.max(after), payloads: false };
         let Answer::Log(tail) = store.read(group, tail) else { panic!("no log") };
         let part = |entry: &Entry| matches!(entry.action, Action::Write { .. }) && entry.name == object.name;
         let parts = tail.into_iter().filter(|(entry, _)| part(entry)).map(|(entry, _)| entry.request).collect();
-        self.took.entry((id, group)).or_default().insert(object.clone(), Took { at: self.events, parts });
-        self.damaged.insert(object);
-        self.out.damaged += 1;
+        self.took.entry((id, group)).or_default().insert(object, Took { at: self.events, parts });
     }
 
     /// How many operations of this client have no outcome yet.
