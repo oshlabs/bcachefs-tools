@@ -992,18 +992,21 @@ fn group_of(w: &World<Party>, pool: PoolId, name: &Bytes) -> GroupId {
 /// before it asks its store for anything else, as store.md asks of a shell
 /// (the seam, 6), and the checker hears it too.
 fn damage(w: &mut World<Party>, check: &mut Checker, id: NodeId, fault: impl FnOnce(&mut Model)) {
-    let lists = |w: &World<Party>| -> BTreeSet<(GroupId, ObjectId)> {
-        let store = store(w, id);
+    let lists = |store: &Model| -> BTreeSet<(GroupId, ObjectId)> {
         store.groups().flat_map(|group| missing(store, group).into_iter().map(move |object| (group, object))).collect()
     };
-    let before = lists(w);
-    w.with(id, |party, now| {
+    let took = w.with(id, |party, now| {
         let Party::Host(host) = party else { panic!("no node") };
+        let before = lists(&host.store);
         fault(&mut host.store);
+        // An entry that the node applies when it hears of this may make
+        // whole again what the fault took
+        let took: Vec<_> = lists(&host.store).difference(&before).cloned().collect();
         host.told(now);
         host.serve(now);
+        took
     });
-    for (group, object) in lists(w).difference(&before).cloned().collect::<Vec<_>>() {
+    for (group, object) in took.unwrap_or_default() {
         check.lost(w, id, group, object);
     }
     // What the store has made durable with it, the node may have committed
