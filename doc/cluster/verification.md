@@ -101,8 +101,13 @@ seed that fails.
   for as long as the group stays at its epoch (I17). At the quiet ends
   every group then has to have the target that placement gives it, and
   no step may be left to take for a group whose primary lives, so that
-  each is led from where its target has it led; 200 000 seeds have
-  passed so. Three scenarios are an operator's steps under the same
+  each is led from where its target has it led; a million seeds have
+  passed so. The pools of these runs have four groups at the most, and
+  what placement names for them goes into the map with one command: that
+  the leader keeps what it read from one command to the next, and drops
+  it when something else changes what the targets depend on
+  (protocol.md, 5), is held by the unit tests alone, on a pool of 512
+  groups. Three scenarios are an operator's steps under the same
   faults, with a rest after each step (`operator.rs`): a cluster grows
   from one node to three and shrinks back, its three copies placed at
   every rest as the table in architecture.md has them, and no store
@@ -110,7 +115,7 @@ seed that fails.
   goes for good, and the other leads every group without anyone's doing;
   and of two stores without one, the store that has no vote changes
   nothing and serves nothing while the other is away. Each has passed
-  50 000 seeds. In the second the store is lost while nothing else is
+  a million seeds. In the second the store is lost while nothing else is
   wrong: two copies are for one fault at a time (protocol.md, 3.5).
   The cores of a group, of a node and of a client run under it too
   (`cluster.rs`): one to three stores, with a witness beside two and
@@ -222,11 +227,11 @@ seed that fails.
 - **Flaws.** As for the specification, a run that passes proves little if
   it could not fail. So the code of a core is changed into code that
   breaks a rule, and a unit test has to fail. A tool, cargo-mutants, makes
-  the changes that need no knowledge of the code, some eighteen hundred
+  the changes that need no knowledge of the code, some two thousand
   of them: one operator for another, the body of a function for a value.
   What it does not cover is written out in tables, each rule with the edit
   that breaks it, mostly a statement taken out, a value in the place of
-  another or half of a condition. Those are about 600, most of them the
+  another or half of a condition. Those are some 670, most of them the
   group's, the authority's and the map's. The unit tests catch every rule
   of the tables and every change of the tool, but for a few of the tool's
   that break no rule and are listed with the reason. Both are in
