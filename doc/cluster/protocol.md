@@ -462,6 +462,17 @@ more than the entries that wait to be committed. A replica that could not
 take an entry (G9) acknowledges again when it can, and the primary sends
 from there.
 
+An entry is sent as it is written, and does not wait until the one before
+it is acknowledged. So an entry may reach a replica before the one that it
+follows, or without it. The replica takes no entry without the one before:
+it answers with the position of its log (4.3), and the primary sends again
+at once, in one message, what follows the last entry that the replica
+holds. Until the replica has acknowledged that message, it is sent no entry
+by itself, which could arrive first, and what it says of its log brings
+nothing more. The same holds of what a silent replica is sent again by the
+clock. So a message that arrives out of order costs no wait, and one that
+is lost costs a wait for the clock at the most.
+
 A replica speaks when it is spoken to. So a learner that has every entry
 is sent the commit point again, at intervals, until its promotion is
 proposed: that it has become complete (4.1) it says in the acknowledgement
