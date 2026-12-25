@@ -86,14 +86,14 @@ that is no command passes an epoch as well: a leader's first, and a change
 of the voters.
 
 The leader has one entry on its way at a time, made from the map as it is
-with every entry before it applied. What the leader has to change itself
-goes first. Then a step of the voters (2.5) and what others ask for take
-turns, so that neither keeps the other waiting. A member that is asked for
-a change passes the request on to the leader, and again until it is
-answered; the answer says what the log made of each change, and at which
-epoch. What stands on the leader's knowledge of the leases - a start that
-is registered, a node down or up, a primary named - is refused when anyone
-asks for it.
+with every entry before it applied, and of about so many changes at the
+most (9). What the leader has to change itself goes first. Then a step of
+the voters (2.5) and what others ask for take turns, so that neither keeps
+the other waiting. A member that is asked for a change passes the request
+on to the leader, and again until it is answered; the answer says what the
+log made of each change, and at which epoch. What stands on the leader's
+knowledge of the leases - a start that is registered, a node down or up, a
+primary named - is refused when anyone asks for it.
 
 ### 2.3 Leases
 
@@ -860,13 +860,14 @@ is to lead its groups when it is back.
 The leader reads the targets when it begins to lead, and after every
 change that they depend on: a store that comes up, changes state or is
 described anew, a node that is removed, a new pool or another policy for
-one. It writes what it read into the map, 256 targets with a command. The
-targets that the map has are part of what a reading goes by, so the leader
-reads once more when its own are there, and that reading names nothing.
-What it has yet to write is void when something else changes what the
-targets depend on, and it reads again. So the targets of a pool are those
-of one reading, and not of several that each found a part of the one
-before in the map: those name more copies and more primaries to move.
+one. It writes what it read into the map, a command's worth of targets at
+a time (9). The targets that the map has are part of what a reading goes
+by, so the leader reads once more when its own are there, and that reading
+names nothing. What it has yet to write is void when something else
+changes what the targets depend on, and it reads again. So the targets of
+a pool are those of one reading, and not of several that each found a part
+of the one before in the map: those name more copies and more primaries to
+move.
 
 A group whose in-sync copies are all on stores that are gone gets no
 learner, since nobody could fill it: it stays as it is until one of them
@@ -967,6 +968,7 @@ Defaults to start the simulation with; none is settled.
 | Log retention | 10 000 entries per group, and none younger than twice the retry limit | For recovery from the log; the floor is for request ids (3.7). |
 | Objects under way | 4 for a replica, 16 for a node | Missing objects that are asked for and have yet to come (4.3). |
 | Piece | 1 MiB | The most that a replica gives of an object at a time: bytes of a blob, or keys of a map with their values, and of those one key at the least (4.3). |
+| Changes in a command | 256 | About how many the leader of the authority puts into one entry of its log: its own, and then what others ask for (2.2, 5). |
 | Groups per pool | 256 | Fixed at creation in the first version. |
 | Minimum in sync | 1 of 2, 2 of 3 | The stores that hold a write, at the least, when it is acknowledged. With fewer in sync and up a group commits nothing, and neither a shrink nor placement leaves fewer. The operator's to change (3.5). |
 
