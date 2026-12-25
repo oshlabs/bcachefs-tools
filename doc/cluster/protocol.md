@@ -857,10 +857,18 @@ for that, or when the store that leads it is to keep no copy of it.
 Whether a store is up plays no part: one that fails moves nothing, and
 is to lead its groups when it is back.
 
-The leader reads the targets again when it begins to lead, and after every
+The leader reads the targets when it begins to lead, and after every
 change that they depend on: a store that comes up, changes state or is
 described anew, a node that is removed, a new pool or another policy for
-one. A group whose in-sync copies are all on stores that are gone gets no
+one. It writes what it read into the map, 256 targets with a command. The
+targets that the map has are part of what a reading goes by, so the leader
+reads once more when its own are there, and that reading names nothing.
+What it has yet to write is void when something else changes what the
+targets depend on, and it reads again. So the targets of a pool are those
+of one reading, and not of several that each found a part of the one
+before in the map: those name more copies and more primaries to move.
+
+A group whose in-sync copies are all on stores that are gone gets no
 learner, since nobody could fill it: it stays as it is until one of them
 returns, or an operator forces a learner in (3.5).
 
@@ -998,14 +1006,6 @@ Defaults to start the simulation with; none is settled.
 - **Map deltas.** A client whose map is old is sent the whole map. A node
   has the authority's log, and could send what changed since the epoch
   that the client has.
-- **Targets read again.** The leader writes 256 targets into the map with
-  a command, and reads all of them again before the next (5), from a map
-  that has part of them by then. That takes its time, and it moves a
-  little more than one reading would: when one of 16 stores drains from
-  under 16,384 groups, 1,429 groups get another primary, where one
-  reading names 1,082 and the store led 1,024. A leader that kept what it
-  read, for as long as nothing else changed what the targets go by, would
-  save both.
 - **Reads below the minimum.** A primary that also led the configuration
   before, in the same incarnation, knows the group's commit point and could
   go on answering reads while its own entries wait. The first version does

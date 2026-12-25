@@ -154,9 +154,10 @@ leaves its groups with the others.
 Explicit tables give exact balance on small clusters, where a hash function
 gives poor balance, and leave nothing to keep compatible.
 
-**Cost.** The leader computes the targets of all groups again when a store
-or a policy changes, and then once more for every 256 targets that it
-writes into the map. A computation looks at every group once and, for a
+**Cost.** The leader computes the targets of all groups when a store or a
+policy changes, and once more when it has written them into the map: the
+targets that the map has are part of what a computation goes by, and the
+second names nothing. A computation looks at every group once and, for a
 copy that is to go to another store, at few stores. At rest it takes
 about half a microsecond for a group, whatever the number of stores. The
 measure is the leader's heartbeat: a computation is to keep the leader
@@ -164,21 +165,21 @@ from its other work for less than a tenth of the second between two.
 
 | Stores | Groups | At rest | A store joins | A store drains | A copy more |
 |---|---|---|---|---|---|
-| 4 | 1,024 | 0.4 ms | 1.0 ms, 4 times | 0.6 ms, 4 times | 0.7 ms, 5 times |
-| 16 | 4,096 | 2.1 ms | 3.2 ms, 4 times | 3.5 ms, 4 times | 3.7 ms, 18 times |
-| 64 | 16,384 | 8.2 ms | 11 ms, 4 times | 12 ms, 5 times | 17 ms, 66 times |
-| 256 | 65,536 | 37 ms | 49 ms, 4 times | 50 ms, 5 times | 80 ms, 258 times |
-| 4 | 65,536 | 29 ms | 59 ms, 155 times | 42 ms, 156 times | 49 ms, 257 times |
+| 4 | 1,024 | 0.4 ms | 0.9 ms | 0.5 ms | 0.6 ms |
+| 16 | 4,096 | 2.0 ms | 3.0 ms | 3.0 ms | 3.8 ms |
+| 64 | 16,384 | 8.3 ms | 11 ms | 12 ms | 17 ms |
+| 256 | 65,536 | 42 ms | 55 ms | 52 ms | 76 ms |
+| 4 | 65,536 | 29 ms | 56 ms | 37 ms | 41 ms |
 
-The times are of the longest computation, with how often the leader
-computed, on one core of a desktop processor, for a pool of three copies
-that keeps hosts apart. A pool has 65,536 groups at the most. One that
-keeps racks or disks apart costs the same. One case is over the measure:
-where the racks are of unequal size and no more than the copies, the
-stores of the small racks stay above their shares, and the leader looks
-through their groups in vain. That takes up to 160 ms for 65,536 groups
-on 256 stores, and 35 ms for 16,384. An example of the simulator measures
-all of this, and what moves:
+The times are of the computation that names the targets, on one core of a
+desktop processor, for a pool of three copies that keeps hosts apart. A
+pool has 65,536 groups at the most. One that keeps racks or disks apart
+costs the same. One case is over the measure: where the racks are of
+unequal size and no more than the copies, the stores of the small racks
+stay above their shares, and the leader looks through their groups in
+vain. That takes up to 135 ms for 65,536 groups on 256 stores, and 30 ms
+for 16,384. An example of the simulator measures all of this, and what
+moves:
 
     cargo run --release -p bcachefs-cluster-sim --example placement -- \
         256 65536 3 host
