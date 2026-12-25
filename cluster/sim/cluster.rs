@@ -561,6 +561,9 @@ pub struct Checker {
     /// Of each replica, where its log began and whether it was being
     /// backfilled.
     began:       BTreeMap<(NodeId, GroupId), (u64, bool)>,
+    /// The epoch of its node's map when a replica was last seen to be
+    /// dropped.
+    gone:        BTreeMap<(NodeId, GroupId), Epoch>,
     out:         Outcome,
 }
 
@@ -603,6 +606,7 @@ impl Checker {
                     // One that is made in its place begins anew
                     let dropped = !host.store.groups().any(|held| held == group);
                     if dropped && self.began.remove(&(id, group)).is_some() {
+                        self.gone.insert((id, group), host.node.authority().map().epoch());
                         self.held.remove(&(id, group));
                         self.out.dropped += 1;
                     }
@@ -706,8 +710,8 @@ impl Checker {
             let bytes = history::write(op).and_then(|(.., bytes)| bytes);
             let one = Request::ReadLog { after: seq - 1, upto: seq, payloads: true };
             // A member that the map has taken from the group since has
-            // dropped what it held
-            let has = |member: &&NodeId| newest(w).groups()[&group].replicas.contains_key(*member);
+            // dropped what it held, and may be a replica of the group anew
+            let has = |member: &&NodeId| self.gone.get(&(**member, group)).is_none_or(|gone| *gone <= config.epoch);
             for member in members.iter().filter(has) {
                 let store = store(w, *member);
                 // What its log does not reach it does not hold
