@@ -29,7 +29,8 @@ checkers and the code can refer to them.
 A Raft group. Its state machine is the cluster map; a command changes the
 map and gives it the next epoch. The implementation is our own and small:
 leader election with pre-vote, log replication, snapshots (the whole map),
-membership changes one server at a time, and non-voting followers.
+membership changes one server at a time, non-voting followers, and a lead
+that can be handed over.
 
 The leader sends an entry to a member once. While entries are on their
 way to a member it is sent no others: what is proposed meanwhile goes
@@ -39,6 +40,16 @@ those on their way. A member that does not hold what an append begins
 after says how far its log goes, and is sent the entries from there
 again. So a member that is slow or away is sent one append a round, and
 no answer sets off more than one append to a member.
+
+A leader can hand the lead over. It asks a voter that holds its whole log,
+the one that answered last, to stand for election. That voter stands at
+once, without asking first whether it would win, and its request for votes
+says that the leader asked for it: a member that hears the leader gives no
+vote otherwise. The leader leads until another does, and proposes nothing
+meanwhile, since with an entry more the log of the voter that it asked
+would be too short to win. If it still leads an election timeout later, it
+goes on as before. What the leases stand on is untouched (2.3): the rounds,
+and the time since a leader began to lead.
 
 A store node keeps its Raft state in its instance, in the cluster
 personality's state btree. A witness keeps it in a file.
@@ -147,6 +158,11 @@ map is applied that far.
   holds its registration: no map it applied before the restart is newer,
   and it may not have kept the last of them.
 - **Down and up.** By lease, 2.3. Going down changes the node's groups, 3.5.
+- **Stop.** A node that is stopped on purpose says so first. If it leads
+  the authority it hands the lead over (2.1), so that the others need not
+  wait for an election timeout to find out. Its groups go to others as
+  after a crash: when its lease has run out, or when it has started again.
+  A stop that lets them go first is the node shell's (plan.md, phase 4).
 - **Draining and out.** The operator drains a store: placement moves its
   replicas elsewhere, if there is an elsewhere, and the store serves until
   they are there. A store that is in and stays down for long is put out by
@@ -188,9 +204,14 @@ log, and the map marks the votes as the entry is applied. A node is added
 before one is removed. A vote goes to a node that follows: it has answered
 since the leader last looked, and holds what was committed then. Of the
 nodes to remove, one that does not follow goes first and the leader itself
-last; a leader that has given its own vote away steps down, and the others
-elect one. A step is taken only when most of the voters after it follow,
+last. A step is taken only when most of the voters after it follow,
 because nothing is committed after it until they have it.
+
+The step that takes the leader's own vote is not the leader's to take. It
+hands the lead over (2.1), and the voter that leads then takes the step, so
+that at no time the cluster is without a leader. If no voter comes to lead
+within an election timeout, the leader gives its vote away after all and
+steps down, and the others elect one.
 
 **Two nodes without a witness** are not a supported cluster, and the
 command line sets none up unless it is forced to. The state has to be safe

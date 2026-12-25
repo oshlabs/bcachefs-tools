@@ -72,21 +72,26 @@ the long runs are made by hand when a phase ends. Still to come: a job that
 runs seeds on a schedule, and a tool that shrinks the fault schedule of a
 seed that fails.
 
-- **State.** The cores of the authority run under it, in `cluster/sim/`:
-  Raft; the map, fed changes that a seed makes up; and the authority, which
-  is the two together with the leases, the joins and the voters. For the
-  authority a cluster grows from one node to as many as six while nodes
-  crash, pause, stall on their disks and lose their links, on clocks that
-  drift as far as the bound allows. After every event each node is held
-  against the map that the log makes, and the nodes against each other:
-  claim A, and that no two nodes would act as the primary of a group. When
-  the faults end the cluster has to settle and to answer whoever asks, and
-  once more after fewer than half of the voters have gone for good. So it
-  is shown safe throughout and live at its quiet ends, not among the
-  faults. A leader of Raft is held to send an entry to a member once, and
-  again only when the member has said that it does not hold what it was
-  sent (protocol.md, 2.1). Raft and the authority have each passed a
-  million seeds, as release builds with debug assertions on.
+- **State.** The cores of the authority run under it, in
+  `cluster/sim/`: Raft; the map, fed changes that a seed makes up; and
+  the authority, which is the two together with the leases, the joins
+  and the voters. For the authority a cluster grows from one node to as
+  many as six while nodes crash, are stopped on purpose, pause, stall on
+  their disks and lose their links, on clocks that drift as far as the
+  bound allows. After every event each node is held against the map that
+  the log makes, and the nodes against each other: claim A, and that no
+  two nodes would act as the primary of a group. When the faults end the
+  cluster has to settle and to answer whoever asks, and once more after
+  fewer than half of the voters have gone for good. So it is shown safe
+  throughout and live at its quiet ends, not among the faults. A leader
+  of Raft is held to send an entry to a member once, and again only when
+  the member has said that it does not hold what it was sent
+  (protocol.md, 2.1). Now and then it hands the lead over; and on a
+  network that loses nothing, in a scenario of its own, another node
+  then leads the next term in a quarter of the least that an election
+  waits, eight times in a run, with no leader in a term beside those.
+  Raft and the authority have each passed a million seeds, as release
+  builds with debug assertions on.
   Where the group cores would be, this simulator stands in for them: a
   store raises its copies as its target has them, and a primary promotes
   the learners that it would have filled and lets go of a group that
