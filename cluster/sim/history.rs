@@ -12,7 +12,11 @@
 //!   answered is the entry that the answer names, committed when the answer
 //!   came (G6). The entries are committed in their order, so a write that
 //!   was answered before another was asked is before it in the log;
-//! - a write that was refused, or never sent, has no entry;
+//! - a write that its node did not take, or that was never sent, has no
+//!   entry;
+//! - the entry of a write changes nothing if the write does not find what
+//!   it expects of its object as the entries before leave it, and then
+//!   alone; its client is told which of the two it is (3.3);
 //! - a read gives its object as it was after an entry that was committed
 //!   when the answer came, and not as it was before one that was committed
 //!   when the read was asked (3.4).
@@ -51,8 +55,11 @@ pub struct History {
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Checked {
-    pub writes: usize,
-    pub reads:  usize,
+    /// The writes that were answered, of those the ones that were refused,
+    pub writes:  usize,
+    pub refused: usize,
+    /// and the reads that were.
+    pub reads:   usize,
 }
 
 /// What a write is in the log, and the bytes that it brings.
@@ -66,14 +73,37 @@ pub(crate) fn write(op: &Op) -> Option<(&Bytes, Action, Option<Bytes>)> {
     }
 }
 
+/// The bytes that @entry has, the entry of a write that asked for @op: none
+/// if the write was refused.
+pub(crate) fn bytes(op: &Op, entry: &Entry) -> Option<Bytes> {
+    let refused = matches!(entry.action, Action::Refused { .. });
+    write(op).and_then(|(.., bytes)| bytes).filter(|_| !refused)
+}
+
 /// @store, which has applied the entries before @seq, takes @entry with the
 /// bytes that its request brought, and applies it.
 pub(crate) fn apply(asked: &BTreeMap<RequestId, Asked>, store: &mut Model, group: GroupId, seq: u64, entry: &Entry) {
     let asked = asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}"));
-    let bytes = write(&asked.op).and_then(|(.., bytes)| bytes);
-    let payload = bytes.map_or(Payload::Absent, Payload::Inline);
+    let payload = bytes(&asked.op, entry).map_or(Payload::Absent, Payload::Inline);
     store.request(group, Request::Append { entries: vec![(entry.clone(), payload)] });
     store.request(group, Request::Apply { upto: seq });
+}
+
+/// 3.3: whether the write @op finds what it expects in @store, which has
+/// applied the entries before its own.
+fn finds(store: &Model, group: GroupId, op: &Op) -> bool {
+    let none = BTreeMap::new();
+    let (expect, keys) = match op {
+        Op::Put { expect, .. } | Op::Write { expect, .. } | Op::Delete { expect, .. } => (expect, &none),
+        Op::Batch { expect, keys, .. } => (expect, keys),
+        read => panic!("{read:?} is no write"),
+    };
+    let versions = Request::Versions { object: op.object(), keys: keys.keys().cloned().collect() };
+    let Answer::Versions(Ok(held)) = store.read(group, versions) else {
+        panic!("a store that has applied every entry has no {:?}", op.object())
+    };
+    let (object, of_keys) = held.map_or((None, vec![None; keys.len()]), |(version, keys)| (Some(version), keys));
+    expect.is_none_or(|expect| expect.holds(object)) && keys.values().zip(of_keys).all(|(expect, is)| expect.holds(is))
 }
 
 /// What a read gives of a store that has applied the entries up to some
@@ -147,8 +177,10 @@ impl History {
             assert!(log.is_sorted_by_key(|(_, at)| *at), "entries of {group:?} that were not committed in their order");
             for (seq, (entry, at)) in (1..).zip(log) {
                 let asked = self.asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}"));
-                let is = write(&asked.op).map(|(name, action, _)| (name, action));
-                assert_eq!(is, Some((&entry.name, entry.action)), "{entry:?} is not what {:?} asks for", asked.op);
+                let is = write(&asked.op).is_some_and(|(name, action, _)| {
+                    *name == entry.name && [action, Action::Refused { kind: action.kind() }].contains(&entry.action)
+                });
+                assert!(is, "{entry:?} is not what {:?} asks for", asked.op);
                 let own = self.group(asked.pool, of, &asked.op);
                 assert_eq!(own, *group, "{entry:?} is in a group that is not its own");
                 assert!(asked.sent <= *at, "{entry:?} was committed at {at}, and asked for at {}", asked.sent);
@@ -157,11 +189,15 @@ impl History {
                 }
 
                 match &asked.done {
-                    Some((told, Outcome::Done(Done::Written { version }))) => {
-                        let is = Version { epoch: entry.epoch, seq };
-                        assert_eq!(*version, is, "{:?} was answered with another entry than its own", entry.request);
+                    Some((told, Outcome::Done(done @ (Done::Written { .. } | Done::Refused)))) => {
+                        let is = match entry.action {
+                            Action::Refused { .. } => Done::Refused,
+                            _ => Done::Written { version: Version { epoch: entry.epoch, seq } },
+                        };
+                        assert_eq!(*done, is, "the answer of {:?} is not what its entry says", entry.request);
                         assert!(at <= told, "G6: {:?} was answered at {told}, and committed at {at}", entry.request);
                         checked.writes += 1;
+                        checked.refused += (is == Done::Refused) as usize;
                     }
                     Some((_, Outcome::GaveUp { sent: true } | Outcome::Unfound)) | None => {}
                     Some((_, other)) => panic!("{:?} has an entry, and its client was told {other:?}", entry.request),
@@ -186,9 +222,17 @@ impl History {
                     read.found |= *read.gave == self::read(store, *group, read.op);
                 }
             };
-            self.replay(*group, of, log, |store, entry| match entry {
-                None => reads.values_mut().for_each(|reads| see(store, reads, 0)),
-                Some((object, count)) => reads.get_mut(object).into_iter().for_each(|reads| see(store, reads, count)),
+            let mut next = log.iter();
+            self.replay(*group, of, log, |store, entry| {
+                match entry {
+                    None => reads.values_mut().for_each(|reads| see(store, reads, 0)),
+                    Some((object, count)) => reads.get_mut(object).into_iter().for_each(|reads| see(store, reads, count)),
+                }
+                if let Some((entry, _)) = next.next() {
+                    let op = &self.asked[&entry.request].op;
+                    let (finds, refused) = (finds(store, *group, op), matches!(entry.action, Action::Refused { .. }));
+                    assert!(finds != refused, "3.3: {op:?} finds what it expects: {finds}, and its entry is {entry:?}");
+                }
             });
             for read in reads.values().flatten() {
                 let Read { id, op, gave, from, upto, found } = read;
@@ -199,7 +243,7 @@ impl History {
 
         for (id, asked) in &self.asked {
             if let (Some(_), Some((_, Outcome::Done(done)))) = (write(&asked.op), &asked.done) {
-                assert!(matches!(done, Done::Written { .. }), "{id:?}, a write, was answered {done:?}");
+                assert!(matches!(done, Done::Written { .. } | Done::Refused), "{id:?}, a write, was answered {done:?}");
                 assert!(entry_of.contains_key(id), "{id:?} was answered {done:?}, and has no entry");
             }
         }
@@ -211,7 +255,7 @@ impl History {
 mod tests {
     use bcachefs_cluster_core::ids::Epoch;
     use bcachefs_cluster_core::map::{Apart, Policy};
-    use bcachefs_cluster_core::object::{HashKey, Kind};
+    use bcachefs_cluster_core::object::{Expect, HashKey, Kind};
 
     use super::*;
 
@@ -247,6 +291,21 @@ mod tests {
         Op::Put { name: bytes("a"), data: bytes(data), expect: None }
     }
 
+    /// A put of "new" that expects this of the blob.
+    fn expects(expect: Expect) -> Op {
+        Op::Put { name: bytes("a"), data: bytes("new"), expect: Some(expect) }
+    }
+
+    /// A batch on the map "m" that expects this of its keys.
+    fn batch(pairs: &[(&str, &str)], keys: &[(&str, Expect)]) -> Op {
+        Op::Batch {
+            name:   bytes("m"),
+            batch:  pairs.iter().map(|(key, value)| (bytes(key), Some(bytes(value)))).collect(),
+            expect: None,
+            keys:   keys.iter().map(|(key, expect)| (bytes(key), *expect)).collect(),
+        }
+    }
+
     fn get() -> Op {
         Op::Read { name: bytes("a"), at: 0, len: 9 }
     }
@@ -267,6 +326,13 @@ mod tests {
             let (name, action, _) = write(&self.h.asked[&rid(number)].op).expect("a write");
             let entry = Entry { epoch: Epoch(4), request: rid(number), name: name.clone(), action };
             self.h.logs.entry(GROUP).or_default().push((entry, at));
+        }
+
+        /// ... or the entry of a write that was refused.
+        fn refuses(&mut self, number: u64, at: u64) {
+            self.commits(number, at);
+            let (entry, _) = self.h.logs.get_mut(&GROUP).unwrap().last_mut().unwrap();
+            entry.action = Action::Refused { kind: entry.action.kind() };
         }
 
         fn check(&self) -> Checked {
@@ -302,7 +368,7 @@ mod tests {
         b.asks(9, put("lost"), 61, None);
         b.asks(10, put("large"), 61, Some((62, Outcome::TooLarge)));
         b.asks(11, get(), 61, Some((70, Outcome::GaveUp { sent: true })));
-        assert_eq!(b.check(), Checked { writes: 2, reads: 6 });
+        assert_eq!(b.check(), Checked { writes: 2, refused: 0, reads: 6 });
 
         // A write that its client gave up may have its entry all the same,
         // and so may one of a blob that was unfound
@@ -314,7 +380,89 @@ mod tests {
         b.commits(13, 81);
         b.asks(14, get(), 90, Some((95, got("four", 5))));
         b.asks(16, get(), 90, Some((95, Outcome::Unfound)));
-        assert_eq!(b.check(), Checked { writes: 2, reads: 7 });
+        assert_eq!(b.check(), Checked { writes: 2, refused: 0, reads: 7 });
+    }
+
+    #[test]
+    fn a_history_of_writes_that_find_what_they_expect_or_change_nothing_holds() {
+        let refused = Outcome::Done(Done::Refused);
+        let mut b = two();
+        b.asks(3, expects(Expect::Absent), 61, Some((63, refused.clone())));
+        b.refuses(3, 62);
+        b.asks(4, expects(Expect::At { version: version(1) }), 64, Some((66, refused.clone())));
+        b.refuses(4, 65);
+        b.asks(5, expects(Expect::At { version: version(2) }), 67, Some((69, written(5))));
+        b.commits(5, 68);
+        b.asks(6, get(), 70, Some((71, got("new", 5))));
+        // A batch, and what it expects of keys that it sets or leaves
+        b.asks(7, batch(&[("k", "1")], &[("k", Expect::Absent)]), 72, Some((74, written(6))));
+        b.commits(7, 73);
+        let keys = [("k", Expect::At { version: version(6) }), ("l", Expect::Present)];
+        b.asks(8, batch(&[("l", "2")], &keys), 75, Some((77, refused)));
+        b.refuses(8, 76);
+        b.asks(9, batch(&[("l", "2")], &keys[..1]), 78, Some((80, written(8))));
+        b.commits(9, 79);
+        // One that nobody answered has its entry all the same
+        b.asks(10, expects(Expect::Absent), 81, None);
+        b.refuses(10, 82);
+        assert_eq!(b.check(), Checked { writes: 8, refused: 3, reads: 1 });
+    }
+
+    #[test]
+    #[should_panic(expected = "3.3")]
+    fn a_write_that_finds_what_it_expects_is_not_refused() {
+        let mut b = two();
+        b.asks(3, expects(Expect::At { version: version(2) }), 61, None);
+        b.refuses(3, 62);
+        b.check();
+    }
+
+    #[test]
+    #[should_panic(expected = "3.3")]
+    fn a_write_that_does_not_find_what_it_expects_changes_nothing() {
+        let mut b = two();
+        b.asks(3, expects(Expect::At { version: version(1) }), 61, None);
+        b.commits(3, 62);
+        b.check();
+    }
+
+    #[test]
+    #[should_panic(expected = "3.3")]
+    fn a_batch_that_does_not_find_a_key_as_it_expects_changes_nothing() {
+        let mut b = Bench::default();
+        b.asks(1, batch(&[("k", "1")], &[]), 10, None);
+        b.commits(1, 20);
+        b.asks(2, batch(&[("l", "2")], &[("k", Expect::Present), ("l", Expect::Present)]), 30, None);
+        b.commits(2, 40);
+        b.check();
+    }
+
+    #[test]
+    #[should_panic(expected = "not what its entry says")]
+    fn a_write_that_was_refused_is_answered_so() {
+        let mut b = two();
+        b.asks(3, expects(Expect::Absent), 61, Some((63, written(3))));
+        b.refuses(3, 62);
+        b.check();
+    }
+
+    #[test]
+    #[should_panic(expected = "not what its entry says")]
+    fn a_write_that_was_carried_out_is_answered_so() {
+        let mut b = two();
+        b.asks(3, expects(Expect::Present), 61, Some((63, Outcome::Done(Done::Refused))));
+        b.commits(3, 62);
+        b.check();
+    }
+
+    #[test]
+    #[should_panic(expected = "is not what")]
+    fn the_entry_of_a_write_that_was_refused_is_on_its_object() {
+        let mut b = two();
+        b.asks(3, expects(Expect::Absent), 61, None);
+        b.refuses(3, 62);
+        b.h.logs.get_mut(&GROUP).unwrap()[2].0.action = Action::Refused { kind: Kind::Map };
+        b.check();
     }
 
     #[test]
@@ -360,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "another entry")]
+    #[should_panic(expected = "not what its entry says")]
     fn a_write_is_answered_with_its_entry() {
         let mut b = two();
         b.h.asked.get_mut(&rid(2)).unwrap().done = Some((60, written(1)));
@@ -385,7 +533,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "was told TooLarge")]
-    fn a_write_that_was_refused_has_no_entry() {
+    fn a_write_that_a_node_did_not_take_has_no_entry() {
         let mut b = two();
         b.h.asked.get_mut(&rid(2)).unwrap().done = Some((60, Outcome::TooLarge));
         b.check();

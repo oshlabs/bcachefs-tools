@@ -56,7 +56,7 @@ use bcachefs_cluster_core::map::{self, About, Apart, Change, Kind, Map, Policy, 
 use bcachefs_cluster_core::model::Model;
 use bcachefs_cluster_core::msg::Message;
 use bcachefs_cluster_core::node::{self, Node};
-use bcachefs_cluster_core::object::{self, Action, HashKey, Limits, NameHash, ObjectId, Op, RequestId};
+use bcachefs_cluster_core::object::{self, Action, Expect, HashKey, Limits, NameHash, ObjectId, Op, RequestId, Version};
 use bcachefs_cluster_core::placement;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::record::{Persist, RecordOp};
@@ -439,9 +439,12 @@ pub struct Outcome {
     pub stale:      usize,
     pub lost:       usize,
     pub asked:      usize,
-    /// Committed entries, and the writes and reads that were answered.
+    /// Committed entries, the writes that were answered, of those the ones
+    /// that did not find what they expected, and the reads that were
+    /// answered.
     pub entries:    usize,
     pub written:    usize,
+    pub refused:    usize,
     pub read:       usize,
     pub too_large:  usize,
     /// Operations that their client gave up, of those the ones that it had
@@ -477,6 +480,7 @@ impl std::ops::AddAssign for Outcome {
         self.asked += o.asked;
         self.entries += o.entries;
         self.written += o.written;
+        self.refused += o.refused;
         self.read += o.read;
         self.too_large += o.too_large;
         self.gave_up += o.gave_up;
@@ -770,7 +774,7 @@ impl Checker {
         });
         for (seq, (entry, _)) in (have + 1..).zip(new) {
             let op = &asked.get(&entry.request).unwrap_or_else(|| panic!("nobody asked for {entry:?}")).op;
-            let bytes = history::write(op).and_then(|(.., bytes)| bytes);
+            let bytes = history::bytes(op, &entry);
             let one = Request::ReadLog { after: seq - 1, upto: seq, payloads: true };
             // A member that the map has taken from the group since has
             // dropped what it held, and may be a replica of the group anew
@@ -1099,20 +1103,66 @@ fn bytes(rng: &mut Rng, from: u64, to: u64) -> Bytes {
     Bytes((0..rng.range(from, to)).map(|_| b'a' + rng.below(4) as u8).collect())
 }
 
-/// An operation on one of a few objects, so that they meet.
-fn op(rng: &mut Rng) -> Op {
+/// What a write may expect of an object, or of a key of a map: that it is
+/// there, that it is not, or that it is as @version finds it after one of
+/// the entries on the object, the last of them more often than not.
+fn expect(rng: &mut Rng, check: &Checker, object: &ObjectId, version: impl Fn(&Content) -> Option<Version>) -> Expect {
+    let was = check.made.values().find_map(|made| made.was.get(object)).map_or(&[][..], |was| &was[..]);
+    match (rng.below(4), was) {
+        (0, _) => Expect::Absent,
+        (1, _) | (_, []) => Expect::Present,
+        (_, was) => {
+            let at = if rng.chance(2, 3) { was.len() - 1 } else { rng.below(was.len() as u64) as usize };
+            version(&was[at].1).map_or(Expect::Absent, |version| Expect::At { version })
+        }
+    }
+}
+
+/// An operation on one of a few objects, so that they meet. One write in
+/// three expects something of its object, and one batch in two of a key or
+/// two.
+fn op(rng: &mut Rng, check: &Checker) -> Op {
     let name = Bytes(format!("o{}", rng.below(6)).into_bytes());
     let key = |rng: &mut Rng| Bytes(vec![b'k', b'0' + rng.below(5) as u8]);
     let kind = [object::Kind::Blob, object::Kind::Map][rng.below(2) as usize];
+    let whole = |content: &Content| match content {
+        Content::Blob(blob) => blob.as_ref().map(|(version, _)| *version),
+        Content::Map(map) => map.as_ref().map(|(version, _)| *version),
+    };
+    let of = |rng: &mut Rng, kind| {
+        rng.chance(1, 3).then(|| expect(rng, check, &ObjectId { kind, name: name.clone() }, whole))
+    };
     match rng.below(20) {
         // One put in twelve is larger than a node takes
         0..5 if rng.chance(1, 12) => Op::Put { name, data: bytes(rng, PAYLOAD + 1, PAYLOAD + 4), expect: None },
-        0..5 => Op::Put { name, data: bytes(rng, 0, PAYLOAD), expect: None },
-        5..8 => Op::Write { name, at: rng.below(12), data: bytes(rng, 0, 8), expect: None },
-        8 => Op::Delete { object: ObjectId { kind, name }, expect: None },
+        0..5 => {
+            let expect = of(rng, object::Kind::Blob);
+            Op::Put { name, data: bytes(rng, 0, PAYLOAD), expect }
+        }
+        5..8 => {
+            let expect = of(rng, object::Kind::Blob);
+            Op::Write { name, at: rng.below(12), data: bytes(rng, 0, 8), expect }
+        }
+        8 => {
+            let expect = of(rng, kind);
+            Op::Delete { object: ObjectId { kind, name }, expect }
+        }
         9..12 => {
             let set = |rng: &mut Rng| (key(rng), rng.chance(2, 3).then(|| bytes(rng, 0, 4)));
-            Op::Batch { name, batch: (0..rng.range(1, 3)).map(|_| set(rng)).collect(), expect: None, keys: BTreeMap::new() }
+            let batch = (0..rng.range(1, 3)).map(|_| set(rng)).collect();
+            let map = ObjectId { kind: object::Kind::Map, name: name.clone() };
+            let of_key = |rng: &mut Rng| {
+                let key = key(rng);
+                let version = |content: &Content| match content {
+                    Content::Map(Some((_, keys))) => keys.get(&key).map(|(version, _)| *version),
+                    _ => None,
+                };
+                let expect = expect(rng, check, &map, version);
+                (key, expect)
+            };
+            let keys = (0..if rng.chance(1, 2) { rng.range(1, 3) } else { 0 }).map(|_| of_key(rng)).collect();
+            let expect = of(rng, object::Kind::Map);
+            Op::Batch { name, batch, expect, keys }
         }
         12..16 => Op::Read { name, at: rng.below(8), len: rng.below(32) },
         16 => Op::Stat { object: ObjectId { kind, name } },
@@ -1229,7 +1279,8 @@ impl Cluster {
             w.run_until(until, |w| check.check(w));
             let user = users[rng.below(users.len() as u64) as usize];
             if check.open(w, user) < 4 {
-                ask(w, check, user, *pool, op(rng));
+                let op = op(rng, check);
+                ask(w, check, user, *pool, op);
             }
         }
     }
@@ -1407,6 +1458,7 @@ impl Cluster {
         out.asked = asked.len();
         out.entries = check.history.logs.values().map(Vec::len).sum();
         out.written = checked.writes;
+        out.refused = checked.refused;
         out.read = checked.reads;
         out.too_large = count(|done| matches!(done, Some((_, client::Outcome::TooLarge))));
         out.gave_up = count(|done| matches!(done, Some((_, client::Outcome::GaveUp { .. }))));
@@ -1500,7 +1552,8 @@ pub fn run(seed: u64) -> Outcome {
                 }
             }
             _ if check.open(w, user) < 4 => {
-                ask(w, check, user, *pool, op(&mut rng));
+                let op = op(&mut rng, check);
+                ask(w, check, user, *pool, op);
             }
             _ => {}
         }
