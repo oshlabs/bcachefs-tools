@@ -1759,6 +1759,38 @@ pub fn waits(seed: u64) -> Outcome {
     out
 }
 
+/// One run: as waits(), and the first store stays away. The operator has
+/// the pool commit with one store (doc/cluster/protocol.md, 3.5): the second
+/// has the first taken out, and goes on alone. No minimum is raised over
+/// what a group has in sync. With the first store back and in sync, the pool
+/// is to commit with both as before.
+pub fn lowers(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let mut c = Cluster::new(&mut rng, seed, 2, true, (2, 2), TRIES);
+    let (first, second, pool) = (NodeId(1), NodeId(2), c.pool);
+    let policy = move |min: u8| Change::SetPolicy { pool, policy: Policy { copies: 2, min, apart: Apart::Host } };
+    let members = |w: &World<Party>| newest(w).groups().values().map(|g| g.in_sync().count()).collect::<Vec<_>>();
+    let min = |w: &World<Party>| newest(w).pools()[&pool].policy.min;
+    c.load(&mut rng, 2 * SEC);
+    c.w.crash(first);
+    c.load(&mut rng, 3 * SEC);
+
+    change(&mut c.w, second, policy(1));
+    c.load_until(&mut rng, "a group waits for the store that is lost", |w| members(w) == [1, 1]);
+    c.serves(&mut rng);
+    change(&mut c.w, second, policy(2));
+    c.load(&mut rng, SEC);
+    assert_eq!(min(&c.w), 1, "a minimum of two, for groups of one member");
+
+    c.w.start(first);
+    c.load_until(&mut rng, "the store that is back is not in sync", |w| members(w) == [2, 2]);
+    change(&mut c.w, second, policy(2));
+    c.load_until(&mut rng, "the pool commits with one store", |w| min(w) == 2);
+    let out = c.quiet(&mut rng);
+    assert_eq!((out.shrunk, out.promoted), (2, 2));
+    out
+}
+
 /// One run: two stores without a witness, which is what a cluster is left
 /// as when its witness is lost (doc/cluster/protocol.md, 2.5), under load.
 /// One of the two votes. While it is away the other serves nothing, and
@@ -1831,6 +1863,11 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_goes_on_with_the_minimum_that_its_operator_gives_it() {
+        crate::seeds(20, lowers);
+    }
+
+    #[test]
     fn a_store_fetches_from_the_others_what_its_disks_lose() {
         crate::seeds(20, mends);
     }
@@ -1850,6 +1887,7 @@ mod tests {
         assert_eq!(resize(3), resize(3));
         assert_eq!(pair(3), pair(3));
         assert_eq!(waits(3), waits(3));
+        assert_eq!(lowers(3), lowers(3));
         assert_eq!(mends(3), mends(3));
     }
 }
