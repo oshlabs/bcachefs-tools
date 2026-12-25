@@ -554,6 +554,9 @@ pub struct Checker {
     open:        BTreeMap<u64, usize>,
     maps:        BTreeMap<u64, Option<Epoch>>,
     made:        BTreeMap<GroupId, Made>,
+    /// The nodes that had themselves as the primary of each group when the
+    /// last event was checked.
+    primaries:   BTreeMap<GroupId, BTreeSet<NodeId>>,
     held:        BTreeMap<(NodeId, GroupId), Held>,
     /// Of each replica, where its log began and whether it was being
     /// backfilled.
@@ -579,13 +582,21 @@ impl Checker {
             assert!(fetching <= FETCHES, "4.3: the replicas of {id:?} fetch {fetching} objects at one time");
         }
         for group in self.groups.keys().copied().collect::<Vec<_>>() {
-            // A commit point is its primary's before it is another replica's
+            // A commit point is its primary's before it is another replica's.
+            // One whose authority has no other voter may have released the
+            // group by the end of the event in which it committed
+            let was = self.primaries.remove(&group).unwrap_or_default();
+            let mut primaries = BTreeSet::new();
             for (id, host) in hosts() {
-                let named = |replica: &&Group| replica.config().primary.is_some_and(|named| named.node == id);
-                if let Some(replica) = host.node.group(group).filter(named) {
-                    self.committed(w, group, host, replica);
+                let Some(replica) = host.node.group(group) else { continue };
+                if replica.config().primary.is_some_and(|named| named.node == id) {
+                    primaries.insert(id);
+                } else if !was.contains(&id) {
+                    continue;
                 }
+                self.committed(w, group, host, replica);
             }
+            self.primaries.insert(group, primaries);
             let mut leads = None;
             for (id, host) in hosts() {
                 let Some(replica) = host.node.group(group) else {
