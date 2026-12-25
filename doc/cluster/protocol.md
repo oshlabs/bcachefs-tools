@@ -355,14 +355,15 @@ has it is answered once.
   which of the nodes that it counts on are up; and a group is at a new
   epoch when a node of it goes down, or its pool has another minimum. So
   no primary waits for a change that is not to come.
-- **Change of primary.** Planned: P2. On failure: when the authority marks
-  the primary down it names, in the same epoch, another member of *S* that
-  is up, preferring one that is complete (4.1). The new primary has the
-  old one removed before it can commit, or waits for it where the minimum
-  keeps it in. If no other member is up, the group has no primary until
-  one is: the authority names the first member of *S* that comes up,
-  whichever it is, and that one has the others removed as far as the
-  minimum allows.
+- **Change of primary.** Planned: P2, when a member that is to lead the
+  group before its primary is in sync and up (5). On failure: when the
+  authority marks the primary down it names, in the same epoch, another
+  member of *S* that is up, and of those the one that is to lead the group
+  before the others. The new primary has the old one removed before it can
+  commit, or waits for it where the minimum keeps it in. If no other member
+  is up, the group has no primary until one is: the authority names the
+  first member of *S* that comes up, whichever it is, and that one has the
+  others removed as far as the minimum allows.
 - **No member left.** If every member of *S* is down, the group is offline
   until one of them returns. No other replica can be known to have every
   acknowledged write. An operator who knows that they are gone for good
@@ -794,9 +795,10 @@ is made by whoever can tell that it is due:
    the count of one to which it gives fewer, as soon as the group keeps the
    copies its pool wants without them, in sync and on stores that are up.
    A learner that the target no longer names goes at once.
-5. A primary that the target does not name releases the group (P2) once a
-   member that the target keeps is in sync and up. The leader names that
-   member, as it does when a primary fails.
+5. A primary releases the group (P2) once a member that is to lead it
+   before the primary is in sync and up, and the group has been as it is
+   for a while. The leader names that member, as it does when a primary
+   fails.
 
 No step lowers the number of in-sync copies on stores that are up below
 what the pool wants; only a failure does. Nor does a step take a member
@@ -814,6 +816,25 @@ counted for more copies of a group than it has disks for, or asked for
 them. When a store is described anew with fewer disks, the map lowers what
 it counts there and what the targets ask of it, in that command, and
 placement has the copies made elsewhere.
+
+A target also names the store, of those that it gives the group, that is
+to lead it. That store leads the group before the others of the target,
+and those before a member that the target does not keep. The leader goes
+by this order among the members that are in sync and up when it names a
+primary: for one that has failed, that has started again, or that has let
+its group go. And a primary lets go (step 5) when a member that comes
+before it is in sync and up, though not at once. The group has to have
+been as it is for a while (9): since its epoch began, and since a member
+of it last started again or was marked up. So a store that fails again
+and again gets no group back while it does, and one that has started
+again has its groups back when it has stayed up. Until it lets go, the
+primary serves as before.
+
+Placement has each store lead a share of a pool's groups that is its
+share of the pool's copies. It names another store to lead a group only
+for that, or when the store that leads it is to keep no copy of it.
+Whether a store is up plays no part: one that fails moves nothing, and
+is to lead its groups when it is back.
 
 The leader reads the targets again when it begins to lead, and after every
 change that they depend on: a store that comes up, changes state or is
@@ -911,6 +932,7 @@ Defaults to start the simulation with; none is settled.
 | *rho* | 5 % | Bound on clock rate error. |
 | *W* | about 5.5 s | Wait before a node is marked down. |
 | Slow replica | 5 s | Before a primary asks to shrink, and before a replica asks again for what every other replica was asked for in vain (4.3). |
+| Steady | 1 min | For how long a group has been as it is before its primary lets it go to a member that is to lead it sooner (5). |
 | Down to out | 10 min | Before a down store's replicas are rebuilt elsewhere. |
 | Retry limit | 1 min | How long a client repeats a request. A connection that is silent for half of it is given up, and a node that did nothing for half of it was stopped (3.7). |
 | Log retention | 10 000 entries per group, and none younger than twice the retry limit | For recovery from the log; the floor is for request ids (3.7). |

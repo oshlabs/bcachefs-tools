@@ -145,6 +145,12 @@ possible. It then proposes the moves one at a time, as ordinary map
 commands, throttled. Only the moves are replicated; the algorithm that
 chose them is not part of the map and can change freely between releases.
 
+A target says which of its stores is to lead the group, too. Each store
+leads a share of a pool's groups that is its share of the pool's copies.
+A group goes to the store that is to lead it when that store is in sync
+and has stayed up for a while, so a store that fails again and again
+leaves its groups with the others.
+
 Explicit tables give exact balance on small clusters, where a hash function
 gives poor balance, and leave nothing to keep compatible.
 

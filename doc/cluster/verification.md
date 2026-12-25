@@ -87,25 +87,26 @@ seed that fails.
   again only when the member has said that it does not hold what it was
   sent (protocol.md, 2.1). Raft and the authority have each passed a
   million seeds, as release builds with debug assertions on.
-  Where the group cores would be, this simulator stands in for
-  them: a store raises its copies as its target has them, and a primary
-  promotes the learners that it would have filled and lets go of a group
-  that placement takes from it. What they ask for has to be made
-  unless the group has changed by then, and the map by itself is
-  held to the same: a change that it would make for a primary, it
-  has to make for as long as the group stays at its epoch (I17). At
-  the quiet ends every group then has to have the target that
-  placement gives it, and no step may be left to take for a group
-  whose primary lives; 200 000 seeds have passed so. Three
-  scenarios are an operator's steps under the same faults, with a rest
-  after each step (`operator.rs`): a cluster grows from one node to three
-  and shrinks back, its three copies placed at every rest as the table in
-  architecture.md has them; of two stores with a witness one goes for
-  good, and the other leads every group without anyone's doing; and of two
-  stores without one, the store that has no vote changes nothing and
-  serves nothing while the other is away. Each has passed 50 000 seeds. In
-  the second the store is lost while nothing else is wrong: two copies are
-  for one fault at a time (protocol.md, 3.5).
+  Where the group cores would be, this simulator stands in for them: a
+  store raises its copies as its target has them, and a primary promotes
+  the learners that it would have filled and lets go of a group that
+  another member is to lead before it. What they ask for has to be made
+  unless the group has changed by then, and the map by itself is held to
+  the same: a change that it would make for a primary, it has to make
+  for as long as the group stays at its epoch (I17). At the quiet ends
+  every group then has to have the target that placement gives it, and
+  no step may be left to take for a group whose primary lives, so that
+  each is led from where its target has it led; 200 000 seeds have
+  passed so. Three scenarios are an operator's steps under the same
+  faults, with a rest after each step (`operator.rs`): a cluster grows
+  from one node to three and shrinks back, its three copies placed at
+  every rest as the table in architecture.md has them, and no store
+  leading two groups more than another; of two stores with a witness one
+  goes for good, and the other leads every group without anyone's doing;
+  and of two stores without one, the store that has no vote changes
+  nothing and serves nothing while the other is away. Each has passed
+  50 000 seeds. In the second the store is lost while nothing else is
+  wrong: two copies are for one fault at a time (protocol.md, 3.5).
   The cores of a group, of a node and of a client run under it too
   (`cluster.rs`): one to three stores, with a witness beside two and
   perhaps beside three, each a node on a store in memory of its own, with
@@ -186,31 +187,32 @@ seed that fails.
   exactly when the object, as the entries before it left it, was not
   what the write expects (3.3); and a read was told its object as the
   entries left it at some point between its being asked and its being
-  answered (I5). A million seeds have passed so. The scenarios
-  run with groups and clients as well. A cluster grows from one store to
-  three and shrinks under load: a pool of one copy or of two begins on
-  one store, which has two disks and keeps both copies while it is alone;
-  a store that joins is given its share, and a store that leaves is
+  answered (I5). A million seeds have passed so. The scenarios run with
+  groups and clients as well. A cluster grows from one store to three
+  and shrinks under load: a pool of one copy or of two begins on one
+  store, which has two disks and keeps both copies while it is alone; a
+  store that joins is given its share, and a store that leaves is
   drained, stopped when the map has it with no replica and no vote, and
-  removed. After each step every group has its copies where placement has
-  them, in sync, and the store that left holds nothing. The cluster ends
-  on the store that it began on. Of two stores with a witness, the one
-  that leads is lost and the other serves alone, and when the first is
-  back it is filled and in sync again, from the log, or by a backfill
+  removed. After each step every group has its copies where placement
+  has them, in sync, no store leads two groups more than another, and
+  the store that left holds nothing. The cluster ends on the store that
+  it began on. Of two stores with a witness, each has come to lead a
+  group; then one is lost and the other serves alone, and when the first
+  is back it is filled and in sync again, from the log, or by a backfill
   when it was away until the other had dropped what follows its last
-  entries. Of two stores without one, the store without a vote serves
-  nothing while the other is away. One is of the groups alone: with a
-  pool that asks for both copies in sync, the store that is left takes
-  the lost one out of no set and commits nothing, and goes on with both
-  when the first is back. In another the first stays away, and the
-  operator has the pool commit with one store: the second has the
-  first taken out and goes on alone, the minimum is not raised
-  while a group has one member, and it is when the first is back
-  and in sync. And one is of the disks: of three stores with a
-  copy each, a disk dies on one that has two, and is replaced; then a
-  disk of one that leads a group; then a blob meets a media error on each
-  store in turn. No client is told that an object is unfound, and in the
-  end no replica is missing anything: a disk that dies under single local
+  entries, and leads its group again. Of two stores without one, the
+  store without a vote serves nothing while the other is away. One is of
+  the groups alone: with a pool that asks for both copies in sync, the
+  store that is left takes the lost one out of no set and commits
+  nothing, and goes on with both when the first is back. In another the
+  first stays away, and the operator has the pool commit with one store:
+  the second has the first taken out and goes on alone, the minimum is
+  not raised while a group has one member, and it is when the first is
+  back and in sync. And one is of the disks: of three stores with a copy
+  each, a disk dies on one that has two, and is replaced; then a disk of
+  one that leads a group; then a blob meets a media error on each store
+  in turn. No client is told that an object is unfound, and in the end
+  no replica is missing anything: a disk that dies under single local
   copies heals from the other stores. Each has passed 100 000 seeds.
 - **Flaws.** As for the specification, a run that passes proves little if
   it could not fail. So the code of a core is changed into code that
