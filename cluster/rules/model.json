@@ -13,6 +13,16 @@
       ]
     },
     {
+      "name": "the entry of a write that was refused leaves its object missing",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "            (Action::Refused { .. }, _) => {}\n",
+          ""
+        ]
+      ]
+    },
+    {
       "name": "a write changes a blob that is not whole",
       "file": "cluster/core/model.rs",
       "edits": [
@@ -89,6 +99,16 @@
         [
           "                map.0 = version;",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "a key has the version of its map",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                        Data::Map(held) => held.get(key).map(|(version, _)| *version),\n                        Data::Blob(..) => None,",
+          "                        Data::Map(held) => held.get(key).map(|_| *version),\n                        Data::Blob(..) => None,"
         ]
       ]
     },

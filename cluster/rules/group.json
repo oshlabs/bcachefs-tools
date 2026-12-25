@@ -47,8 +47,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        self.apply(point, out);\n        while self.room() {",
-          "        self.apply(self.end, out);\n        while self.room() {"
+          "        self.apply(point, out);\n        self.forget();",
+          "        self.apply(self.end, out);\n        self.forget();"
         ]
       ]
     },
@@ -107,8 +107,18 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        if let Some(seq) = self.requests.get(&id) {",
-          "        if let Some(seq) = self.requests.get(&id).filter(|_| false) {"
+          "        if let Some((seq, refused)) = self.requests.get(&id) {",
+          "        if let Some((seq, refused)) = self.requests.get(&id).filter(|_| false) {"
+        ]
+      ]
+    },
+    {
+      "name": "a write that was refused is told that it was written when it comes again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "Ok(if *refused { Done::Refused } else { Done::Written { version } })",
+          "Ok(if *refused && false { Done::Refused } else { Done::Written { version } })"
         ]
       ]
     },
@@ -127,8 +137,18 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        if waiting.iter().any(|(entry, _)| entry.request == id) {",
-          "        if waiting.iter().any(|(entry, _)| entry.request == id && false) {"
+          "        if lead.waiting.iter().chain(parked).any(|write| write.entry.request == id) {",
+          "        if lead.waiting.iter().filter(|_| false).chain(parked).any(|write| write.entry.request == id) {"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waits for its store is taken a second time",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if lead.waiting.iter().chain(parked).any(|write| write.entry.request == id) {",
+          "        if lead.waiting.iter().chain(parked.filter(|_| false)).any(|write| write.entry.request == id) {"
         ]
       ]
     },
@@ -247,7 +267,7 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        self.requests.retain(|_, seq| *seq <= end);\n",
+          "        self.requests.retain(|_, (seq, _)| *seq <= end);\n",
           ""
         ]
       ]
@@ -743,8 +763,18 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            if bytes.is_none() && !matches!(entry.action, Action::Delete { .. }) {\n                self.unsettled = self.end;\n            }\n",
+          "            if bytes.is_none() && !matches!(entry.action, Action::Delete { .. } | Action::Refused { .. }) {\n                self.unsettled = self.end;\n            }\n",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "the entry of a write that was refused came without bytes that it has to wait for",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "Action::Delete { .. } | Action::Refused { .. }) {\n                self.unsettled = self.end;",
+          "Action::Delete { .. }) {\n                self.unsettled = self.end;"
         ]
       ]
     },
@@ -833,8 +863,18 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            if lead.serving {\n                let version = Version { epoch: entry.epoch, seq };\n                out.reply.push((entry.request, Ok(Done::Written { version })));\n            }",
-          "            let version = Version { epoch: entry.epoch, seq };\n            out.reply.push((entry.request, Ok(Done::Written { version })));"
+          "            if lead.serving {\n                let done = match entry.action {",
+          "            if true {\n                let done = match entry.action {"
+        ]
+      ]
+    },
+    {
+      "name": "a write that was refused is told that it was written",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    Action::Refused { .. } => Done::Refused,\n                    _ => Done::Written { version: Version { epoch: entry.epoch, seq } },",
+          "                    _ => Done::Written { version: Version { epoch: entry.epoch, seq } },"
         ]
       ]
     },
@@ -897,8 +937,28 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            out.reply.extend(was.waiting.into_iter().map(|(entry, _)| busy(entry.request)));\n",
+          "            out.reply.extend(was.waiting.into_iter().map(|write| busy(write.entry.request)));\n",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "a write that waits for its store stays where it is when the epoch changes",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        for (write, _) in mem::take(&mut was.parked).into_values().rev() {\n            was.bytes -= write.bytes.as_ref().map_or(0, |bytes| bytes.0.len());\n            was.waiting.push_front(write);\n        }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "the writes that waited for their store go behind those that waited for room",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            was.waiting.push_front(write);",
+          "            was.waiting.push_back(write);"
         ]
       ]
     },
@@ -1131,8 +1191,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        } else if self.config.leave {\n            // It takes on nothing more, so that it can let the group go\n            out.reply.push((id, Err(Error::Busy)));\n        } else if let Some(error) = self.short(&entry) {",
-          "        } else if let Some(error) = self.short(&entry) {"
+          "        } else if self.config.leave {\n            // It takes on nothing more, so that it can let the group go\n            Some(Error::Busy)\n        } else {",
+          "        } else {"
         ]
       ]
     },
@@ -1221,7 +1281,7 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        self.requests.retain(|_, seq| *seq > upto);\n        self.ask(store::Request::Trim { upto }, out);",
+          "        self.requests.retain(|_, (seq, _)| *seq > upto);\n        self.ask(store::Request::Trim { upto }, out);",
           "        self.ask(store::Request::Trim { upto }, out);"
         ]
       ]
@@ -1849,8 +1909,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        } else if let Some(error) = self.short(&entry) {\n            out.reply.push((id, Err(error)));\n        } else if self.room() {",
-          "        } else if self.room() {"
+          "        } else {\n            self.short(entry)\n        }\n    }",
+          "        } else {\n            None\n        }\n    }"
         ]
       ]
     },
@@ -1859,8 +1919,38 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            match self.short(&entry) {\n                Some(error) => out.reply.push((entry.request, Err(error))),\n                None => self.write(now, entry, bytes, out),\n            }",
-          "            self.write(now, entry, bytes, out);"
+          "            match self.short(&write.entry) {\n                Some(error) => out.reply.push((write.entry.request, Err(error))),\n                None => self.write(now, write, None, out),\n            }",
+          "            self.write(now, write, None, out);"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waited for its store is taken as none would be that came then",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "let turned = if self.leads(now, lease) { self.turns_away(&write.entry) } else { Some(Error::Busy) };",
+          "let turned = (!self.leads(now, lease)).then_some(Error::Busy);"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waited for its store is written without a lease",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "let turned = if self.leads(now, lease) { self.turns_away(&write.entry) } else { Some(Error::Busy) };",
+          "let turned = self.turns_away(&write.entry);"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waits for room is not written when one that waited for its store is turned away",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                (None, _) => out.reply.push((id, Err(self.lacks(&write.entry.object())))),\n            }\n            return self.advance(now, lease, out);",
+          "                (None, _) => out.reply.push((id, Err(self.lacks(&write.entry.object())))),\n            }\n            return;"
         ]
       ]
     },
@@ -1869,8 +1959,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        } else if let Some(error) = self.short(&entry) {\n            out.reply.push((id, Err(error)));\n",
-          "        } else if self.short(&entry).is_some() {\n            out.reply.push((id, Err(Error::Busy)));\n"
+          "        self.listed.contains(&blob).then(|| self.lacks(&blob))",
+          "        self.listed.contains(&blob).then_some(Error::Busy)"
         ]
       ]
     },
@@ -1879,8 +1969,176 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            // 4.6: the object is not whole here, and the others hold none\n            _ if self.unfound.contains(&object) => Err(Error::Unfound),\n",
+          "            // 4.6: the object is not whole here\n            _ => Err(self.lacks(&object)),",
+          "            _ => Err(Error::Busy),"
+        ]
+      ]
+    },
+    {
+      "name": "a write that expects something of an unfound object is told to come again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                (None, _) => out.reply.push((id, Err(self.lacks(&write.entry.object())))),",
+          "                (None, _) => out.reply.push((id, Err(Error::Busy))),"
+        ]
+      ]
+    },
+    {
+      "name": "a write that does not find what it expects is carried out",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            Some(false) => (Entry { action: Action::Refused { kind: write.entry.action.kind() }, ..write.entry }, None),",
+          "            Some(false) => (write.entry, write.bytes),"
+        ]
+      ]
+    },
+    {
+      "name": "a write is held against what its store has applied alone",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let changed = |part: Part| lead.changed.get(&(object.clone(), part));",
+          "        let changed = |part: Part| lead.changed.get(&(object.clone(), part)).filter(|_| false);"
+        ]
+      ]
+    },
+    {
+      "name": "the version of what an entry changed is looked up in the log",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let version = |(version, there): &(Version, bool)| there.then_some(*version);",
+          "        let version = |(version, there): &(Version, bool)| there.then(|| Version { epoch: self.epoch_at(version.seq), ..*version });"
+        ]
+      ]
+    },
+    {
+      "name": "what an entry changed is forgotten while a write waits that asked its store before",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        let known = lead.parked.values().map(|(_, applied)| *applied).fold(self.applied, u64::min);",
+          "        let known = self.applied;"
+        ]
+      ]
+    },
+    {
+      "name": "what two entries changed is forgotten when the first is applied",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if lead.changed.get(&part).is_some_and(|(last, _)| last.seq == seq) {",
+          "                if lead.changed.contains_key(&part) {"
+        ]
+      ]
+    },
+    {
+      "name": "what an entry changed is kept when it is applied",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        self.apply(point, out);\n        self.forget();",
+          "        self.apply(point, out);"
+        ]
+      ]
+    },
+    {
+      "name": "a write that waits for its store has no place in the window",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            lead.held.len() + lead.parked.len() < self.tuning.window && lead.bytes < self.tuning.bytes",
+          "            lead.held.len() < self.tuning.window && lead.bytes < self.tuning.bytes"
+        ]
+      ]
+    },
+    {
+      "name": "the bytes of a write that waits for its store are not counted",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                lead.bytes += write.bytes.as_ref().map_or(0, |bytes| bytes.0.len());\n                lead.parked.insert(asked, (write, self.applied));",
+          "                lead.parked.insert(asked, (write, self.applied));"
+        ],
+        [
+          "            lead.bytes -= write.bytes.as_ref().map_or(0, |bytes| bytes.0.len());\n            let id = write.entry.request;",
+          "            let id = write.entry.request;"
+        ],
+        [
+          "            was.bytes -= write.bytes.as_ref().map_or(0, |bytes| bytes.0.len());\n            was.waiting.push_front(write);",
+          "            was.waiting.push_front(write);"
+        ]
+      ]
+    },
+    {
+      "name": "the entry of a write that was refused changes its object",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        Action::Refused { .. } => Vec::new(),",
+          "        Action::Refused { .. } => vec![(Part::Object, true)],"
+        ]
+      ]
+    },
+    {
+      "name": "a delete leaves its object there",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        Action::Delete { kind: Kind::Blob } => vec![(Part::Object, false)],",
+          "        Action::Delete { kind: Kind::Blob } => vec![(Part::Object, true)],"
+        ]
+      ]
+    },
+    {
+      "name": "a delete of a map leaves its keys as the store has them",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        Action::Delete { kind: Kind::Map } => vec![(Part::Object, false), (Part::Keys, false)],",
+          "        Action::Delete { kind: Kind::Map } => vec![(Part::Object, false)],"
+        ]
+      ]
+    },
+    {
+      "name": "a batch leaves the keys that it deletes",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "(Part::Key(key), value.is_some())",
+          "(Part::Key(key), true)"
+        ]
+      ]
+    },
+    {
+      "name": "a key that was set before its map was deleted is there",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            Some(change) if deleted.is_none_or(|deleted| change.0.seq > deleted) => Some(version(change)),",
+          "            Some(change) => Some(version(change)),"
+        ]
+      ]
+    },
+    {
+      "name": "a key of a map that was deleted is as the store has it",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            _ if deleted.is_some() => Some(None),\n",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "a write that one entry decides asks its store for the rest",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                Some(false) => return Some(false),",
+          "                Some(false) => known = known.and(Some(false)),"
         ]
       ]
     },
