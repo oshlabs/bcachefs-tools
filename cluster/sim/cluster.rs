@@ -130,8 +130,10 @@ const HASTY: [u32; 3] = [4, 12, 12];
 
 /// What a crash leaves of a machine.
 pub enum Disk {
-    /// A node's store, and how often the most patient of its clients tries,
-    Store(Box<Model>, u32),
+    /// A node's store, how often the most patient of its clients tries, and
+    /// how many pieces the store has taken that were not the last of their
+    /// object,
+    Store(Box<Model>, u32, usize),
     /// and of a client, the nodes that it knows to ask for the map, and how
     /// often it tries.
     Seeds(Vec<NodeId>, u32),
@@ -150,7 +152,7 @@ fn disk(ops: Vec<RecordOp>, tries: u32, disks: u8) -> Disk {
     store.persist(Persist { seq: 0, ops });
     store.flush(1);
     store.events();
-    Disk::Store(Box::new(store), tries)
+    Disk::Store(Box::new(store), tries, 0)
 }
 
 enum Due {
@@ -178,10 +180,11 @@ pub struct Host {
     pub born:  u64,
     /// How often the most patient of its clients tries.
     tries:     u32,
+    parts:     usize,
 }
 
 impl Host {
-    fn start(seed: u64, now: Instant, store: Model, tries: u32) -> Host {
+    fn start(seed: u64, now: Instant, store: Model, tries: u32, parts: usize) -> Host {
         let held = store.groups().collect();
         let node = Node::new(config(tries), seed, now, store.records(), held).expect("records that the node wrote");
         Host {
@@ -196,6 +199,7 @@ impl Host {
             clients: BTreeMap::new(),
             born: seed,
             tries,
+            parts,
         }
     }
 
@@ -218,7 +222,9 @@ impl Host {
                 if request == Request::Drop {
                     self.due.retain(|_, due| !matches!(due, Due::Answer(of, ..) if *of == group));
                 }
+                let part = matches!(&request, Request::Install { piece, .. } if piece.next.is_some());
                 let answer = self.store.request(group, request);
+                self.parts += (part && answer == Answer::Installed(true)) as usize;
                 // What the request does to an object the store says before
                 // it answers (store.md, the seam)
                 self.told(now);
@@ -294,7 +300,7 @@ impl Host {
         let reached = rng.below(self.store.asked() as u64 + 1) as usize;
         self.store.flush(reached);
         self.store.crash();
-        Disk::Store(Box::new(self.store), self.tries)
+        Disk::Store(Box::new(self.store), self.tries, self.parts)
     }
 }
 
@@ -338,8 +344,8 @@ impl Machine for Party {
 
     fn start(id: NodeId, seed: u64, now: Instant, _: &Records, disk: Disk) -> Self {
         match disk {
-            Disk::Store(store, tries) => {
-                let host = Host::start(seed, now, *store, tries);
+            Disk::Store(store, tries, parts) => {
+                let host = Host::start(seed, now, *store, tries, parts);
                 assert_eq!(host.node.authority().id(), id, "the store is another node's");
                 Party::Host(Box::new(host))
             }
@@ -416,12 +422,14 @@ pub struct Outcome {
     pub stopped:    usize,
     pub crashes:    usize,
     /// How often a group went to another node, lost a member in sync, and
-    /// had a learner come in; and how often a replica came to hold an
-    /// object that it was missing.
+    /// had a learner come in; how often a replica came to hold an object
+    /// that it was missing, and how often one took a piece of an object
+    /// that was not the last of it.
     pub moved:      usize,
     pub shrunk:     usize,
     pub promoted:   usize,
     pub mended:     usize,
+    pub parts:      usize,
     /// How often a replica dropped the head of its log, and how often one
     /// began its log again, to be backfilled.
     pub trims:      usize,
@@ -471,6 +479,7 @@ impl std::ops::AddAssign for Outcome {
         self.shrunk += o.shrunk;
         self.promoted += o.promoted;
         self.mended += o.mended;
+        self.parts += o.parts;
         self.trims += o.trims;
         self.backfilled += o.backfilled;
         self.added += o.added;
@@ -497,7 +506,7 @@ impl std::ops::AddAssign for Outcome {
 fn store(w: &World<Party>, id: NodeId) -> &Model {
     match (w.machine(id), w.disk(id)) {
         (Some(Party::Host(host)), _) => &host.store,
-        (None, Disk::Store(store, _)) => store,
+        (None, Disk::Store(store, ..)) => store,
         _ => panic!("{id:?} is no node"),
     }
 }
@@ -1466,6 +1475,7 @@ impl Cluster {
             };
             out.raised += replicas.windows(2).filter(more).count();
         }
+        out.parts = hosts.iter().map(|id| host(&w, *id).parts).sum();
         out.asked = asked.len();
         out.entries = check.history.logs.values().map(Vec::len).sum();
         out.written = checked.writes;
@@ -1809,6 +1819,12 @@ mod tests {
     #[test]
     fn a_store_fetches_from_the_others_what_its_disks_lose() {
         crate::seeds(20, mends);
+    }
+
+    #[test]
+    fn what_a_store_fetches_comes_in_pieces() {
+        let parts: usize = (0..4).map(|seed| mends(seed).parts).sum();
+        assert!(parts > 0, "every object came in one piece");
     }
 
     #[test]
