@@ -52,16 +52,16 @@ in the tree that is worked in.
 | Table | Rules |
 |---|---|
 | authority.json | 76 |
-| client.json | 14 |
-| group.json | 148 |
+| client.json | 15 |
+| group.json | 190 |
 | map.json | 65 |
 | model.json | 46 |
-| node.json | 46 |
+| node.json | 47 |
 | placement.json | 31 |
 | raft.json | 23 |
 | voters.json | 19 |
 
-As of 2026-12-24. The unit tests catch every rule, and that is kept: a
+As of 2026-12-25. The unit tests catch every rule, and that is kept: a
 rule comes with a test that catches it. What a simulator notices is not
 kept, since it measures the simulator rather than sets a bar: of 236
 rules that the simulators were run against before the tables were cut,

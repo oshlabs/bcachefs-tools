@@ -141,6 +141,20 @@
           ""
         ]
       ]
+    },
+    {
+      "name": "a client that is told that an object is unfound tries again",
+      "file": "cluster/core/client.rs",
+      "edits": [
+        [
+          "                    Err(Error::Unfound) => Outcome::Unfound,\n",
+          ""
+        ],
+        [
+          "Err(Error::NotPrimary { .. } | Error::Busy | Error::BelowMinimum) => return,",
+          "Err(Error::NotPrimary { .. } | Error::Busy | Error::BelowMinimum | Error::Unfound) => return,"
+        ]
+      ]
     }
   ]
 }

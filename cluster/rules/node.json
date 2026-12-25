@@ -461,6 +461,16 @@
           ".filter(|(has, target)| has.copies <= **target);"
         ]
       ]
+    },
+    {
+      "name": "what a store loses while it is asked what it holds is not missing when the replica runs",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "            return held.missing.push(object);\n",
+          "            return;\n"
+        ]
+      ]
     }
   ]
 }
