@@ -62,9 +62,9 @@ here first. Rule and invariant numbers are the protocol's.
 
 Not modelled: the operator's overrides (3.5, 2.5), splitting a group (6),
 the voters of the authority (2.5), preconditions and the entries of
-refused operations (3.3), and anything about progress. The models check
-safety only. The lease model follows a node until it is marked down, not
-beyond.
+refused operations (3.3), the pieces that an object is fetched in (4.3),
+and anything about progress. The models check safety only. The lease
+model follows a node until it is marked down, not beyond.
 
 ## Invariants
 
