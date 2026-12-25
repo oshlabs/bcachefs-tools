@@ -423,8 +423,9 @@ impl Checker {
 
         let targets = placement::targets(&self.model);
         for (id, g) in self.model.groups() {
-            let placed = targets.get(id) == Some(&g.target);
-            assert!(placed, "{id:?} is to be at {:?}, where placement has it elsewhere, once it is quiet", g.target);
+            let placed = targets.get(id).is_some_and(|(target, home)| (target, *home) == (&g.target, g.home));
+            let to = (&g.target, g.home);
+            assert!(placed, "{id:?} is to be at {to:?}, where placement has it elsewhere, once it is quiet");
             if g.primary().is_some_and(|p| !dead.contains(&p))
                 && let Some(step) = undone(&self.model, *id, dead)
             {

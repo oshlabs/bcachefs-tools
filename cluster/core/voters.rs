@@ -226,7 +226,8 @@ mod tests {
         b.change(Change::State { node: n(1), state: StoreState::In });
         b.change(Change::State { node: n(4), state: StoreState::Draining });
         assert_eq!(b.wanted(&[3], 3), set(&[3]));
-        b.change(Change::Target { group: GroupId { pool: PoolId(1), index: 0 }, target: [(n(4), 1)].into() });
+        let group = GroupId { pool: PoolId(1), index: 0 };
+        b.change(Change::Target { group, target: [(n(4), 1)].into(), home: n(4) });
         assert_eq!(b.wanted(&[3], 3), set(&[1, 3, 4]));
 
         // The last store votes whatever its state, since somebody has to.

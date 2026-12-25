@@ -1096,7 +1096,7 @@ mod tests {
             config(&map, g(0)).expect("a group of the map")
         };
         let on = |nodes: &[u32]| nodes.iter().map(|id| (n(*id), 1)).collect();
-        let target = |nodes: &[u32]| Change::Target { group: g(0), target: on(nodes) };
+        let target = |nodes: &[u32]| Change::Target { group: g(0), target: on(nodes), home: n(nodes[0]) };
         let down = |node: u32| Change::Down { node: n(node), primaries: BTreeMap::new() };
         let epoch = b.map(1).groups()[&g(0)].epoch;
 

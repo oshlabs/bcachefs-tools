@@ -1093,7 +1093,10 @@ fn placed(w: &World<Party>) -> bool {
     let (map, none) = (newest(w), BTreeSet::new());
     let targets = placement::targets(map);
     let rests = |id: GroupId, g: &map::Group| g.primary().is_some() && undone(map, id, &none).is_none();
-    map.groups().iter().all(|(id, g)| targets.get(id) == Some(&g.target) && rests(*id, g))
+    let aimed = |id: &GroupId, g: &map::Group| {
+        targets.get(id).is_some_and(|(target, home)| (target, *home) == (&g.target, g.home))
+    };
+    map.groups().iter().all(|(id, g)| aimed(id, g) && rests(*id, g))
 }
 
 /// The world runs until @done, which it is within a minute.

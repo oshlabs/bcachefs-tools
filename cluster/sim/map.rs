@@ -134,8 +134,8 @@ impl Checker {
                 ensure!(now.epoch == e, "I10: {id:?} is new, and at {:?}", now.epoch);
                 continue;
             };
-            let is = (&now.replicas, now.named, now.released, &now.target);
-            let same = is == (&was.replicas, was.named, was.released, &was.target);
+            let is = (&now.replicas, now.named, now.released, &now.target, now.home);
+            let same = is == (&was.replicas, was.named, was.released, &was.target, was.home);
             ensure!(
                 now.epoch == e || (same && now.epoch == was.epoch),
                 "I10: {id:?} has changed and is at {:?}, not at the map's {e:?}",
@@ -222,6 +222,12 @@ impl Checker {
                     ),
                     _ => {}
                 }
+            }
+            Change::Target { group, target, home } => {
+                let (was, now) = (&before.groups()[group], &after.groups()[group]);
+                let told = (&now.target, now.home) == (target, *home) && target.contains_key(home);
+                let rest = Group { epoch: was.epoch, target: was.target.clone(), home: was.home, ..now.clone() };
+                ensure!(told && rest == *was, "5: the group is not to be where it was told, or is another: {now:?}");
             }
             Change::Describe { node, about } => {
                 let disks = |copies: u8| copies.min(about.max_copies.max(1));
@@ -457,7 +463,13 @@ impl Gen {
             82..90 => Change::AddLearner { group, epoch, node: self.store(map), copies: self.copies() },
             90..95 => Change::RemoveReplica { group, epoch, node: self.member(map, group, None) },
             95..98 => Change::SetCopies { group, epoch, node: self.member(map, group, None), copies: self.copies() },
-            98 => Change::Target { group, target: self.placement(map) },
+            98 => {
+                let target = self.placement(map);
+                let stores: Vec<NodeId> = target.keys().copied().collect();
+                let stray = NodeId(self.rng.below(6) as u32);
+                let home = self.pick(&stores).filter(|_| !self.rng.chance(1, 8)).unwrap_or(stray);
+                Change::Target { group, target, home }
+            }
             _ => Change::NewLineage { id: self.rng.u64() },
         }
     }

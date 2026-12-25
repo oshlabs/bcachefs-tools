@@ -307,8 +307,11 @@ impl Lead {
     /// is not at its target and has one to take.
     fn place(&mut self, map: &Map, fills: usize) -> Vec<Change> {
         if self.stale {
-            let other = |(id, target): &(GroupId, placement::Target)| map.groups()[id].target != *target;
-            let target = |(group, target)| Change::Target { group, target };
+            let other = |(id, (target, home)): &(GroupId, (placement::Target, NodeId))| {
+                let g = &map.groups()[id];
+                (&g.target, g.home) != (target, *home)
+            };
+            let target = |(group, (target, home))| Change::Target { group, target, home };
             let targets = placement::targets(map).into_iter().filter(other);
             let changes: Vec<Change> = targets.take(BATCH).map(target).collect();
             self.stale = !changes.is_empty();

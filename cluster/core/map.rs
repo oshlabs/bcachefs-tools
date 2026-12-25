@@ -184,8 +184,10 @@ pub struct Group {
     /// and the epoch that took the group from it, if one has.
     pub released: Option<Epoch>,
     /// Where placement is taking the group: the stores, and the copies each
-    /// is to keep.
+    /// is to keep,
     pub target:   BTreeMap<NodeId, u8>,
+    /// and the one of them that is to lead it.
+    pub home:     NodeId,
 }
 
 impl Group {
@@ -298,9 +300,10 @@ pub enum Change {
     /// More when the store has made them, fewer when placement has them
     /// elsewhere.
     SetCopies { group: GroupId, epoch: Epoch, node: NodeId, copies: u8 },
-    /// Where placement is taking the group. Nothing changes for the group's
-    /// replicas, so its epoch stays.
-    Target { group: GroupId, target: BTreeMap<NodeId, u8> },
+    /// Where placement is taking the group, and the store there that is to
+    /// lead it. The members of the group act on both, so what they asked
+    /// for before lapses with the epoch (I10).
+    Target { group: GroupId, target: BTreeMap<NodeId, u8>, home: NodeId },
 
     /// The next lineage, with the id given.
     NewLineage { id: u64 },
@@ -361,6 +364,7 @@ refused! {
     Votes         = 32, "the node has a vote: the leader takes it once the node is out, or drained";
     MemberDown    = 33, "the member is down";
     NoPool        = 34, "there is no such pool";
+    NoHome        = 35, "the store that is to lead a group is one of its target";
 }
 
 pub struct Applied {
@@ -697,6 +701,7 @@ impl Map {
                         named:    Named { node: *primary, incarnation: self.nodes[primary].incarnation },
                         released: None,
                         target:   replicas.clone(),
+                        home:     *primary,
                     };
                     self.groups.insert(id, group);
                     touched.groups.insert(id);
@@ -846,7 +851,7 @@ impl Map {
                 g.epoch = now;
                 touched.groups.insert(*group);
             }
-            Change::Target { group, target } => {
+            Change::Target { group, target, home } => {
                 let g = self.groups.get_mut(group).ok_or(Refused::NoGroup)?;
                 if target.is_empty() {
                     return Err(Refused::NoTarget);
@@ -860,10 +865,14 @@ impl Map {
                 if target.iter().any(|(n, copies)| *copies > self.nodes[n].about.max_copies.max(1)) {
                     return Err(Refused::TooManyCopies);
                 }
-                if g.target == *target {
+                if !target.contains_key(home) {
+                    return Err(Refused::NoHome);
+                }
+                if g.target == *target && g.home == *home {
                     return Err(Refused::Done);
                 }
                 g.target = target.clone();
+                g.home = *home;
                 g.epoch = now;
                 touched.groups.insert(*group);
             }
@@ -928,7 +937,7 @@ impl Map {
                 let fits = disks(n).is_some_and(|disks| (1..=disks).contains(copies));
                 ensure!(fits, "{id:?}: its target {n:?} is no store, or is to keep {copies} copies");
             }
-            ensure!(!g.target.is_empty(), "{id:?} has no target");
+            ensure!(g.target.contains_key(&g.home), "{id:?}: {:?} is to lead it, and is not of its target", g.home);
 
             let in_sync = g.in_sync().count();
             ensure!(in_sync >= pool.policy.min as usize, "{id:?} has {in_sync} in sync, of a minimum of {}", pool.policy.min);
@@ -1027,7 +1036,7 @@ wire_struct!(Policy { copies, min, apart });
 wire_struct!(Pool { name, groups, key, policy });
 wire_struct!(Replica { role, copies });
 wire_struct!(Named { node, incarnation });
-wire_struct!(Group { epoch, replicas, named, released, target });
+wire_struct!(Group { epoch, replicas, named, released, target, home });
 wire_struct!(Header { cluster, lineage, settings, next_node, next_pool });
 wire_struct!(Map { cluster, lineage, epoch, settings, next_node, next_pool, nodes, pools, groups });
 
@@ -1048,7 +1057,7 @@ wire_sum!(Change {
     AddLearner    = 24 { group, epoch, node, copies },
     RemoveReplica = 25 { group, epoch, node },
     SetCopies     = 26 { group, epoch, node, copies },
-    Target        = 27 { group, target },
+    Target        = 27 { group, target, home },
     NewLineage    = 30 { id },
 });
 
@@ -1299,7 +1308,7 @@ mod tests {
         // A target is the leader's, and names no epoch. The group is at a new
         // one with it: what a store proposed for the target before is stale
         let e = b.at(0);
-        assert_eq!(b.one(Change::Target { group: g(0), target: [(n(1), 2)].into() }), Ok(()));
+        assert_eq!(b.one(Change::Target { group: g(0), target: [(n(1), 2)].into(), home: n(1) }), Ok(()));
         assert_eq!(b.one(Change::SetCopies { group: g(0), epoch: e, node: n(1), copies: 2 }), Err(Refused::Stale));
 
         // Nor does a change name the epoch of its own command: nobody has seen the group as of that.
@@ -1409,7 +1418,8 @@ mod tests {
         b.pool(4, &[(&[(1, 3)], 1)]);
         let learner = Change::AddLearner { group: g(0), epoch: b.at(0), node: n(2), copies: 4 };
         assert_eq!(b.one(learner), Err(Refused::TooManyCopies));
-        let target = |copies: u8| Change::Target { group: g(0), target: [(n(1), 3), (n(2), copies)].into() };
+        let target =
+            |copies: u8| Change::Target { group: g(0), target: [(n(1), 3), (n(2), copies)].into(), home: n(1) };
         assert_eq!(b.one(target(4)), Err(Refused::TooManyCopies));
         assert_eq!(b.one(target(1)), Ok(()));
 
@@ -1633,7 +1643,7 @@ mod tests {
     fn the_map_counts_no_copy_that_a_store_has_no_disk_for() {
         let mut b = Bench::new(2);
         b.pool(3, &[(&[(1, 2), (2, 1)], 1), (&[(1, 1), (2, 2)], 2)]);
-        b.one(Change::Target { group: g(1), target: [(n(1), 2), (n(2), 1)].into() }).unwrap();
+        b.one(Change::Target { group: g(1), target: [(n(1), 2), (n(2), 1)].into(), home: n(2) }).unwrap();
         let (first, second) = (b.at(0), b.at(1));
         let disks = |max_copies: u8| Change::Describe { node: n(1), about: About { max_copies, ..about("node1") } };
 
@@ -1658,12 +1668,39 @@ mod tests {
     }
 
     #[test]
+    fn a_target_names_the_store_that_is_to_lead_its_group() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[(&[(1, 1), (2, 1)], 2)]);
+        // A pool is made with each group led from where it is to be
+        assert_eq!(b.group(0).home, n(2));
+
+        let target = |to: &[u32], home: u32| {
+            Change::Target { group: g(0), target: to.iter().map(|id| (n(*id), 1)).collect(), home: n(home) }
+        };
+        assert_eq!(b.one(target(&[1, 2], 3)), Err(Refused::NoHome));
+        assert_eq!(b.one(target(&[1, 2], 2)), Err(Refused::Done));
+
+        // I10: the members act on who is to lead, as on the copies. The
+        // group goes on as it is
+        let before = b.group(0).clone();
+        assert_eq!(b.one(target(&[1, 2], 1)), Ok(()));
+        let now = b.group(0).clone();
+        assert!(now.epoch > before.epoch);
+        assert_eq!(now, Group { epoch: now.epoch, home: n(1), ..before });
+
+        let mut astray = b.map.clone();
+        astray.groups.get_mut(&g(0)).unwrap().home = n(3);
+        assert!(astray.check().is_err());
+    }
+
+    #[test]
     fn a_node_is_removed_when_it_is_down_and_nothing_names_it() {
         let mut b = Bench::new(2);
         b.pool(2, &[(&[(1, 1), (2, 1)], 1)]);
 
         let target = |b: &mut Bench, to: &[(u32, u8)]| {
-            b.one(Change::Target { group: g(0), target: to.iter().map(|(id, copies)| (n(*id), *copies)).collect() })
+            let target = to.iter().map(|(id, copies)| (n(*id), *copies)).collect();
+            b.one(Change::Target { group: g(0), target, home: n(1) })
         };
 
         assert_eq!(b.one(Change::Remove { node: n(2) }), Err(Refused::NodeUp));
@@ -1742,7 +1779,8 @@ mod tests {
         assert!(b.map.serves(n(1)) && !b.map.serves(n(2)));
         let learner = Change::AddLearner { group: g(0), epoch: b.at(0), node: n(2), copies: 1 };
         assert_eq!(b.one(learner), Err(Refused::Witness));
-        assert_eq!(b.one(Change::Target { group: g(0), target: [(n(2), 1)].into() }), Err(Refused::NoNode));
+        let target = Change::Target { group: g(0), target: [(n(2), 1)].into(), home: n(2) };
+        assert_eq!(b.one(target), Err(Refused::NoNode));
 
         let about = About { capacity: 2 << 40, ..about("node1") };
         assert_eq!(b.one(Change::Describe { node: n(1), about: about.clone() }), Ok(()));

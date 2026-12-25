@@ -107,6 +107,58 @@ impl<'a> Pool<'a> {
         }
     }
 
+    /// The store that is to lead each group: the one that is, while it
+    /// keeps a copy, and else the one furthest below its share. Then
+    /// groups go from the stores above their shares to those below, as the
+    /// copies do. A share is by the copies that a store keeps, and whether
+    /// the store is up plays no part: one that fails moves nothing.
+    fn homes(
+        &self,
+        targets: &BTreeMap<GroupId, Target>,
+        now: impl Fn(&GroupId) -> NodeId,
+    ) -> BTreeMap<GroupId, NodeId> {
+        let named = || targets.iter().filter(|(_, t)| !t.is_empty());
+        let (copies, groups) = (self.shares.values().map(|s| s.load).sum::<u128>(), named().count() as u128);
+        let mut leads: BTreeMap<NodeId, u128> = self.shares.keys().map(|store| (*store, 0)).collect();
+        let mut homes = BTreeMap::new();
+
+        // How far a store is above its share, in groups times @copies
+        let above = |leads: &BTreeMap<NodeId, u128>, store: &NodeId| {
+            (leads[store] * copies) as i128 - (groups * self.shares[store].load) as i128
+        };
+        let lowest = |leads: &BTreeMap<NodeId, u128>, t: &Target| {
+            *t.keys().min_by_key(|store| above(leads, store)).expect("a store of the target")
+        };
+
+        // Those that stay say where the others go
+        for stays in [true, false] {
+            for (id, t) in named() {
+                let home = now(id);
+                if t.contains_key(&home) != stays {
+                    continue;
+                }
+                let home = if stays { home } else { lowest(&leads, t) };
+                homes.insert(*id, home);
+                *leads.get_mut(&home).expect("a store of the pool") += 1;
+            }
+        }
+        loop {
+            let mut moved = false;
+            for (id, t) in named() {
+                let (from, to) = (homes[id], lowest(&leads, t));
+                if above(&leads, &from) - above(&leads, &to) > copies as i128 {
+                    homes.insert(*id, to);
+                    *leads.get_mut(&from).expect("a store of the pool") -= 1;
+                    *leads.get_mut(&to).expect("a store of the pool") += 1;
+                    moved = true;
+                }
+            }
+            if !moved {
+                return homes;
+            }
+        }
+    }
+
     /// Copies go from the stores furthest above their shares to those
     /// furthest below, for as long as a move brings two stores closer to
     /// their shares and leaves its group apart.
@@ -140,10 +192,11 @@ impl<'a> Pool<'a> {
     }
 }
 
-/// Where each group is to be, as the map is. A copy stays where its target
-/// has it while that keeps the group apart and the stores near their
-/// shares, so that little moves when a store comes or goes.
-pub fn targets(map: &Map) -> BTreeMap<GroupId, Target> {
+/// Where each group is to be, and the store there that is to lead it, as
+/// the map is. A copy stays where its target has it while that keeps the
+/// group apart and the stores near their shares, so that little moves when
+/// a store comes or goes.
+pub fn targets(map: &Map) -> BTreeMap<GroupId, (Target, NodeId)> {
     let named = |n: &Node| n.kind == Kind::Store && n.state == StoreState::In;
     let stores: Vec<(NodeId, &Node)> = map.nodes().iter().filter(|(_, n)| named(n)).map(|(id, n)| (*id, n)).collect();
 
@@ -154,14 +207,16 @@ pub fn targets(map: &Map) -> BTreeMap<GroupId, Target> {
         let mut targets: BTreeMap<GroupId, Target> = groups().map(|(id, g)| (*id, pool.keep(&g.target))).collect();
         targets.values_mut().for_each(|t| pool.fill(t));
         pool.even(&mut targets);
+        let homes = pool.homes(&targets, |id| map.groups()[id].home);
 
         // A group that no store can be named for stays where it is
         for (id, g) in groups() {
-            if targets[id].is_empty() {
-                targets.insert(*id, g.target.clone());
-            }
+            let placed = match targets.remove(id) {
+                Some(target) if !target.is_empty() => (target, homes[id]),
+                _ => (g.target.clone(), g.home),
+            };
+            all.insert(*id, placed);
         }
-        all.append(&mut targets);
     }
     all
 }
@@ -276,15 +331,25 @@ mod tests {
         /// for it.
         fn place(&mut self) -> u32 {
             let mut moved = 0;
-            for (group, target) in targets(&self.map) {
-                let was = self.map.groups()[&group].target.clone();
-                if was != target {
+            for (group, (target, home)) in targets(&self.map) {
+                let g = &self.map.groups()[&group];
+                if (&g.target, g.home) != (&target, home) {
+                    let was = g.target.clone();
                     let more = |(store, copies): (&NodeId, &u8)| (*copies as u32).saturating_sub(on(&was, *store));
                     moved += target.iter().map(more).sum::<u32>();
-                    self.change(Change::Target { group, target });
+                    self.change(Change::Target { group, target, home });
                 }
             }
             moved
+        }
+
+        /// Whether placement leaves every group as the map has it.
+        fn rests(&self) -> bool {
+            let same = |(id, (target, home)): (&GroupId, &(Target, NodeId))| {
+                let g = &self.map.groups()[id];
+                (&g.target, g.home) == (target, *home)
+            };
+            targets(&self.map).iter().all(same)
         }
 
         fn groups(&self, pool: PoolId) -> impl Iterator<Item = &Target> {
@@ -294,6 +359,12 @@ mod tests {
         /// The copies of @pool's groups that each node is to keep.
         fn loads(&self, pool: PoolId) -> Vec<u32> {
             self.map.nodes().keys().map(|store| self.groups(pool).map(|t| on(t, *store)).sum()).collect()
+        }
+
+        /// The groups of @pool that each node is to lead.
+        fn leads(&self, pool: PoolId) -> Vec<u32> {
+            let homes = || self.map.groups().iter().filter(move |(id, _)| id.pool == pool).map(|(_, g)| g.home);
+            self.map.nodes().keys().map(|store| homes().filter(|home| home == store).count() as u32).collect()
         }
     }
 
@@ -407,17 +478,54 @@ mod tests {
     }
 
     #[test]
+    fn a_store_leads_as_many_groups_as_its_share_of_the_copies() {
+        // b.pool() begins with every group on the first store
+        let mut b = Bench::new(&[("", 1, 1); 3]);
+        let pool = b.pool(3, Apart::Host, 32);
+        assert_eq!(b.leads(pool), [11, 11, 10]);
+
+        let mut b = Bench::new(&[("", 2, 1), ("", 1, 1), ("", 1, 1)]);
+        let pool = b.pool(2, Apart::Host, 32);
+        assert_eq!((b.loads(pool), b.leads(pool)), (alloc::vec![32, 16, 16], alloc::vec![16, 8, 8]));
+    }
+
+    #[test]
+    fn a_group_is_led_from_where_it_was_while_a_copy_is_there() {
+        let mut b = Bench::new(&[("", 1, 1); 3]);
+        let pool = b.pool(3, Apart::Host, 32);
+        let homes = |b: &Bench| b.map.groups().values().map(|g| g.home).collect::<Vec<_>>();
+        let moved = |b: &Bench, was: &[NodeId]| homes(b).iter().zip(was).filter(|(now, was)| now != was).count();
+
+        // A store that fails moves nothing
+        let was = homes(&b);
+        b.change(Change::Down { node: NodeId(3), primaries: BTreeMap::new() });
+        assert!(b.rests());
+
+        // One that joins leads its share: eight groups, and one more moves
+        // for the copies that went to it
+        let fourth = b.join(("", 1, 1));
+        b.place();
+        assert_eq!((b.leads(pool), moved(&b, &was)), (alloc::vec![8, 8, 8, 8], 9));
+
+        // One that leaves gives what it led to the others
+        let was = homes(&b);
+        b.change(Change::State { node: fourth, state: StoreState::Draining });
+        b.place();
+        assert_eq!((b.leads(pool), moved(&b, &was)), (alloc::vec![11, 11, 10, 0], 8));
+    }
+
+    #[test]
     fn a_target_has_no_more_copies_than_its_pool_asks_for() {
         let mut b = Bench::new(&[("", 1, 3)]);
         let group = GroupId { pool: b.pool(2, Apart::Host, 1), index: 0 };
-        b.change(Change::Target { group, target: Target::from([(NodeId(1), 3)]) });
-        assert_eq!(targets(&b.map)[&group], Target::from([(NodeId(1), 2)]));
+        b.change(Change::Target { group, target: Target::from([(NodeId(1), 3)]), home: NodeId(1) });
+        assert_eq!(targets(&b.map)[&group], (Target::from([(NodeId(1), 2)]), NodeId(1)));
     }
 
     #[test]
     fn a_step_of_a_group_is_no_reason_to_place_again() {
         let (group, epoch, node) = (GroupId { pool: PoolId(1), index: 0 }, Epoch(1), NodeId(1));
-        assert!(touches(&Change::Target { group, target: Target::new() }));
+        assert!(touches(&Change::Target { group, target: Target::new(), home: node }));
         assert!(!touches(&Change::AddLearner { group, epoch, node, copies: 1 }));
         assert!(!touches(&Change::SetCopies { group, epoch, node, copies: 1 }));
         assert!(!touches(&Change::RemoveReplica { group, epoch, node }));
@@ -467,8 +575,7 @@ mod tests {
         // With no store that is in, the groups stay where they are
         b.change(Change::State { node: NodeId(1), state: StoreState::Draining });
         b.change(Change::State { node: NodeId(2), state: StoreState::Draining });
-        assert_eq!(b.place(), 0);
-        assert_eq!(b.loads(pool), [1, 2]);
+        assert!(b.rests());
     }
 
     /// A step without its group and epoch: the store, and its copies.
@@ -499,7 +606,7 @@ mod tests {
             let groups = alloc::vec![(stores(replicas), NodeId(replicas[0].0))];
             self.change(Change::CreatePool { name, key: HashKey([0; 16]), policy, groups });
             let group = *self.map.groups().keys().next_back().unwrap();
-            self.change(Change::Target { group, target: stores(target) });
+            self.change(Change::Target { group, target: stores(target), home: NodeId(target[0].0) });
             group
         }
 
@@ -612,7 +719,7 @@ mod tests {
         let groups = alloc::vec![(Target::from([on(1, 2), on(2, 1), on(3, 1)]), NodeId(1))];
         b.change(Change::CreatePool { name: "pool".into(), key: HashKey([0; 16]), policy, groups });
         let group = *b.map.groups().keys().next_back().unwrap();
-        b.change(Change::Target { group, target: Target::from([on(1, 2)]) });
+        b.change(Change::Target { group, target: Target::from([on(1, 2)]), home: NodeId(1) });
 
         // The store that is down is none to commit with. It goes, and the
         // second stays: the group commits with two
@@ -634,15 +741,15 @@ mod tests {
                 let apart = [Apart::Disk, Apart::Host, Apart::Rack][rng.below(3) as usize];
                 b.pool(rng.range(1, 3) as u8, apart, 1 << rng.below(5));
             }
-            assert_eq!(b.place(), 0, "seed {seed}");
+            assert!(b.rests(), "seed {seed}");
 
             b.join(("b", 2, 2));
             b.place();
-            assert_eq!(b.place(), 0, "seed {seed}, with a store more");
+            assert!(b.rests(), "seed {seed}, with a store more");
             let goes = NodeId(rng.range(1, stores.len() as u64) as u32);
             b.change(Change::State { node: goes, state: StoreState::Draining });
             b.place();
-            assert_eq!(b.place(), 0, "seed {seed}, with a store less");
+            assert!(b.rests(), "seed {seed}, with a store less");
 
             // No group has more copies than its pool wants, or a store than it has disks for
             for (id, g) in b.map.groups() {
