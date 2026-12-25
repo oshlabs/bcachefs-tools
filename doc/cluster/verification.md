@@ -41,9 +41,9 @@ Written before the group code, checked by a model checker.
   before trimming and backfill were added to it, TLC visited 55 million
   states of its smallest bound, to a depth of about twenty steps, without
   finishing. Not modelled: the operator's overrides, the split of a group,
-  the voters of the authority, and preconditions with the entries of
-  refused operations. Nothing about progress is
-  checked.
+  the voters of the authority, preconditions with the entries of refused
+  operations, and the pieces that an object is fetched in. Nothing about
+  progress is checked.
 
 ## 2. Deterministic simulator
 
@@ -105,13 +105,15 @@ seed that fails.
   perhaps beside three, each a node on a store in memory of its own, with
   one disk or two, with a pool of two groups that wants a copy on every
   store or on fewer, and three clients. The clients write, delete and
-  read blobs and maps while messages are late, lost and repeated. The
-  nodes have the faults of the authority's simulator: they crash, pause,
-  stall and are cut off, for a moment or for longer than the map waits
-  for them, and a crash leaves a store what it had flushed and a part of
-  the rest. The disks have theirs: one dies, but not the last of its
-  store, an empty one takes the place of one that died, and a blob meets
-  a media error. An operator drains a store and takes it back, and in
+  read blobs and maps while messages are late, lost and repeated. One
+  write in three expects something of its object, and one batch in two
+  of a key or two: that it is absent, present, or at a version that it had
+  (3.3). The nodes have the faults of the authority's simulator: they
+  crash, pause, stall and are cut off, for a moment or for longer than the
+  map waits for them, and a crash leaves a store what it had flushed and a
+  part of the rest. The disks have theirs: one dies, but not the last of
+  its store, an empty one takes the place of one that died, and a blob
+  meets a media error. An operator drains a store and takes it back, and in
   half of the runs that have a witness the last store joins while that
   goes on. So leases run out, nodes are marked down, groups go to other
   nodes, members are taken out of the in-sync sets where their groups
@@ -120,10 +122,13 @@ seed that fails.
   missed, without their bytes, asks the other replicas in turn for the
   objects that they touch, and is promoted when it holds them. What the
   disks of a store lose its replicas ask the others for in the same way,
-  a member in sync and a primary as well. What none of them holds is
-  unfound, and a read of it fails with an error of its own until a client
-  puts or deletes the object (4.6). The logs are kept short: four
-  entries, and those that a client may still ask for again. In half of
+  a member in sync and a primary as well. An object comes in pieces of
+  twelve bytes, fewer than most have: it is put together from several,
+  of more than one replica and as of more than one entry, and is begun
+  anew when a crash or a fault has taken what was filled (4.3). What none
+  of them holds is unfound, and a read of it fails with an error of its own
+  until a client puts or deletes the object (4.6). The logs are kept short:
+  four entries, and those that a client may still ask for again. In half of
   the runs the clients give up after little more than a second, and a
   store that was away for a few seconds is behind what the others have
   kept. It begins its logs again where the primary's begin, and holds the
@@ -135,19 +140,19 @@ seed that fails.
   to keep more copies on its own disks makes them and says so, and a
   store drops the replica that placement takes from it (5). A node may
   have three objects under way at a time, fewer than its two replicas ask
-  for. After every event, what a primary has committed has to be durable
-  on every member of the in-sync set, in its log with the bytes or
-  applied (I12), but for a member whose replica the map has taken from it
-  since, and that set no smaller than the pool's minimum; no group may be
-  left with fewer members in sync than that (I16); no replica may have
-  applied more, or hold another entry in its place (I3, I4); what a
-  replica holds of an object, unless it lists the object as missing or a
-  backfill has yet to reach it, has to be what the entries that it has
-  applied make of it (I8); a member in sync may list only what a fault
-  took from it and it has not got back, and may be in no backfill, on a
-  store that runs or on one whose node is down (4.1, I14); it may have
-  taken no change of part of a blob that it is missing, unless it lost
-  the blob with the entry in its log or the blob is unfound to it (G9);
+  for, and a primary four reads at its store (3.4). After every event, what
+  a primary has committed has to be durable on every member of the in-sync
+  set, in its log with the bytes or applied (I12), but for a member whose
+  replica the map has taken from it since, and that set no smaller than the
+  pool's minimum; no group may be left with fewer members in sync than that
+  (I16); no replica may have applied more, or hold another entry in its
+  place (I3, I4); what a replica holds of an object, unless it lists the
+  object as missing or a backfill has yet to reach it, has to be what the
+  entries that it has applied make of it (I8); a member in sync may list
+  only what a fault took from it and it has not got back, and may be in no
+  backfill, on a store that runs or on one whose node is down (4.1, I14); it
+  may have taken no change of part of a blob that it is missing, unless it
+  lost the blob with the entry in its log or the blob is unfound to it (G9);
   what it took as unfound no other member in sync may hold, unless that
   one got it as a piece since, which three runs in a million show (4.6);
   a client may be told that an object is unfound only if a fault took it
@@ -169,9 +174,11 @@ seed that fails.
   these runs have is some nine hundred. The history is checked
   (`history.rs`). The logs are the order of the writes, so no order is
   searched for: every entry was asked for, once (I6); a write was
-  answered after its entry was committed (G6); and a read was told its
-  object as the entries left it at some point between its being asked and
-  its being answered (I5). A million seeds have passed so. The scenarios
+  answered after its entry was committed (G6); its entry is a refusal
+  exactly when the object, as the entries before it left it, was not
+  what the write expects (3.3); and a read was told its object as the
+  entries left it at some point between its being asked and its being
+  answered (I5). A million seeds have passed so. The scenarios
   run with groups and clients as well. A cluster grows from one store to
   three and shrinks under load: a pool of one copy or of two begins on
   one store, which has two disks and keeps both copies while it is alone;
@@ -196,11 +203,11 @@ seed that fails.
 - **Flaws.** As for the specification, a run that passes proves little if
   it could not fail. So the code of a core is changed into code that
   breaks a rule, and a unit test has to fail. A tool, cargo-mutants, makes
-  the changes that need no knowledge of the code, some seventeen hundred
+  the changes that need no knowledge of the code, some eighteen hundred
   of them: one operator for another, the body of a function for a value.
   What it does not cover is written out in tables, each rule with the edit
   that breaks it, mostly a statement taken out, a value in the place of
-  another or half of a condition. Those are about 510, most of them the
+  another or half of a condition. Those are about 570, most of them the
   group's, the authority's and the map's. The unit tests catch every rule
   of the tables and every change of the tool, but for a few of the tool's
   that break no rule and are listed with the reason. Both are in
@@ -227,21 +234,22 @@ seed that fails.
   Of the 36 rules that the store in memory had then it noticed those of
   flush and crash, 6: what a store answers is held against a store of the
   same code. The rules written since, of the log that is sent from where
-  it joins, of the pieces, of the promotion, of the short logs, of the
-  backfill, of the drop, of the room that a node has for pieces, of the
-  group at rest, of the disks, of the replicas that are asked in turn and
-  of what is unfound, have yet to be run against the simulator. Three of
-  them were tried by hand. A replica that says it is complete while it
-  lacks objects is noticed within a few hundred seeds. A store that
-  answers an apply which makes an object whole before that is durable is
-  not noticed in twenty thousand: the stores of the simulator flush
-  within milliseconds, and a promotion takes longer than that. The unit
-  tests hold that rule, on the side of the store and on the side of the
-  replica. A replica that starts with objects missing and asks for none
-  until it is spoken to is not noticed in twelve thousand either:
-  whatever is said to a replica gives it its turn, and a primary asks a
-  learner at intervals whether it is complete. The unit tests of the node
-  hold that rule.
+  it joins, of the objects that are fetched, of the promotion, of the
+  short logs, of the backfill, of the drop, of the room that a node has
+  for what it fetches, of the group at rest, of the disks, of the replicas
+  that are asked in turn, of what is unfound, of what a write expects, of
+  the pieces that an object comes in and of the reads at a store, have
+  yet to be run against the simulator. Three of them were tried by hand.
+  A replica that says it is complete while it lacks objects is noticed
+  within a few hundred seeds. A store that answers an apply which makes
+  an object whole before that is durable is not noticed in twenty
+  thousand: the stores of the simulator flush within milliseconds, and a
+  promotion takes longer than that. The unit tests hold that rule, on the
+  side of the store and on the side of the replica. A replica that starts
+  with objects missing and asks for none until it is spoken to is not
+  noticed in twelve thousand either: whatever is said to a replica gives
+  it its turn, and a primary asks a learner at intervals whether it is
+  complete. The unit tests of the node hold that rule.
 
 ## 3. The store
 
