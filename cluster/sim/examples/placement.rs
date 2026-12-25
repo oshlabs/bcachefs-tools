@@ -20,10 +20,6 @@ use bcachefs_cluster_core::map::{About, Apart, Change, Kind, Map, Policy, Settin
 use bcachefs_cluster_core::object::HashKey;
 use bcachefs_cluster_core::placement::{self, Target};
 
-/// The targets that the leader writes into the map with one command
-/// (authority.rs). It asks placement again before the next.
-const BATCH: usize = 256;
-
 fn apply(map: &mut Map, changes: &[Change]) {
     let results = map.apply(Epoch(map.epoch().0 + 1), changes).results;
     assert!(results.iter().all(Result::is_ok), "{:?}", results.iter().find(|r| r.is_err()));
@@ -40,7 +36,8 @@ struct Placed {
     total:   Duration,
 }
 
-/// The map goes to its targets as the leader takes it there.
+/// The map goes to its targets as the leader takes it there: it writes what
+/// placement names, and asks again until that is nothing (authority.rs).
 fn place(map: &mut Map) -> Placed {
     let mut p = Placed::default();
     loop {
@@ -53,18 +50,18 @@ fn place(map: &mut Map) -> Placed {
             let g = &map.groups()[group];
             (&g.target, g.home) != (target, *home)
         };
-        let batch: Vec<(GroupId, (Target, NodeId))> = targets.into_iter().filter(other).take(BATCH).collect();
-        if batch.is_empty() {
+        let named: Vec<(GroupId, (Target, NodeId))> = targets.into_iter().filter(other).collect();
+        if named.is_empty() {
             return p;
         }
-        for (group, (target, home)) in &batch {
+        for (group, (target, home)) in &named {
             let g = &map.groups()[group];
             let had = |store: &NodeId| g.target.get(store).copied().unwrap_or(0);
             p.copies += target.iter().map(|(store, copies)| copies.saturating_sub(had(store)) as u32).sum::<u32>();
             p.leads += (g.home != *home) as usize;
         }
         let changes: Vec<Change> =
-            batch.into_iter().map(|(group, (target, home))| Change::Target { group, target, home }).collect();
+            named.into_iter().map(|(group, (target, home))| Change::Target { group, target, home }).collect();
         apply(map, &changes);
     }
 }
