@@ -8,15 +8,18 @@
 //! or on fewer. Messages are late, lost and repeated, the stores take their
 //! time, and the clocks drift. Clients crash. Nodes crash, pause, stall and
 //! lose their links, for a moment or for longer than the map waits for them.
-//! An operator drains a store and takes it back, and may have the last store
-//! join when all that has begun. So the groups change: a group goes to
-//! another node, and a member is taken out of the in-sync set where the
-//! group commits without it. A member that was taken out is sent what it
-//! missed when it is back, asks for the objects that this leaves it without,
-//! and is in sync again when it holds them. The logs are kept short: one
-//! that was away for longer begins its log again, and holds what it has
-//! against what the primary has. Placement gives a store a replica to fill,
-//! and a store drops the one that placement takes from it (5).
+//! Disks die and are replaced, and blobs meet media errors: a replica
+//! fetches what its store has lost from one that holds it, and what none
+//! holds is unfound until a client puts or deletes it (4.6). An operator
+//! drains a store and takes it back, and may have the last store join when
+//! all that has begun. So the groups change: a group goes to another node,
+//! and a member is taken out of the in-sync set where the group commits
+//! without it. A member that was taken out is sent what it missed when it is
+//! back, asks for the objects that this leaves it without, and is in sync
+//! again when it holds them. The logs are kept short: one that was away for
+//! longer begins its log again, and holds what it has against what the
+//! primary has. Placement gives a store a replica to fill, and a store drops
+//! the one that placement takes from it (5).
 //!
 //! After every event the checker holds the replicas against what the
 //! primaries have committed: an entry is committed when every member in sync
@@ -24,18 +27,22 @@
 //! commit point that a primary has not announced, has the entries below it
 //! as they were committed (I3) and has applied none beyond it (I4), what it
 //! holds of an object is what the entries that it has applied make of it
-//! (I8), a member in sync is missing nothing (4.1) and is not being
-//! backfilled (I14), no two nodes lead a group at one time (I1), no group is
-//! left with fewer members in sync than its pool asks for (I16), and a node
-//! has asked for no more objects at a time than it may (4.3).
+//! (I8), a member in sync is missing nothing but what a fault took from it
+//! (4.1), is not being backfilled (I14) and takes no change of part of a
+//! blob that it has yet to fetch (G9), no two nodes lead a group at one time
+//! (I1), no group is left with fewer members in sync than its pool asks for
+//! (I16), and a node has asked for no more objects at a time than it may
+//! (4.3).
 //!
-//! Then the faults end. With nothing asked of them the groups come to be
-//! where placement has them, and every replica comes to be in sync: what
-//! only a write would bring about is missing in a group that nobody writes
-//! to. Then every group does whatever is asked, every replica comes to hold
-//! the same, which is what the committed entries make, no store keeps a
-//! replica that the map does not give it, and what the clients were told is
-//! held against those entries (history.rs).
+//! Then the faults end. A member in sync fetches what it is missing and
+//! another holds, and a client deletes what none of them holds. With nothing
+//! asked of them the groups come to be where placement has them, and every
+//! replica comes to be in sync: what only a write would bring about is
+//! missing in a group that nobody writes to. Then every group does whatever
+//! is asked, every replica comes to hold the same, which is what the
+//! committed entries make, no store keeps a replica that the map does not
+//! give it, and what the clients were told is held against those entries
+//! (history.rs).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -49,11 +56,11 @@ use bcachefs_cluster_core::map::{self, About, Apart, Change, Kind, Map, Policy, 
 use bcachefs_cluster_core::model::Model;
 use bcachefs_cluster_core::msg::Message;
 use bcachefs_cluster_core::node::{self, Node};
-use bcachefs_cluster_core::object::{self, HashKey, Limits, NameHash, ObjectId, Op, RequestId};
+use bcachefs_cluster_core::object::{self, Action, HashKey, Limits, NameHash, ObjectId, Op, RequestId};
 use bcachefs_cluster_core::placement;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::record::{Persist, RecordOp};
-use bcachefs_cluster_core::store::{Answer, Content, Event, Request};
+use bcachefs_cluster_core::store::{Answer, Content, Entry, Event, Request};
 use bcachefs_cluster_core::time::{Duration, Instant};
 use bcachefs_cluster_core::wire::Bytes;
 
@@ -422,6 +429,15 @@ pub struct Outcome {
     pub added:      usize,
     pub dropped:    usize,
     pub raised:     usize,
+    /// How often a fault took a blob from a replica, how often a client was
+    /// told that an object is unfound, how often a member took a change of
+    /// part of a blob as unfound that another had got back by then, and how
+    /// many objects were deleted in the end because no member in sync held
+    /// them.
+    pub damaged:    usize,
+    pub unfound:    usize,
+    pub stale:      usize,
+    pub lost:       usize,
     pub asked:      usize,
     /// Committed entries, and the writes and reads that were answered.
     pub entries:    usize,
@@ -454,6 +470,10 @@ impl std::ops::AddAssign for Outcome {
         self.added += o.added;
         self.dropped += o.dropped;
         self.raised += o.raised;
+        self.damaged += o.damaged;
+        self.unfound += o.unfound;
+        self.stale += o.stale;
+        self.lost += o.lost;
         self.asked += o.asked;
         self.entries += o.entries;
         self.written += o.written;
@@ -487,6 +507,13 @@ fn objects(store: &Model, group: GroupId) -> Vec<(ObjectId, Answer)> {
 }
 
 /// The objects that a replica lists as missing.
+/// Whether a replica that has applied @entry holds @object whole, whatever
+/// it held before.
+fn makes(entry: &Entry, object: &ObjectId) -> bool {
+    let whole = matches!(entry.action, Action::Put | Action::Delete { .. });
+    whole && entry.name == object.name && entry.action.kind() == object.kind
+}
+
 fn missing(store: &Model, group: GroupId) -> Vec<ObjectId> {
     let all = Request::Missing { from: NameHash(0), limit: u32::MAX };
     let Answer::Missing(names, None) = store.read(group, all) else { panic!("all that is missing") };
@@ -539,6 +566,16 @@ struct Held {
     objects: Option<(u64, Option<NameHash>, Vec<ObjectId>)>,
 }
 
+/// An entry of a log: where it is, and whose.
+type Part = (u64, Epoch, RequestId);
+
+/// A blob that a fault took from a replica: at which event, and the changes
+/// of part of it that the replica held by then.
+struct Took {
+    at:    u64,
+    parts: BTreeSet<RequestId>,
+}
+
 /// What must hold at every moment.
 #[derive(Default)]
 pub struct Checker {
@@ -564,6 +601,16 @@ pub struct Checker {
     /// The epoch of its node's map when a replica was last seen to be
     /// dropped.
     gone:        BTreeMap<(NodeId, GroupId), Epoch>,
+    /// What the faults took from each replica and it has not got back.
+    took:        BTreeMap<(NodeId, GroupId), BTreeMap<ObjectId, Took>>,
+    /// At which event each replica last came to hold an object by a piece
+    /// of another.
+    fetched:     BTreeMap<(NodeId, GroupId), BTreeMap<ObjectId, u64>>,
+    /// Every object that a fault took from a replica.
+    damaged:     BTreeSet<ObjectId>,
+    /// The changes of part of a blob that each replica was seen to hold
+    /// beyond its commit point.
+    parts:       BTreeMap<(NodeId, GroupId), BTreeSet<Part>>,
     out:         Outcome,
 }
 
@@ -578,6 +625,13 @@ impl Checker {
             }
         }
 
+        // What a replica has got back, a fault that comes later takes anew
+        self.took.retain(|(id, group), took| {
+            let store = store(w, *id);
+            let lacks = store.groups().find(|held| held == group).map_or_else(Vec::new, |group| missing(store, group));
+            took.retain(|object, _| lacks.contains(object));
+            !took.is_empty()
+        });
         let hosts = || w.machines().filter_map(|(id, party)| Some((id, party.host()?)));
         for (id, host) in hosts() {
             let replicas = self.groups.keys().filter_map(|group| host.node.group(*group));
@@ -608,11 +662,12 @@ impl Checker {
                     if dropped && self.began.remove(&(id, group)).is_some() {
                         self.gone.insert((id, group), host.node.authority().map().epoch());
                         self.held.remove(&(id, group));
+                        self.parts.remove(&(id, group));
                         self.out.dropped += 1;
                     }
                     continue;
                 };
-                self.replica(id, group, host, replica);
+                self.replica(w, id, group, host, replica);
                 if replica.leads(w.local(id), host.node.authority().lease()) {
                     if let Some(other) = leads.replace(id) {
                         panic!("I1: {other:?} and {id:?} lead {group:?}");
@@ -627,8 +682,10 @@ impl Checker {
                 if !store.groups().any(|held| held == group) {
                     continue;
                 }
-                let lacks = missing(store, group);
-                assert!(lacks.is_empty(), "4.1: {member:?} is in sync in {group:?}, and is missing {lacks:?}");
+                let took = self.took.get(&(*member, group));
+                let mut lacks = missing(store, group);
+                lacks.retain(|object| !took.is_some_and(|took| took.contains_key(object)));
+                assert!(lacks.is_empty(), "4.1: {member:?}, in sync in {group:?}, is missing {lacks:?} by no fault");
                 let Answer::Loaded(loaded) = store.read(group, Request::Load) else { panic!("no replica") };
                 assert!(loaded.cursor.is_none(), "I14: {member:?} is in sync in {group:?}, and is being backfilled");
                 let (has, keeps) = (seen.copies[member], store.copies(group));
@@ -671,7 +728,12 @@ impl Checker {
                 client::Outcome::Done(_) => Some(false),
                 client::Outcome::TooLarge => Some(true),
                 client::Outcome::GaveUp { .. } => None,
-                client::Outcome::Unfound => Some(false),
+                client::Outcome::Unfound => {
+                    let lost = self.damaged.contains(&asked.op.object());
+                    assert!(lost, "4.6: {request:?}, {:?}, is unfound, and no fault took its object", asked.op);
+                    self.out.unfound += 1;
+                    Some(false)
+                }
             };
             let large = !limits().allow(&asked.op);
             assert!(refused.is_none_or(|refused| refused == large), "{request:?}, {:?}, is {outcome:?}", asked.op);
@@ -735,7 +797,7 @@ impl Checker {
         }
     }
 
-    fn replica(&mut self, id: NodeId, group: GroupId, host: &Host, replica: &Group) {
+    fn replica(&mut self, w: &World<Party>, id: NodeId, group: GroupId, host: &Host, replica: &Group) {
         let log = self.history.logs.get(&group).map_or(&[][..], |log| &log[..]);
         let commit = replica.commit();
         assert!(commit <= log.len() as u64, "I3: {id:?} has {group:?} committed up to {commit}, beyond any primary");
@@ -764,13 +826,72 @@ impl Checker {
         }
         held.log = commit;
 
-        let now = Some((loaded.applied, loaded.cursor, missing(&host.store, group)));
+        // G9, of a member in sync: what it holds beyond its commit point it
+        // took from an append, or wrote as the primary. A replica that is
+        // behind may take what an entry that it has yet to apply leaves it
+        // unable to carry out: it counts for no commit (I12, I14)
+        let lacks = missing(&host.store, group);
+        let counts = replica.config().replicas.get(&id).is_some_and(|(role, _)| *role == Role::InSync);
+        let after = commit.max(loaded.base);
+        let tail = Request::ReadLog { after, upto: loaded.end.max(after), payloads: false };
+        let Answer::Log(tail) = host.store.read(group, tail) else { panic!("no log") };
+        let (took, seen) = (self.took.get(&(id, group)), self.parts.entry((id, group)).or_default());
+        let follows = replica.config().primary.is_none_or(|named| named.node != id);
+        let (mut parts, mut void) = (BTreeSet::new(), Vec::new());
+        for (seq, (entry, _)) in (after + 1..).zip(tail) {
+            // A node that has started again knows its commit point no more
+            let committed = log.get(seq as usize - 1).is_some_and(|(committed, _)| *committed == entry);
+            if committed || !matches!(entry.action, Action::Write { .. }) {
+                continue;
+            }
+            let blob = ObjectId { kind: object::Kind::Blob, name: entry.name.clone() };
+            let part = (seq, entry.epoch, entry.request);
+            if counts && !seen.contains(&part) && lacks.contains(&blob) {
+                // It lost the blob with the entry in its log; or it has found
+                // that no replica holds the blob, which is not waited for
+                // (4.6)
+                let took = took.and_then(|took| took.get(&blob));
+                let since = took.is_some_and(|took| took.parts.contains(&entry.request));
+                let unfound = follows && replica.unfound().contains(&blob);
+                assert!(since || unfound, "G9: {id:?} has taken entry {seq} of {group:?}, and is missing {blob:?}");
+                void.extend((!since).then_some((seq, blob)));
+            }
+            parts.insert(part);
+        }
+        *seen = parts;
+        // 4.6: what it took as unfound no other member in sync holds, but for
+        // what an entry that it holds before puts or deletes. The word of
+        // the others is of a moment: one of them may have got the blob as a
+        // piece since this replica lost it
+        for (seq, blob) in void {
+            let from = loaded.applied.max(loaded.base);
+            let before = Request::ReadLog { after: from, upto: (seq - 1).max(from), payloads: false };
+            let Answer::Log(before) = host.store.read(group, before) else { panic!("no log") };
+            let lost = took.and_then(|took| took.get(&blob)).map(|took| took.at);
+            let fetched = |member: &NodeId| self.fetched.get(&(*member, group)).and_then(|fetched| fetched.get(&blob));
+            let since = |member: &NodeId| lost.is_some_and(|lost| fetched(member).is_some_and(|at| *at > lost));
+            let members = replica.config().replicas.iter().filter(|(_, (role, _))| *role == Role::InSync);
+            let holds = |member: &NodeId| *member != id && !missing(store(w, *member), group).contains(&blob);
+            let holders = members.map(|(member, _)| *member).filter(holds);
+            let (stale, holders): (Vec<NodeId>, Vec<NodeId>) = holders.partition(since);
+            let void = before.iter().any(|(entry, _)| makes(entry, &blob)) || holders.is_empty();
+            assert!(void, "4.6: {id:?} took entry {seq} of {group:?} with {blob:?} unfound, which {holders:?} hold");
+            self.out.stale += !stale.is_empty() as usize;
+        }
+
+        let now = Some((loaded.applied, loaded.cursor, lacks));
         if held.objects == now {
             return;
         }
         let (applied, cursor, lacks) = now.as_ref().expect("what it is now");
-        if let Some((.., lacked)) = &held.objects {
-            self.out.mended += lacked.iter().filter(|object| !lacks.contains(object)).count();
+        if let Some((was, _, lacked)) = &held.objects {
+            for object in lacked.iter().filter(|object| !lacks.contains(object)) {
+                self.out.mended += 1;
+                let new = log.get(*was as usize..*applied as usize).unwrap_or_default();
+                if !new.iter().any(|(entry, _)| makes(entry, object)) {
+                    self.fetched.entry((id, group)).or_default().insert(object.clone(), self.events);
+                }
+            }
         }
         let whole = |(object, fetched): &(ObjectId, Answer)| match fetched {
             Answer::Fetched(Ok((_, content))) => Some((object.clone(), content.clone())),
@@ -789,6 +910,21 @@ impl Checker {
         let made: BTreeMap<ObjectId, Content> = made.filter_map(was).collect();
         assert_eq!(holds, made, "I8: what {id:?} holds of {group:?} with {applied} entries applied, but for {lacks:?}");
         held.objects = now;
+    }
+
+    /// A fault has taken @object from the replica of @group on @id.
+    fn lost(&mut self, w: &World<Party>, id: NodeId, group: GroupId, object: ObjectId) {
+        w.note(|| format!("{}: a fault takes {object:?} of {group:?}", id.0));
+        let store = store(w, id);
+        let Answer::Loaded(loaded) = store.read(group, Request::Load) else { panic!("no replica") };
+        let after = loaded.applied.max(loaded.base);
+        let tail = Request::ReadLog { after, upto: loaded.end.max(after), payloads: false };
+        let Answer::Log(tail) = store.read(group, tail) else { panic!("no log") };
+        let part = |entry: &Entry| matches!(entry.action, Action::Write { .. }) && entry.name == object.name;
+        let parts = tail.into_iter().filter(|(entry, _)| part(entry)).map(|(entry, _)| entry.request).collect();
+        self.took.entry((id, group)).or_default().insert(object.clone(), Took { at: self.events, parts });
+        self.damaged.insert(object);
+        self.out.damaged += 1;
     }
 
     /// How many operations of this client have no outcome yet.
@@ -839,6 +975,78 @@ impl Checker {
             }
         }
     }
+}
+
+/// The group that the blob @name of @pool is in.
+fn group_of(w: &World<Party>, pool: PoolId, name: &Bytes) -> GroupId {
+    let of = &newest(w).pools()[&pool];
+    let blob = ObjectId { kind: object::Kind::Blob, name: name.clone() };
+    GroupId { pool, index: blob.hash(&of.key).group(of.groups) }
+}
+
+/// A fault of the disks of a store that runs. The node hears what it took
+/// before it asks its store for anything else, as store.md asks of a shell
+/// (the seam, 6), and the checker hears it too.
+fn damage(w: &mut World<Party>, check: &mut Checker, id: NodeId, fault: impl FnOnce(&mut Model)) {
+    let lists = |w: &World<Party>| -> BTreeSet<(GroupId, ObjectId)> {
+        let store = store(w, id);
+        store.groups().flat_map(|group| missing(store, group).into_iter().map(move |object| (group, object))).collect()
+    };
+    let before = lists(w);
+    w.with(id, |party, now| {
+        let Party::Host(host) = party else { panic!("no node") };
+        fault(&mut host.store);
+        host.told(now);
+        host.serve(now);
+    });
+    for (group, object) in lists(w).difference(&before).cloned().collect::<Vec<_>>() {
+        check.lost(w, id, group, object);
+    }
+    // What the store has made durable with it, the node may have committed
+    check.check(w);
+}
+
+/// Something goes wrong with the disks of the store @id, which runs: one of
+/// them dies, but not its last; an empty one takes the place of one of
+/// @dead; or a blob meets a media error.
+fn decay(w: &mut World<Party>, check: &mut Checker, rng: &mut Rng, id: NodeId, pool: PoolId, dead: &mut Vec<u8>) {
+    let works = host(w, id).store.disks();
+    match rng.below(4) {
+        0 if works.count_ones() > 1 => {
+            let which = rng.below(works.count_ones() as u64) as usize;
+            let disk = (0..8).filter(|disk| works & (1 << disk) != 0).nth(which).expect("a disk that works");
+            damage(w, check, id, |store| store.fail(disk));
+            dead.push(disk);
+        }
+        1 => {
+            if let Some(disk) = dead.pop() {
+                damage(w, check, id, |store| store.replace(disk));
+            }
+        }
+        _ => {
+            let name = Bytes(format!("o{}", rng.below(6)).into_bytes());
+            let group = group_of(w, pool, &name);
+            if host(w, id).store.groups().any(|held| held == group) {
+                damage(w, check, id, |store| store.lose(group, name));
+            }
+        }
+    }
+}
+
+/// 4.6: the objects that the members in sync of their groups are missing,
+/// once each is missing only what all of them are: what none of them holds
+/// no fetch brings back.
+fn unfound(w: &World<Party>) -> Option<Vec<ObjectId>> {
+    let mut unfound = Vec::new();
+    for (id, g) in newest(w).groups() {
+        let mut lists = g.in_sync().map(|member| missing(store(w, member), *id));
+        let first = lists.next()?;
+        if lists.any(|list| list != first) {
+            return None;
+        }
+        unfound.extend(first);
+    }
+    Some(unfound)
 }
 
 /// 5: whether the groups are where placement has them, as far as the stores
@@ -966,6 +1174,8 @@ struct Cluster {
     pool:    PoolId,
     /// How often the most patient client tries.
     patient: u32,
+    /// The disks that have died, and that no empty one has replaced.
+    dead:    BTreeMap<NodeId, Vec<u8>>,
 }
 
 impl Cluster {
@@ -1008,7 +1218,7 @@ impl Cluster {
             w.add_on(*user, Records::new(), Disk::Seeds(hosts.clone(), tries), drift());
             w.start(*user);
         }
-        Cluster { w, check, hosts, users, pool, patient }
+        Cluster { w, check, hosts, users, pool, patient, dead: BTreeMap::new() }
     }
 
     fn load(&mut self, rng: &mut Rng, nanos: u64) {
@@ -1122,18 +1332,25 @@ impl Cluster {
         }
     }
 
-    /// The quiet end: nothing is very late or comes twice, and every machine
-    /// is up. What was asked comes to its outcome. Then nothing is asked,
-    /// and the groups come to be where they are to be, with their replicas
-    /// in sync: what only a write would bring about does not happen in a
-    /// group that nobody writes to. Then every group does what is asked, and
-    /// its replicas come to be level: a member may hold entries of a primary
-    /// that is one no more until the next entry takes their place.
+    /// The quiet end: nothing is very late or comes twice, every machine is
+    /// up, and the operator has an empty disk for each that died: the map
+    /// counts on the disks that a store joined with. What was asked comes
+    /// to its outcome. A member in sync fetches what it is missing, and the
+    /// most patient client deletes what none of them holds, as the operator
+    /// of a cluster would that has nothing to bring it back from (4.6). Then
+    /// nothing is asked, and the groups come to be where they are to be, with
+    /// their replicas in sync: what only a write would bring about does not
+    /// happen in a group that nobody writes to. Then every group does what is
+    /// asked, and its replicas come to be level: a member may hold entries of
+    /// a primary that is one no more until the next entry takes their place.
     fn quiet(mut self, rng: &mut Rng) -> Outcome {
-        let Cluster { w, check, hosts, users, .. } = &mut self;
+        let Cluster { w, check, hosts, users, pool, dead, .. } = &mut self;
         w.net.twice = 0;
         w.net.delay.slow = 0;
         hosts.iter().chain(users.iter()).for_each(|id| w.start(*id));
+        for (id, disks) in mem::take(dead) {
+            disks.into_iter().for_each(|disk| damage(w, check, id, |store| store.replace(disk)));
+        }
         // A member that kept its primary waiting through the faults is
         // taken out now, and not while the last operations are asked
         let rest = w.now() + 2 * SLOW.nanos();
@@ -1141,6 +1358,16 @@ impl Cluster {
         wait(w, check, "a node is not well, a group is not led, or an operation has no outcome", |w, check| {
             check.healthy(w, hosts) && led(w) && check.idle(w, users)
         });
+        wait(w, check, "a member in sync is missing what another holds", |w, _| unfound(w).is_some());
+        let lost = unfound(w).expect("what no member holds");
+        let patient = *users.last().expect("a client");
+        for object in &lost {
+            ask(w, check, patient, *pool, Op::Delete { object: object.clone() });
+        }
+        wait(w, check, "what no member holds is not deleted", |w, check| {
+            check.idle(w, users) && unfound(w).is_some_and(|unfound| unfound.is_empty())
+        });
+        check.out.lost = lost.len();
         let whole = |w: &World<Party>| newest(w).groups().values().all(|g| g.in_sync().count() == g.replicas.len());
         wait(w, check, "a group is not where it is to be, with nothing asked of it", |w, _| placed(w));
         wait(w, check, "a replica is not in sync, with nothing asked of its group", |w, _| whole(w));
@@ -1202,7 +1429,7 @@ pub fn run(seed: u64) -> Outcome {
     let min = rng.range(1, early.min(copies as u32) as u64) as u8;
     let tries = if rng.chance(1, 2) { TRIES } else { HASTY };
     let mut c = Cluster::new(&mut rng, seed, early, witness, (copies, min), tries);
-    let Cluster { w, check, hosts, users, pool, patient } = &mut c;
+    let Cluster { w, check, hosts, users, pool, patient, dead } = &mut c;
     check.out.stores = stores;
     // When the operator asks for the store that joins, and when it last
     // did
@@ -1262,6 +1489,14 @@ pub fn run(seed: u64) -> Outcome {
                 w.crash(user);
                 down.insert(user, Some(w.now() + rng.range(0, 300 * MS)));
                 check.out.crashes += 1;
+            }
+            18..21 => {
+                let id = hosts[rng.below(hosts.len() as u64) as usize];
+                // A node that is stopped records nothing: what its disks lose
+                // meanwhile it finds when it goes on
+                if w.is_up(id) && !w.is_paused(id) {
+                    decay(w, check, &mut rng, id, *pool, dead.entry(id).or_default());
+                }
             }
             _ if check.open(w, user) < 4 => {
                 ask(w, check, user, *pool, op(&mut rng));
@@ -1379,6 +1614,37 @@ pub fn resize(seed: u64) -> Outcome {
     out
 }
 
+/// One run: three stores with a pool of three copies, one on each, under
+/// load. A disk dies of the third store, which has two and is a member of
+/// either group, and is replaced; then one of the first, which leads a
+/// group; then a blob meets a media error on each store in turn. Whatever
+/// a store loses it fetches from the others: no client is told that an
+/// object is unfound, and in the end no replica is missing anything
+/// (doc/cluster/plan.md, the exit of phase 2).
+pub fn mends(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let min = rng.range(1, 3) as u8;
+    let mut c = Cluster::new(&mut rng, seed, 3, false, (3, min), TRIES);
+    c.load(&mut rng, 2 * SEC);
+    for id in [NodeId(3), NodeId(1)] {
+        let disk = rng.below(2) as u8;
+        damage(&mut c.w, &mut c.check, id, |store| store.fail(disk));
+        c.load(&mut rng, 2 * SEC);
+        damage(&mut c.w, &mut c.check, id, |store| store.replace(disk));
+        c.load(&mut rng, SEC);
+    }
+    for (id, name) in [(NodeId(1), "o0"), (NodeId(2), "o2"), (NodeId(3), "o4")] {
+        let name = Bytes(name.as_bytes().to_vec());
+        let group = group_of(&c.w, c.pool, &name);
+        damage(&mut c.w, &mut c.check, id, |store| store.lose(group, name));
+        c.load(&mut rng, SEC);
+    }
+    let out = c.quiet(&mut rng);
+    assert!(out.damaged > 0, "no fault took a blob");
+    assert_eq!((out.unfound, out.lost), (0, 0), "of {} blobs that the faults took", out.damaged);
+    out
+}
+
 /// One run: as failover(), with a pool that asks for both copies in sync.
 /// The store that the groups go to has the lost one taken out of no set,
 /// and commits nothing. When the first is back the groups go on with both
@@ -1476,6 +1742,11 @@ mod tests {
     }
 
     #[test]
+    fn a_store_fetches_from_the_others_what_its_disks_lose() {
+        crate::seeds(20, mends);
+    }
+
+    #[test]
     fn a_seed_is_a_run() {
         assert_eq!(run(3), run(3));
         assert_ne!(run(3), run(4));
@@ -1484,5 +1755,6 @@ mod tests {
         assert_eq!(resize(3), resize(3));
         assert_eq!(pair(3), pair(3));
         assert_eq!(waits(3), waits(3));
+        assert_eq!(mends(3), mends(3));
     }
 }

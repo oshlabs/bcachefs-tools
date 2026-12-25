@@ -17,9 +17,11 @@
 //!   when the answer came, and not as it was before one that was committed
 //!   when the read was asked (3.4).
 //!
-//! A write that has no answer may have an entry or not. Time is counted in
-//! the events of the world, so that of two things it is known which was
-//! first.
+//! A write that has no answer may have an entry or not, and so may a change
+//! of part of a blob whose client was told that the blob is unfound: the
+//! primary that said so may come after one that had taken it (4.6). Time is
+//! counted in the events of the world, so that of two things it is known
+//! which was first.
 
 use std::collections::BTreeMap;
 
@@ -161,7 +163,7 @@ impl History {
                         assert!(at <= told, "G6: {:?} was answered at {told}, and committed at {at}", entry.request);
                         checked.writes += 1;
                     }
-                    Some((_, Outcome::GaveUp { sent: true })) | None => {}
+                    Some((_, Outcome::GaveUp { sent: true } | Outcome::Unfound)) | None => {}
                     Some((_, other)) => panic!("{:?} has an entry, and its client was told {other:?}", entry.request),
                 }
                 committed.entry(entry.object()).or_default().push(*at);
@@ -302,12 +304,16 @@ mod tests {
         b.asks(11, get(), 61, Some((70, Outcome::GaveUp { sent: true })));
         assert_eq!(b.check(), Checked { writes: 2, reads: 6 });
 
-        // A write that its client gave up may have its entry all the same
+        // A write that its client gave up may have its entry all the same,
+        // and so may one of a blob that was unfound
         b.asks(12, put("three"), 61, Some((70, Outcome::GaveUp { sent: true })));
         b.commits(12, 80);
+        b.asks(15, Op::Write { name: bytes("a"), at: 0, data: bytes("T") }, 61, Some((70, Outcome::Unfound)));
+        b.commits(15, 80);
         b.asks(13, put("four"), 61, None);
         b.commits(13, 81);
-        b.asks(14, get(), 90, Some((95, got("four", 4))));
+        b.asks(14, get(), 90, Some((95, got("four", 5))));
+        b.asks(16, get(), 90, Some((95, Outcome::Unfound)));
         assert_eq!(b.check(), Checked { writes: 2, reads: 7 });
     }
 
