@@ -83,6 +83,9 @@ impl Checker {
         let group_may = |id: &GroupId| match change {
             Change::Register { node, .. } => before.groups().get(id).is_some_and(|g| g.primary() == Some(*node)),
             Change::Down { node, .. } => before.groups().get(id).is_some_and(|g| g.replicas.contains_key(node)),
+            Change::Describe { node, .. } => {
+                before.groups().get(id).is_some_and(|g| g.replicas.contains_key(node) || g.target.contains_key(node))
+            }
             Change::CreatePool { .. } => !before.groups().contains_key(id),
             Change::Shrink { group, .. }
             | Change::Promote { group, .. }
@@ -171,6 +174,15 @@ impl Checker {
                         "5: a learner for a group that has a replica more than its pool wants"
                     ),
                     _ => {}
+                }
+            }
+            Change::Describe { node, about } => {
+                let disks = |copies: u8| copies.min(about.max_copies.max(1));
+                for (id, was) in before.groups() {
+                    let now = &after.groups()[id];
+                    let held = now.replicas.get(node).map(|r| r.copies) == was.replicas.get(node).map(|r| disks(r.copies));
+                    let aimed = now.target.get(node).copied() == was.target.get(node).map(|copies| disks(*copies));
+                    ensure!(held && aimed, "5: {id:?} does not keep the copies that {node:?} has disks for");
                 }
             }
             Change::Remove { node } => {

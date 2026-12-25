@@ -535,10 +535,7 @@ impl Shells {
                 }
                 let kept = |m: &NodeId| g.target.contains_key(m) && up(m);
                 let learner = g.replicas.iter().find(|(m, r)| r.role == Role::Learner && kept(m));
-                // ... as far as it has disks for them
-                let disks = map.nodes()[&id].about.max_copies;
-                let short = |to: &&u8| **to <= disks && g.replicas.get(&id).is_some_and(|r| r.copies < **to);
-                let more = g.target.get(&id).filter(short);
+                let more = g.target.get(&id).filter(|to| g.replicas.get(&id).is_some_and(|r| r.copies < **to));
                 match (learner, more) {
                     (Some((node, _)), _) if leads => Some(Change::Promote { group, epoch, node: *node }),
                     (_, Some(copies)) => Some(Change::SetCopies { group, epoch, node: id, copies: *copies }),

@@ -155,12 +155,10 @@ pub fn targets(map: &Map) -> BTreeMap<GroupId, Target> {
         targets.values_mut().for_each(|t| pool.fill(t));
         pool.even(&mut targets);
 
-        // A group that no store can be named for stays where it is, as far
-        // as the stores there have disks for it.
+        // A group that no store can be named for stays where it is
         for (id, g) in groups() {
             if targets[id].is_empty() {
-                let disks = |(n, copies): (&NodeId, &u8)| (*n, (*copies).min(map.nodes()[n].about.max_copies.max(1)));
-                targets.insert(*id, g.target.iter().map(disks).collect());
+                targets.insert(*id, g.target.clone());
             }
         }
         all.append(&mut targets);
@@ -459,11 +457,6 @@ mod tests {
         b.change(Change::State { node: NodeId(2), state: StoreState::Draining });
         assert_eq!(b.place(), 0);
         assert_eq!(b.loads(pool), [1, 2]);
-
-        // As far as their stores have disks for them
-        b.change(Change::Describe { node: NodeId(2), about: about(("", 1, 1)) });
-        assert_eq!(b.place(), 0);
-        assert_eq!(b.loads(pool), [1, 1]);
     }
 
     /// A step without its group and epoch: the store, and its copies.

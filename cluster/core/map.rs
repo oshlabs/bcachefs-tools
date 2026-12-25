@@ -612,6 +612,21 @@ impl Map {
                 }
                 n.about = about.clone();
                 touched.nodes.insert(*node);
+
+                // 5: the map counts no copy that a store has no disk for
+                let disks = about.max_copies.max(1);
+                for (id, g) in &mut self.groups {
+                    let held = g.replicas.get_mut(node).map(|r| &mut r.copies);
+                    let mut fewer = false;
+                    for copies in held.into_iter().chain(g.target.get_mut(node)).filter(|copies| **copies > disks) {
+                        *copies = disks;
+                        fewer = true;
+                    }
+                    if fewer {
+                        g.epoch = now;
+                        touched.groups.insert(*id);
+                    }
+                }
             }
             Change::Remove { node } => {
                 let n = self.nodes.get(node).ok_or(Refused::NoNode)?;
@@ -871,13 +886,14 @@ impl Map {
             ensure!(g.epoch <= self.epoch, "{id:?} is at {:?}, after the map's {:?}", g.epoch, self.epoch);
             ensure!(g.released.is_none_or(|e| e <= g.epoch), "{id:?} was released after its last change");
 
+            let disks = |n: &NodeId| self.nodes.get(n).filter(|n| n.kind == Kind::Store).map(|n| n.about.max_copies.max(1));
             for (n, r) in &g.replicas {
-                let store = self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store);
-                ensure!(store && r.copies > 0, "{id:?}: {n:?} is no store, or keeps no copy");
+                let fits = disks(n).is_some_and(|disks| (1..=disks).contains(&r.copies));
+                ensure!(fits, "{id:?}: {n:?} is no store, or keeps {} copies", r.copies);
             }
             for (n, copies) in &g.target {
-                let store = self.nodes.get(n).is_some_and(|n| n.kind == Kind::Store);
-                ensure!(store && *copies > 0, "{id:?}: its target {n:?} is no store, or is to keep no copy");
+                let fits = disks(n).is_some_and(|disks| (1..=disks).contains(copies));
+                ensure!(fits, "{id:?}: its target {n:?} is no store, or is to keep {copies} copies");
             }
             ensure!(!g.target.is_empty(), "{id:?} has no target");
 
@@ -1505,6 +1521,34 @@ mod tests {
         assert_eq!(b.one(pool("data", 1, two.clone())), Err(Refused::PoolName));
         assert_eq!(b.one(pool("more", 2, two)), Ok(()));
         assert_eq!(b.map.groups().len(), 4);
+    }
+
+    #[test]
+    fn the_map_counts_no_copy_that_a_store_has_no_disk_for() {
+        let mut b = Bench::new(2);
+        b.pool(3, &[(&[(1, 2), (2, 1)], 1), (&[(1, 1), (2, 2)], 2)]);
+        b.one(Change::Target { group: g(1), target: [(n(1), 2), (n(2), 1)].into() }).unwrap();
+        let (first, second) = (b.at(0), b.at(1));
+        let disks = |max_copies: u8| Change::Describe { node: n(1), about: About { max_copies, ..about("node1") } };
+
+        b.one(disks(2)).unwrap();
+        assert_eq!((b.at(0), b.at(1)), (first, second));
+
+        // A disk more is gone: the copies that it held, and those that the
+        // store was to make
+        b.one(disks(1)).unwrap();
+        let copies = |index: u32, node: u32| (b.group(index).replicas[&n(node)].copies, b.group(index).target[&n(node)]);
+        assert_eq!((copies(0, 1), copies(0, 2)), ((1, 1), (1, 1)));
+        assert_eq!((copies(1, 1), copies(1, 2)), ((1, 1), (2, 1)));
+        assert_eq!((b.at(0), b.at(1)), (b.map.epoch(), b.map.epoch()));
+        // A store keeps a copy
+        b.one(disks(0)).unwrap();
+        assert_eq!(b.group(0).replicas[&n(1)].copies, 1);
+
+        let (mut held, mut aimed) = (b.map.clone(), b.map.clone());
+        held.groups.get_mut(&g(0)).unwrap().replicas.get_mut(&n(1)).unwrap().copies = 2;
+        aimed.groups.get_mut(&g(0)).unwrap().target.insert(n(1), 2);
+        assert!(held.check().is_err() && aimed.check().is_err());
     }
 
     #[test]
