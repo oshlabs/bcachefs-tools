@@ -522,7 +522,11 @@ The contract:
 6. **Completeness.** The store says when an object stops or starts being
    whole, whatever the cause: damage, an entry applied, a note, an install.
    It says so in the order of the changes, and of what a change does before
-   it answers that change. A core keeps its replica's missing set in memory
+   it answers that change. Of damage it says so before the core issues its
+   next change: a replica that takes an entry for part of a blob has to
+   know whether it holds the blob (G9). So damage is recorded as a step of
+   the node's loop, and not beside it: a read that finds a media error
+   hands it to the loop. A core keeps its replica's missing set in memory
    from that, and reads it once when the node starts: with the answer to
    an apply, it knows the set as the entries up to there leave it.
 7. **Local copies.** A change of the count may come with an epoch. The

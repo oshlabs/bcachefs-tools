@@ -490,10 +490,10 @@ the store. A replica that returns holding an entry of the primary's
 retained part (its last one, or an earlier one when it has a tail to drop
 by G2) receives the entries after it. For each it notes the object and the
 range or keys touched in its missing set. Its log is then caught up. It
-fetches the missing pieces at their current version from the primary or
-from any complete member, and with the last of them it is complete and
-can be promoted (4.1). A short outage costs exactly what changed during
-it: for a blob the ranges written, for a map the keys written.
+fetches the missing pieces at their current version from the other
+replicas, and with the last of them it is complete and can be promoted
+(4.1). A short outage costs exactly what changed during it: for a blob the
+ranges written, for a map the keys written.
 
 The primary does not ask where the log of a replica is. It sends each
 replica what follows the commit point, which a member of *S* holds (I3).
@@ -526,9 +526,28 @@ a pause. So a replica that has asked for pieces applies no entry until
 they have come, and then only as far as each piece needs. The primary has
 applied at least what any other replica knows to be committed, so a piece
 of its is as of a point that the replica has not passed, and is not too
-old; only pieces that pass each other on their way can be, and one that
-is, is asked for again. Nobody waits for what such a replica applies:
-reads are the primary's.
+old; only pieces that pass each other on their way can be. Nobody waits
+for what such a replica applies: reads are the primary's. A primary that
+is missing an object (4.5) holds back nothing, for the reads are its own.
+What a member gives it is too old until that member has applied what the
+primary had, and no longer: the primary changes no part of a blob that it
+is missing (G9).
+
+A replica asks the others in turn: the primary, then the other members of
+*S*, then the learners. Any of them may hold the object: what a store
+holds whole is the object as committed entries left it, whoever leads. A
+replica on a node that the map has down is not asked. One that does not
+answer is asked once more, and then the next one is. One whose piece was
+too old is asked once more when it has had the time to apply what it
+lacked, and then the next one is. One that is missing the object too says
+so, and how far it has applied its log (4.6). When every replica has been
+asked in vain, the object rests for as long as a slow replica is given
+(9), and is then asked for again from the first. A replica that waits for
+no piece any more applies what it held back: the pieces that it gives are
+as old as what it has applied. When the group changes, by an epoch, by
+another start of a replica, or by a node that the map has down or up, what
+is missing is asked for at once and from the first: a replica that was not
+asked may hold it.
 
 A replica asks for a few objects at a time, and a node has no more than a
 few under way over all its replicas (9), so that a store which returns with
@@ -609,26 +628,34 @@ When a replica loses data it held (a disk died, or a read failed its
 checksum with no good local copy) the store records exactly which objects
 and ranges are affected, in the same transaction that records the loss; see
 [store.md](store.md#dead-disks-and-media-errors). They enter the missing
-set, and the replica fetches them from a complete member. The replica
-stays in sync throughout: its log is whole.
+set, and the replica fetches them from the others (4.3). The replica stays
+in sync throughout: its log is whole. A primary goes on serving what it
+holds. A read of what it is missing is told to come again, and so is a
+change of part of a blob that it is missing (G9).
 
 A dead disk is therefore many media errors at once, and takes the same
 path.
 
-- **G9.** A replica puts an entry that changes part of a blob in its log
-  only if it is complete for that blob, as the entries before leave it: the
-  primary when it appends the entry, any other replica when it receives it.
-  A replica that is not complete fetches the blob first. Until then it
-  takes neither that entry nor those after it, and its acknowledgement
-  shows where it stopped. An entry that is committed already is taken as it
-  comes: nothing waits for the replica that takes it. An entry that
-  replaces a whole object, or sets or deletes map keys, needs no such step:
-  applying it makes the replica complete for what it touches.
+- **G9.** A replica that lists a blob as missing puts no entry in its log
+  that changes part of the blob. The primary appends none, and tells the
+  client to come again. Any other replica does not take one that it is
+  sent, nor the entries after it, and its acknowledgement shows where it
+  stopped; it fetches the blob first. An entry that is committed already
+  is taken as it comes: nothing waits for the replica that takes it. So is
+  an entry whose blob is unfound to the replica (4.6): no fetch brings the
+  blob back, the entry changes nothing where the blob is missing, and a
+  group that waited for it would wait for good. An entry that replaces a
+  whole object, or sets or deletes map keys, needs no such step: applying
+  it makes the replica complete for what it touches. The store tells the
+  replica of a loss before the replica takes another entry
+  ([store.md](store.md#the-seam-localstore)).
 
 So when a write is committed, every replica that was counted for it holds
-the whole object it touched, or has lost it since. And no log holds an
-entry that its replica could not apply when it took it, which matters for
-the replica that leads next: it commits its whole log (G8).
+the whole object it touched, or has lost it since, or took the write when
+the object was unfound to it. And no log holds an entry that its replica
+could not apply when it took it, but for a blob that was unfound to it
+then; which matters for the replica that leads next: it commits its whole
+log (G8).
 
 While a member of *S* fetches, the group commits nothing beyond that
 entry. That lasts as long as one fetch does; a member that takes longer is
@@ -638,12 +665,43 @@ block device, which changes parts of blobs all the time.
 
 ### 4.6 Unfound objects
 
-An object that is in the missing set of every in-sync member is *unfound*.
-A replica that misses it learns so by asking: every other member answers
-that it does not hold the object either. Operations on it fail with an
-error of their own. It comes back when a replica that holds it returns; or
-the operator declares it lost and chooses between deleting it and
-reverting to the newest version any replica has.
+An object that no replica of the group holds is *unfound*. No replica sees
+that. What a replica that is missing the object learns, by asking (4.3),
+is that every other replica has answered that it is missing the object
+too: the object is then unfound to it. Three rules keep that close to the
+truth. A replica on a node that the map has down is not asked and may hold
+the object, so while there is one the object is unfound to nobody. A
+replica that has applied less of its log than the asking one had when it
+began to ask may get the object back from an entry that lies between, one
+that puts it: it is asked once more, and has not answered if it is behind
+again. And a change of the group begins the asking anew.
+
+A read of an object that is unfound to the primary fails with an error of
+its own, and so does a change of part of it. Until then the client is told
+to come again. An entry that changes part of the object and waits to be
+committed is taken as it comes by a replica to which the object is
+unfound, and changes nothing there (G9). The object is there again when a
+client puts it, and gone when a client deletes it: either stands for the
+operator's word that it is lost. A choice between deleting it and going
+back to the newest version that any replica has is not built.
+
+The word of the others is of a moment, and the error is no verdict. A
+replica may get the object back after it has said that it is missing it:
+as a piece that was on its way to it, from a replica that has lost the
+object since, be that the very one that asks; or from a third, when it
+asks again itself. And a store that was taken from the group while it was
+down, and is added again with what it held, is asked first by the members
+that have the newer map. The replica to which the object was unfound asks
+again when it has rested (4.3), and has it then. Until then a read fails
+that need not, and a member may hold an entry for a blob that it is
+missing. That member is where a fault just after would have left it: it
+is missing the blob, and fetches it as the entry leaves it. So nothing is
+lost that the same faults could not have taken anyway.
+
+A learner of a group with an unfound object does not become complete
+(4.1), and stays a learner until the object is put or deleted. A store
+that is down for good keeps what the others have lost from being unfound
+until it is taken from the group (5).
 
 ### 4.7 Scrub
 
@@ -740,7 +798,8 @@ For the specification and the simulator's checkers.
 - **I14.** No member of an in-sync set is being backfilled.
 - **I15.** When an entry that changes part of a blob is committed, every
   replica that was counted for it is complete for the blob, or has lost it
-  since it took the entry.
+  since it took the entry, or took the entry when the blob was unfound to
+  it (4.6).
 - **I16.** Neither a shrink nor the removal of a replica leaves a group's
   in-sync set smaller than the pool's minimum.
 
@@ -751,13 +810,13 @@ For the specification and the simulator's checkers.
 | Raft messages | nodes | The authority's log: replicated among the voters, and sent by the leader to every other node of the map. |
 | Heartbeat, acknowledgement | node, leader | L1 to L3. |
 | Map request, map | client, any node | The epoch of the client's map; the epoch of the node's, and that map when it is the newer. |
-| Request, reply | client, primary | An operation on an object of a pool, under its request id; its result, or why there is none: "not the primary" with the epoch of the node's map, busy, below the minimum, or too large. |
+| Request, reply | client, primary | An operation on an object of a pool, under its request id; its result, or why there is none: "not the primary" with the epoch of the node's map, busy, below the minimum, too large, or unfound (4.6). |
 | Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3), the commit point that the replica knows (3.3), and whether the replica is complete as that log leaves it (4.1). |
 | Log position | replica, primary | In answer to an append that the replica cannot take: where its log begins and ends, as far as it is durable, and the epoch of each run of entries in it (4.3). |
 | Log tail | primary, learner | An append of entries that the primary has applied, without their payload (4.3). |
 | Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
 | Scan request, records | learner, replica | Where to begin among the hashes; the names and versions from there on, where the sender stopped, and how far it has applied (4.4, G12). |
-| Fetch, object data | replica, complete replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender does not hold them; how far the sender has applied (G5, G12). |
+| Fetch, object data | replica, replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender is missing them too; how far the sender has applied (G5, G12, 4.6). |
 | Admin | CLI, any node | Forwarded to the leader. |
 
 Every message carries the cluster id, the sender's node id and incarnation,
@@ -774,7 +833,7 @@ Defaults to start the simulation with; none is settled.
 | *D* | 4 s | Lease length. |
 | *rho* | 5 % | Bound on clock rate error. |
 | *W* | about 5.5 s | Wait before a node is marked down. |
-| Slow replica | 5 s | Before a primary asks to shrink. |
+| Slow replica | 5 s | Before a primary asks to shrink, and before a replica asks again for what every other replica was asked for in vain (4.3). |
 | Down to out | 10 min | Before a down store's replicas are rebuilt elsewhere. |
 | Retry limit | 1 min | How long a client repeats a request. A connection that is silent for half of it is given up, and a node that did nothing for half of it was stopped (3.7). |
 | Log retention | 10 000 entries per group, and none younger than twice the retry limit | For recovery from the log; the floor is for request ids (3.7). |
@@ -805,6 +864,14 @@ Defaults to start the simulation with; none is settled.
   the store still answers to the first and to the second; and it wants a
   rule for what is worth keeping, which the part that a learner holds is
   not.
+- **Entries for an unfound blob.** An entry that changes part of a blob
+  which becomes unfound while the entry waits is committed, changes
+  nothing, and its client is told that it was written (G9, 4.6). A primary
+  that cut its log back to before such an entry and let its group go would
+  leave G9 without the exception, and no write acknowledged that is void.
+  What it has appended itself and not committed it may drop. Of an entry
+  from an earlier epoch it would have to know that a member does not hold
+  it.
 - **Changes that the map refuses.** A primary asks for one change of its
   group at a time and waits for the map to make it (3.5). The map may
   refuse the change for what it knows of a node and the primary did not
