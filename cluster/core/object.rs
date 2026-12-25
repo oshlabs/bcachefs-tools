@@ -154,9 +154,13 @@ pub enum Error {
     /// (doc/cluster/protocol.md, 3.5).
     BelowMinimum,
     TooLarge,
+    /// The object is not whole on the primary, and every other replica of
+    /// the group has told it that it holds none (doc/cluster/protocol.md,
+    /// 4.6). What replaces it whole, or deletes it, is carried out.
+    Unfound,
 }
 
-wire_sum!(Error { NotPrimary = 1 { epoch }, Busy = 2 {}, BelowMinimum = 3 {}, TooLarge = 4 {} });
+wire_sum!(Error { NotPrimary = 1 { epoch }, Busy = 2 {}, BelowMinimum = 3 {}, TooLarge = 4 {}, Unfound = 5 {} });
 
 /// How much an operation may carry (doc/cluster/store.md, Identities and
 /// Writes), in bytes.

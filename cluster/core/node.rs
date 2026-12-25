@@ -368,6 +368,12 @@ impl Node {
     /// The store's word that an object of @id is not whole, or is whole
     /// again.
     pub fn whole(&mut self, now: Instant, id: GroupId, object: ObjectId, whole: bool, io: &mut Io) {
+        // The store has lost it while it is asked what it holds of the
+        // replica: the names that it gave before are without this one
+        if let Some(Some(held)) = self.loading.get_mut(&id) {
+            debug_assert!(!whole, "a store that is asked what it holds makes nothing whole");
+            return held.missing.push(object);
+        }
         self.at(now, id, io, |group, _, out| group.whole(now, object, whole, out));
     }
 
@@ -969,9 +975,11 @@ mod tests {
     /// The third store was away while two objects were written in each of
     /// two groups, and is back as a learner of both. No piece arrives: of
     /// its replicas, each of which asks for two objects at a time, one has
-    /// asked for its two, and the node has room for no more.
+    /// asked for its two, and the node has room for no more. A replica
+    /// waits for long here before it asks again, or another.
     fn fetching() -> Bench {
-        let mut b = Bench::with(3, Config { fetches: 2, ..cfg() });
+        let group = group::Tuning { resend: ms(2000), ..cfg().group };
+        let mut b = Bench::with(3, Config { fetches: 2, group, ..cfg() });
         b.pool(2, &[1, 1]);
         b.crash(3);
         let objects = names(0).take(2).chain(names(1).take(2));
@@ -979,9 +987,16 @@ mod tests {
         b.run(8000);
         b.lost = |message| matches!(message, Message::Group { body: Body::Piece { .. }, .. });
         b.start(3);
-        b.run(4000);
-        assert!(learner(&b, 0) && learner(&b, 1));
-        assert!(matches!([b.group(3, 0).fetching(), b.group(3, 1).fetching()], [0, 2] | [2, 0]));
+        let asked = |b: &Bench| {
+            let under_way = [0, 1].map(|index| b.node(3).group(g(index)).map(Group::fetching));
+            matches!(under_way, [Some(0), Some(2)] | [Some(2), Some(0)])
+        };
+        for _ in 0..80 {
+            if !asked(&b) {
+                b.run(50);
+            }
+        }
+        assert!(learner(&b, 0) && learner(&b, 1) && asked(&b));
         b
     }
 
@@ -1031,6 +1046,42 @@ mod tests {
         b.run(8000);
         let in_sync = |index: u32| b.map(1).groups()[&g(index)].replicas[&n(3)].role == Role::InSync;
         assert!(in_sync(0) && in_sync(1));
+    }
+
+    #[test]
+    fn what_a_store_loses_while_it_is_asked_what_it_holds_is_missing_when_the_replica_runs() {
+        let mut b = Bench::new(3);
+        b.pool(2, &[1]);
+        b.ask(1, 1, put("a", "x"));
+        b.run(1000);
+        b.crash(3);
+        b.hosts.get_mut(&3).unwrap().stuck = true;
+        b.start(3);
+        b.run(4000);
+        // The store says that it lists nothing as missing, and loses the
+        // blob before the node has heard that
+        let (now, host) = (b.now, b.hosts.get_mut(&3).unwrap());
+        let node = host.node.as_mut().unwrap();
+        loop {
+            let (group, asked, request) = host.io.ask.remove(0);
+            let last = matches!(request, Request::Missing { .. });
+            let answer = host.store.request(group, request);
+            if last {
+                host.store.lose(g(0), bytes("a"));
+                for event in host.store.events() {
+                    let Event::Whole(group, object, whole) = event else { continue };
+                    node.whole(now, group, object, whole, &mut host.io);
+                }
+            }
+            node.answered(now, group, asked, answer, &mut host.io);
+            if last {
+                break;
+            }
+        }
+        host.stuck = false;
+        b.run(2000);
+        let stat = |key: u32| b.hosts[&key].store.read(g(0), Request::Stat { object: put("a", "").object() });
+        assert!(matches!(stat(3), Answer::Stat(Ok(Some(_)))) && stat(3) == stat(1), "{:?}", stat(3));
     }
 
     #[test]

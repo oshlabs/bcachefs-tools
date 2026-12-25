@@ -12,7 +12,7 @@
 //!
 //! The rules are those of protocol.md, as cluster/spec/group.qnt checked
 //! them. A replica that is behind is sent the log from where it joins the
-//! primary's, and asks the primary for what its entries leave missing
+//! primary's, and asks the others for what its entries leave missing
 //! (4.3). One whose log joins the primary's nowhere begins it again where
 //! the primary's begins, and holds what it has against what the primary
 //! has, name by name (4.4). Either is promoted when it holds every object
@@ -25,7 +25,7 @@ use core::mem;
 
 use crate::ids::{Epoch, Incarnation, NodeId};
 use crate::map::{Named, Role};
-use crate::object::{Action, Done, Error, HashKey, NameHash, ObjectId, Op, RequestId, Version};
+use crate::object::{Action, Done, Error, HashKey, Kind, NameHash, ObjectId, Op, RequestId, Version};
 use crate::store::{self, Answer, Content, Entry, Loaded, Missing, Payload};
 use crate::time::{Duration, Instant};
 use crate::wire::{self, Bytes};
@@ -45,12 +45,12 @@ pub enum Body {
     /// log ends, as far as it is durable, and where each run of entries of
     /// one epoch begins in it. The first is the entry that it begins after.
     Position { end: u64, runs: BTreeMap<u64, Epoch> },
-    /// The replica asks for an object that it is missing (4.3),
+    /// A replica asks another for an object that it is missing (4.3),
     Fetch { object: ObjectId },
-    /// and the primary answers with the object as its store has it and how
-    /// far that had applied the log, or with nothing if it is missing there
-    /// too.
-    Piece { object: ObjectId, piece: Option<(u64, Content)> },
+    /// and that one answers with how far its store had applied the log, and
+    /// with the object as it has it; with the first alone if the object is
+    /// missing there too.
+    Piece { object: ObjectId, piece: Result<(u64, Content), u64> },
     /// A backfill (4.4): the primary's log begins after @base, an entry of
     /// @epoch, and the learner's is to begin there too.
     Offer { base: u64, epoch: Epoch },
@@ -133,7 +133,7 @@ pub struct Tuning {
     /// How many entries at a time a replica is sent that lacks what is
     /// committed (4.3),
     pub chunk:  u64,
-    /// and how many objects at a time it asks the primary for.
+    /// and how many objects at a time it asks for.
     pub pieces: usize,
     /// How many entries of its log a replica keeps once they are applied
     /// (4.3),
@@ -235,10 +235,8 @@ struct Lead {
     /// that did not write them, until it has answered.
     loading: Option<u64>,
     /// The reads that the store has yet to answer, by the number each was
-    /// asked under,
-    reads:   BTreeMap<u64, RequestId>,
-    /// and the pieces, each with the replica that asked for it,
-    fetches: BTreeMap<u64, (NodeId, ObjectId)>,
+    /// asked under, with the object that each is of,
+    reads:   BTreeMap<u64, (RequestId, ObjectId)>,
     /// and the names for a backfill, each with where they were to begin.
     scans:   BTreeMap<u64, (NodeId, NameHash)>,
     /// The change of the group, as it is in this epoch, that the authority
@@ -247,15 +245,30 @@ struct Lead {
     wanted:  Option<Want>,
 }
 
-/// A piece that the replica has asked the primary for (4.3).
+/// Where a replica is with asking the others for an object (4.3): the one
+/// that it asks, whether for the second time, and whether one of them has
+/// yet to say that it does not hold the object either (4.6). That is said
+/// by a replica which had applied the log as far as this one had when it
+/// began to ask, at @since: one that is behind may get the object back from
+/// an entry that this one has behind it.
+#[derive(Clone, Copy)]
+struct Round {
+    of:      NodeId,
+    again:   bool,
+    unheard: bool,
+    since:   u64,
+}
+
+/// A piece that the replica is after (4.3).
 enum Fetch {
-    /// When it asks again.
-    Asked(Instant),
-    /// The object as the primary had it with its log applied up to this
-    /// entry. It waits until the log is applied as far here (G5).
-    Came(u64, Content),
+    /// It is asked for, and this is when the replica has waited for long
+    /// enough.
+    Asked(Round, Instant),
+    /// The object as the replica that was asked had it with its log applied
+    /// up to this entry. It waits until the log is applied as far here (G5).
+    Came(Round, u64, Content),
     /// The number under which the store is asked to take it.
-    Installing(u64),
+    Installing(Round, u64),
 }
 
 /// What the primary has of the names from a cursor on, up to @next or to the
@@ -311,10 +324,19 @@ pub struct Group {
     /// and how far the store is asked to apply: all of that, or less while
     /// the replica waits for pieces (4.3).
     applied:  u64,
-    /// The objects that the store has said are not whole (4.1), and those
-    /// of them that the primary is asked for.
+    /// The objects that the store has said are not whole (4.1). Of them:
+    /// those that a replica is asked for; those that every replica was
+    /// asked for in vain, each with when that begins again; and among these
+    /// the ones of which every other replica has said that it holds none
+    /// (4.6).
     listed:   BTreeSet<ObjectId>,
     fetches:  BTreeMap<ObjectId, Fetch>,
+    resting:  BTreeMap<ObjectId, Instant>,
+    unfound:  BTreeSet<ObjectId>,
+    /// The pieces that the store is asked for on behalf of other replicas,
+    /// by the number each was asked under, with how far it was asked to
+    /// apply the log before.
+    gives:    BTreeMap<u64, (NodeId, ObjectId, u64)>,
     /// What the store says of an object is so for good when it has answered
     /// the apply that was the cause (store.md, the seam). Here are the
     /// applies that it has yet to answer, by the number each was asked
@@ -366,6 +388,9 @@ impl Group {
             applied: loaded.applied,
             listed: missing.iter().cloned().collect(),
             fetches: BTreeMap::new(),
+            resting: BTreeMap::new(),
+            unfound: BTreeSet::new(),
+            gives: BTreeMap::new(),
             applying: BTreeMap::new(),
             // Which of its entries the store holds without their bytes is
             // not asked: with all of them applied, it does not matter
@@ -412,10 +437,10 @@ impl Group {
             _ => None,
         };
         let pieces = self.fetches.values().filter_map(|fetch| match fetch {
-            Fetch::Asked(again) => Some(*again),
+            Fetch::Asked(_, waited) => Some(*waited),
             _ => None,
         });
-        let asks = pieces.chain(names);
+        let asks = pieces.chain(self.resting.values().copied()).chain(names);
         let Some(lead) = &self.lead else { return asks.min() };
         let waited = |node: &NodeId| lead.wanted.is_none() && self.config.spares(node);
         let slow = |node: &NodeId, peer: &Peer| peer.slow.filter(|_| waited(node)).map(|(_, at)| at);
@@ -439,18 +464,17 @@ impl Group {
     fn start(&mut self, now: Instant, was: Option<Lead>, out: &mut Out) {
         let was = was.unwrap_or_default();
         let busy = |request: RequestId| (request, Err(Error::Busy));
-        out.reply.extend(was.reads.into_values().map(busy));
+        out.reply.extend(was.reads.into_values().map(|(request, _)| busy(request)));
+        self.gives.clear();
         if self.config.primary != Some(self.me) {
             out.reply.extend(was.waiting.into_iter().map(|(entry, _)| busy(entry.request)));
             // What the primary before was asked for, this one is asked for
-            self.fetches.retain(|_, fetch| !matches!(fetch, Fetch::Asked(_)));
             self.scan.take_if(|scan| matches!(scan, Scan::Asked(_)));
             self.walk(now, out);
-            return self.fetch(now, out);
+            return self.rounds(now, out);
         }
         // 3.4: a primary has applied what is committed
-        self.fetches.clear();
-        self.apply(self.commit, out);
+        self.apply_to(self.commit, out);
         let slow = (self.end > 0).then_some((self.end, now + self.tuning.slow));
         let (holds, sent, resend) = (self.commit, self.commit, Some(now));
         let (resent, reading, tell) = (0, None, None);
@@ -460,7 +484,6 @@ impl Group {
             serving: self.commit == self.end,
             peers: peers.map(|node| (*node, peer.clone())).collect(),
             reads: BTreeMap::new(),
-            fetches: BTreeMap::new(),
             scans: BTreeMap::new(),
             wanted: None,
             ..was
@@ -470,6 +493,8 @@ impl Group {
             lead.loading = Some(self.ask(tail, out));
         }
         self.lead = Some(lead);
+        self.apply(self.commit, out);
+        self.rounds(now, out);
     }
 
     /// The map has changed the group, or has another start of one of its
@@ -482,19 +507,20 @@ impl Group {
             (self.matched, self.told) = (0, 0);
             let was = self.lead.take();
             self.start(now, was, out);
-        } else if let Some(lead) = &mut self.lead {
+        } else {
             // 4.2: a replica that has started again knows the commit point
             // no more, and may have lost entries that were on their way
             let started = |node: &NodeId| before.replicas.get(node) != self.config.replicas.get(node);
             // 4.1: a learner whose node was down was not asked meanwhile
             let back = |node: &NodeId| self.config.learns(node) && !before.learns(node);
-            for (node, peer) in &mut lead.peers {
+            for (node, peer) in self.lead.iter_mut().flat_map(|lead| &mut lead.peers) {
                 if started(node) {
                     (peer.commit, peer.resend) = (0, Some(now));
                 } else if back(node) {
                     peer.resend = Some(now);
                 }
             }
+            self.rounds(now, out);
         }
     }
 
@@ -587,20 +613,29 @@ impl Group {
     /// object as the entries up to some point left it, and the store has no
     /// use for it once a later entry has passed the object (4.3). So the
     /// replica applies as far as each piece that has come, has the store
-    /// take it, and applies the rest when it waits for none.
+    /// take it, and applies the rest when it waits for none. A primary
+    /// holds back nothing: the reads are its own (3.4), and it changes no
+    /// part of a blob that it is missing (G9), so that the piece which a
+    /// member has for it is too old only until that member has applied
+    /// what the primary had.
     fn apply(&mut self, point: u64, out: &mut Out) {
         self.commit = self.commit.max(point);
+        if self.lead.is_some() {
+            self.apply_to(self.commit, out);
+        }
         let came = |(object, fetch): (&ObjectId, &Fetch)| match fetch {
-            Fetch::Came(as_of, _) if *as_of <= self.commit => Some((*as_of, object.clone())),
+            Fetch::Came(_, as_of, _) if *as_of <= self.commit => Some((*as_of, object.clone())),
             _ => None,
         };
         let mut came: Vec<(u64, ObjectId)> = self.fetches.iter().filter_map(came).collect();
         came.sort();
         for (as_of, object) in came {
             self.apply_to(as_of, out);
-            let Some(Fetch::Came(_, content)) = self.fetches.remove(&object) else { unreachable!("a piece that came") };
+            let Some(Fetch::Came(round, _, content)) = self.fetches.remove(&object) else {
+                unreachable!("a piece that came")
+            };
             let asked = self.ask(store::Request::Install { name: object.name.clone(), as_of, content }, out);
-            self.fetches.insert(object, Fetch::Installing(asked));
+            self.fetches.insert(object, Fetch::Installing(round, asked));
         }
         if self.fetches.is_empty() {
             self.apply_to(self.commit, out);
@@ -651,10 +686,14 @@ impl Group {
         self.unsettled = self.unsettled.max(self.applied);
         if !whole {
             self.listed.insert(object);
-        } else if self.listed.remove(&object) && !matches!(self.fetches.get(&object), Some(Fetch::Installing(_))) {
-            // An entry made it whole, and there is no use for the piece
-            self.fetches.remove(&object);
-            self.apply(self.commit, out);
+        } else if self.listed.remove(&object) {
+            self.resting.remove(&object);
+            self.unfound.remove(&object);
+            if !matches!(self.fetches.get(&object), Some(Fetch::Installing(..))) {
+                // An entry made it whole, and there is no use for the piece
+                self.fetches.remove(&object);
+                self.apply(self.commit, out);
+            }
         }
         self.fetch(now, out);
     }
@@ -677,21 +716,96 @@ impl Group {
         self.fetches.len()
     }
 
-    /// Whether the replica is missing an object that it has not asked for.
-    pub fn unasked(&self) -> bool {
-        self.listed.iter().any(|object| !self.fetches.contains_key(object))
+    /// 4.6: the objects that are missing here, and of which every other
+    /// replica has said that it holds none.
+    pub fn unfound(&self) -> &BTreeSet<ObjectId> {
+        &self.unfound
     }
 
-    /// 4.3: the primary is asked for what is missing, a few objects at a
-    /// time.
+    /// The objects that the replica is missing and has yet to ask for.
+    fn unasked_for(&self) -> impl Iterator<Item = &ObjectId> {
+        self.listed.iter().filter(|object| !self.fetches.contains_key(*object) && !self.resting.contains_key(*object))
+    }
+
+    pub fn unasked(&self) -> bool {
+        self.unasked_for().next().is_some()
+    }
+
+    /// 4.3: the replicas that are asked for what is missing here, in their
+    /// order: the primary, the other members in sync, the learners. One
+    /// whose node the map has down is not asked.
+    fn sources(&self) -> Vec<NodeId> {
+        let primary = self.config.primary.map(|named| named.node);
+        let asked = |node: &&NodeId| **node != self.me.node && !self.config.down.contains(*node);
+        let mut sources: Vec<NodeId> = self.config.replicas.keys().filter(asked).copied().collect();
+        sources.sort_by_key(|node| (Some(*node) != primary, !self.config.in_sync(node)));
+        sources
+    }
+
+    /// 4.3: what is missing is asked for, a few objects at a time, of the
+    /// first replica that may hold it.
     pub fn fetch(&mut self, now: Instant, out: &mut Out) {
-        let Some(primary) = self.primary() else { return };
         let room = self.tuning.pieces.min(out.room).saturating_sub(self.fetches.len());
-        let new = self.listed.iter().filter(|object| !self.fetches.contains_key(*object)).take(room);
-        for object in new.cloned().collect::<Vec<_>>() {
-            out.send.push((primary.node, Body::Fetch { object: object.clone() }));
-            self.fetches.insert(object, Fetch::Asked(now + self.tuning.resend));
+        let (first, since) = (self.sources().first().copied(), self.applied);
+        for object in self.unasked_for().take(room).cloned().collect::<Vec<_>>() {
+            match first {
+                Some(of) => self.ask_of(now, object, Round { of, again: false, unheard: false, since }, out),
+                None => self.rest(now, object, false, out),
+            }
         }
+    }
+
+    fn ask_of(&mut self, now: Instant, object: ObjectId, round: Round, out: &mut Out) {
+        out.send.push((round.of, Body::Fetch { object: object.clone() }));
+        self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));
+    }
+
+    /// 4.3: the replica that was asked for @object has not given it, and the
+    /// next one is asked. @said: it holds none either. Of one that has not
+    /// said so, the object may yet come (4.6).
+    fn follow(&mut self, now: Instant, object: ObjectId, round: Round, said: bool, out: &mut Out) {
+        let unheard = round.unheard || !said;
+        let sources = self.sources();
+        // One that the group has no more was asked of the group as it was
+        let next = sources.iter().position(|node| *node == round.of).map_or(0, |at| at + 1);
+        match sources.get(next) {
+            Some(of) => self.ask_of(now, object, Round { of: *of, again: false, unheard, ..round }, out),
+            None => self.rest(now, object, unheard, out),
+        }
+    }
+
+    /// 4.3: every replica was asked for @object in vain, and is asked again
+    /// when a slow one has had its time. 4.6: until then the object is
+    /// unfound, if each replica of the group has said that it holds none.
+    /// One on a node that the map has down is not asked, and may hold it.
+    fn rest(&mut self, now: Instant, object: ObjectId, unheard: bool, out: &mut Out) {
+        let down = self.config.down.iter().any(|node| *node != self.me.node);
+        if unheard || down {
+            self.unfound.remove(&object);
+        } else {
+            self.unfound.insert(object.clone());
+        }
+        self.resting.insert(object, now + self.tuning.slow);
+        // G5: if it waits for no piece now, it applies what it held back. No
+        // commit point comes to have it do so in a group that is at rest
+        self.apply(self.commit, out);
+    }
+
+    /// 4.3: the group is another, and what is missing is asked of it as it is
+    /// now, from the first: a replica may be there that was not.
+    fn rounds(&mut self, now: Instant, out: &mut Out) {
+        self.fetches.retain(|_, fetch| match fetch {
+            Fetch::Asked(..) => false,
+            // 4.6: if the store does not take the piece, the replicas that
+            // are asked after its giver are not all that may hold the object
+            Fetch::Came(round, ..) | Fetch::Installing(round, _) => {
+                round.unheard = true;
+                true
+            }
+        });
+        self.resting.clear();
+        self.unfound.clear();
+        self.fetch(now, out);
     }
 
     /// The store's word that the first @count of the appends and truncations
@@ -783,20 +897,34 @@ impl Group {
                 }
             }
             Body::Fetch { object } => {
-                // The store has the object as entries that are committed
-                // left it, lease or no lease
-                if known && self.lead.is_some() {
+                // What a store holds whole is the object as entries that are
+                // committed left it, whoever leads, lease or no lease
+                if known {
                     let asked = self.ask(store::Request::Fetch { object: object.clone() }, out);
-                    self.lead.as_mut().expect("it leads").fetches.insert(asked, (from, object));
+                    self.gives.insert(asked, (from, object, self.applied));
                 }
             }
             Body::Piece { object, piece } => {
-                let primary = self.config.primary == Some(Named { node: from, incarnation });
-                let asked = matches!(self.fetches.get(&object), Some(Fetch::Asked(_)));
-                // One that the primary is missing too is asked for again
-                if let Some((as_of, content)) = piece.filter(|_| primary && asked) {
-                    self.fetches.insert(object, Fetch::Came(as_of, content));
-                    self.apply(self.commit, out);
+                let asked = |fetch: &&Fetch| matches!(fetch, Fetch::Asked(round, _) if round.of == from);
+                let Some(Fetch::Asked(round, _)) = self.fetches.get(&object).filter(asked).filter(|_| known) else {
+                    return;
+                };
+                let round = *round;
+                match piece {
+                    Ok((as_of, content)) => {
+                        self.fetches.insert(object, Fetch::Came(round, as_of, content));
+                        self.apply(self.commit, out);
+                    }
+                    // 4.6: it is behind, and is asked once more when it may
+                    // have applied what this replica had
+                    Err(as_of) if as_of < round.since && !round.again => {
+                        self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));
+                    }
+                    Err(as_of) => {
+                        self.fetches.remove(&object);
+                        self.follow(now, object, round, as_of >= round.since, out);
+                        self.fetch(now, out);
+                    }
                 }
             }
             Body::Offer { base, epoch } => {
@@ -879,7 +1007,7 @@ impl Group {
         if prev < self.base() || prev > self.end || self.epoch_at(prev) != prev_epoch {
             return self.position(out);
         }
-        let last = prev + entries.len() as u64;
+        let mut last = prev + entries.len() as u64;
         let held = |seq: u64, entry: &Entry| seq <= self.end && self.epoch_at(seq) == entry.epoch;
         if let Some(new) = (prev + 1..).zip(&entries).position(|(seq, (entry, _))| !held(seq, entry)) {
             let keep = prev + new as u64;
@@ -891,7 +1019,20 @@ impl Group {
                 }
                 self.cut(keep, out);
             }
-            self.push(now, entries.into_iter().skip(new).collect(), out);
+            // G9: the replica takes no change of part of a blob that it has
+            // yet to fetch, nor what follows it. One that is committed waits
+            // for no replica, and is taken as it comes; and so is one whose
+            // blob is unfound to it, which no fetch brings back: it changes
+            // nothing where the blob is missing, and a group that waited for
+            // it would wait for good
+            let short = |(seq, (entry, _)): (u64, &(Entry, Option<Bytes>))| {
+                seq > commit && self.short(entry) == Some(Error::Busy)
+            };
+            let take = (keep + 1..).zip(&entries[new..]).position(short).unwrap_or(entries.len() - new);
+            last = keep + take as u64;
+            if take > 0 {
+                self.push(now, entries.into_iter().skip(new).take(take).collect(), out);
+            }
         }
         self.matched = self.matched.max(last);
         // Beyond what was compared, the log may be another's
@@ -943,8 +1084,21 @@ impl Group {
         self.apply(point, out);
         while self.room() {
             let Some((entry, bytes)) = self.lead.as_mut().and_then(|lead| lead.waiting.pop_front()) else { break };
-            self.write(now, entry, bytes, out);
+            match self.short(&entry) {
+                Some(error) => out.reply.push((entry.request, Err(error))),
+                None => self.write(now, entry, bytes, out),
+            }
         }
+    }
+
+    /// G9: what a change of part of a blob is told while the blob is not
+    /// whole here. It is tried again when the blob has been fetched; one
+    /// that no replica holds is unfound (4.6).
+    fn short(&self, entry: &Entry) -> Option<Error> {
+        let Action::Write { .. } = entry.action else { return None };
+        let blob = ObjectId { kind: Kind::Blob, name: entry.name.clone() };
+        let error = if self.unfound.contains(&blob) { Error::Unfound } else { Error::Busy };
+        self.listed.contains(&blob).then_some(error)
     }
 
     /// 3.5: one change of the group at a time. A member that the map has
@@ -1009,16 +1163,17 @@ impl Group {
         if !self.leads(now, lease) {
             return out.reply.push((id, Err(Error::Busy)));
         }
+        let object = op.object();
         let (name, action, bytes) = match op {
             Op::Put { name, data } => (name, Action::Put, Some(data)),
             Op::Write { name, at, data } => (name, Action::Write { at }, Some(data)),
             Op::Delete { object } => (object.name, Action::Delete { kind: object.kind }, None),
             Op::Batch { name, batch } => (name, Action::Batch, Some(Bytes(wire::encode(&batch, wire::VERSION)))),
-            Op::Read { name, at, len } => return self.read(id, store::Request::Read { name, at, len }, out),
-            Op::Stat { object } => return self.read(id, store::Request::Stat { object }, out),
-            Op::Get { name, keys } => return self.read(id, store::Request::Get { name, keys }, out),
+            Op::Read { name, at, len } => return self.read(id, object, store::Request::Read { name, at, len }, out),
+            Op::Stat { object: of } => return self.read(id, object, store::Request::Stat { object: of }, out),
+            Op::Get { name, keys } => return self.read(id, object, store::Request::Get { name, keys }, out),
             Op::Scan { name, from, to, limit } => {
-                return self.read(id, store::Request::ScanKeys { name, from, to, limit }, out);
+                return self.read(id, object, store::Request::ScanKeys { name, from, to, limit }, out);
             }
         };
         // 3.7: a request has one entry, and one answer
@@ -1040,6 +1195,8 @@ impl Group {
         } else if self.config.leave {
             // It takes on nothing more, so that it can let the group go
             out.reply.push((id, Err(Error::Busy)));
+        } else if let Some(error) = self.short(&entry) {
+            out.reply.push((id, Err(error)));
         } else if self.room() {
             self.write(now, entry, bytes, out);
         } else if waiting.len() < self.tuning.queue {
@@ -1051,9 +1208,9 @@ impl Group {
 
     /// 3.4: the store is asked at once. It has been asked to apply whatever
     /// is committed, so what it reads has every entry that was answered.
-    fn read(&mut self, id: RequestId, request: store::Request, out: &mut Out) {
+    fn read(&mut self, id: RequestId, object: ObjectId, request: store::Request, out: &mut Out) {
         let asked = self.ask(request, out);
-        self.lead.as_mut().expect("it leads").reads.insert(asked, id);
+        self.lead.as_mut().expect("it leads").reads.insert(asked, (id, object));
     }
 
     /// What the store answers to the request that was asked under @asked.
@@ -1061,10 +1218,21 @@ impl Group {
         if self.applying.remove(&asked).is_some() {
             return self.trim(now, out);
         }
-        if let Answer::Installed(_) = answer {
-            // Taken or not, the piece is done with: an object that is still
-            // missing is asked for again
-            self.fetches.retain(|_, fetch| !matches!(fetch, Fetch::Installing(under) if *under == asked));
+        if let Answer::Installed(taken) = answer {
+            let under = |fetch: &Fetch| matches!(fetch, Fetch::Installing(_, under) if *under == asked);
+            let object = self.fetches.iter().find(|(_, fetch)| under(fetch)).map(|(object, _)| object.clone());
+            let piece = object.and_then(|object| Some((self.fetches.remove(&object)?, object)));
+            let refused = |(_, object): &(Fetch, ObjectId)| !taken && self.listed.contains(object);
+            if let Some((Fetch::Installing(round, _), object)) = piece.filter(refused) {
+                // 4.3: the piece was too old. The replica that gave it has
+                // not applied what this one has, and is asked once more
+                // when it may have; after that, the next one is
+                if round.again {
+                    self.follow(now, object, round, false, out);
+                } else {
+                    self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));
+                }
+            }
             self.apply(self.commit, out);
             return self.fetch(now, out);
         }
@@ -1106,6 +1274,10 @@ impl Group {
             }
             _ => {}
         }
+        if let Some((to, object, applied)) = self.gives.remove(&asked) {
+            let Answer::Fetched(found) = answer else { return };
+            return out.send.push((to, Body::Piece { object, piece: found.map_err(|_| applied) }));
+        }
         let acts = self.acts(now, lease);
         let Some(lead) = &mut self.lead else { return };
         if lead.loading == Some(asked) {
@@ -1125,16 +1297,12 @@ impl Group {
             }
             return;
         }
-        if let Some((to, object)) = lead.fetches.remove(&asked) {
-            let Answer::Fetched(found) = answer else { return };
-            return out.send.push((to, Body::Piece { object, piece: found.ok() }));
-        }
         if let Some((to, from)) = lead.scans.remove(&asked) {
             let Answer::Scan { as_of, objects, next } = answer else { return };
             let objects = objects.into_iter().map(|(object, version)| (object, version.ok())).collect();
             return out.send.push((to, Body::Records { from, as_of, objects, next }));
         }
-        let Some(id) = lead.reads.remove(&asked) else { return };
+        let Some((id, object)) = lead.reads.remove(&asked) else { return };
         let done = match answer {
             // A node that was stopped for a while finds here that its lease
             // has run out (10): another may lead by now, and have written
@@ -1143,6 +1311,8 @@ impl Group {
             Answer::Stat(Ok(object)) => Ok(Done::Stat { object }),
             Answer::Got(Ok(values)) => Ok(Done::Got { values }),
             Answer::Keys(Ok(keys)) => Ok(Done::Keys { keys }),
+            // 4.6: the object is not whole here, and the others hold none
+            _ if self.unfound.contains(&object) => Err(Error::Unfound),
             _ => Err(Error::Busy),
         };
         out.reply.push((id, done));
@@ -1178,15 +1348,23 @@ impl Group {
 
     /// What is due by the clock, and what waited for the lease.
     pub fn tick(&mut self, now: Instant, lease: Instant, out: &mut Out) {
-        // 4.3: a piece that has not come is asked for again
-        let primary = self.primary();
-        for (object, fetch) in &mut self.fetches {
-            let Fetch::Asked(again) = fetch else { continue };
-            if *again <= now {
-                *again = now + self.tuning.resend;
-                out.send.extend(primary.map(|primary| (primary.node, Body::Fetch { object: object.clone() })));
+        // 4.3: a replica that has not given a piece is asked once more, and
+        // then the next one is
+        let late = |(object, fetch): (&ObjectId, &Fetch)| match fetch {
+            Fetch::Asked(round, waited) if *waited <= now => Some((object.clone(), *round)),
+            _ => None,
+        };
+        for (object, round) in self.fetches.iter().filter_map(late).collect::<Vec<_>>() {
+            self.fetches.remove(&object);
+            if round.again {
+                self.follow(now, object, round, false, out);
+            } else {
+                self.ask_of(now, object, Round { again: true, ..round }, out);
             }
         }
+        // And what every replica was asked for in vain is asked for again
+        self.resting.retain(|_, again| *again > now);
+        self.fetch(now, out);
         // 4.4: and so are the names of a backfill
         if self.scan.take_if(|scan| matches!(scan, Scan::Asked(again) if *again <= now)).is_some() {
             self.walk(now, out);
@@ -1282,7 +1460,7 @@ mod tests {
     /// The blob as a primary has it that has applied its log up to @as_of.
     fn piece(name: &str, as_of: u64) -> Body {
         let version = Version { epoch: Epoch(1), seq: as_of };
-        Body::Piece { object: blob(name), piece: Some((as_of, Content::Blob(Some((version, bytes("x")))))) }
+        Body::Piece { object: blob(name), piece: Ok((as_of, Content::Blob(Some((version, bytes("x")))))) }
     }
 
     fn tuning() -> Tuning {
@@ -1409,7 +1587,33 @@ mod tests {
 
         /// @to hears this from the primary.
         fn tell(&mut self, to: u32, body: Body) {
-            self.at(to, |group, now, lease, out| group.step(now, lease, n(1), Incarnation(1), body, out));
+            self.hears(to, 1, body);
+        }
+
+        fn hears(&mut self, to: u32, from: u32, body: Body) {
+            self.at(to, |group, now, lease, out| group.step(now, lease, n(from), Incarnation(1), body, out));
+        }
+
+        /// A media error takes the blob @name from the store of @node.
+        fn lose(&mut self, node: u32, name: &str) {
+            self.replicas.get_mut(&n(node)).expect("a replica").store.lose(GROUP, bytes(name));
+            self.told(node);
+        }
+
+        /// @from asks @of for the blob @name, whose store answers.
+        fn gives(&mut self, of: u32, from: u32, name: &str) {
+            self.hears(of, from, fetch(name));
+            self.hand(of);
+        }
+
+        /// The entries that were written are committed, and every replica
+        /// knows.
+        fn settle(&mut self) {
+            self.run();
+            (1..=3).for_each(|node| self.flush(node));
+            self.run();
+            self.pass(ms(10));
+            self.run();
         }
 
         /// The next message arrives.
@@ -2228,7 +2432,7 @@ mod tests {
     }
 
     #[test]
-    fn a_primary_answers_with_the_object_as_its_store_has_it() {
+    fn a_replica_answers_with_the_object_as_its_store_has_it() {
         let mut b = Bench::new();
         b.committed(1);
         let asks = |b: &mut Bench, of: u32, from: u32, incarnation: u64, name: &str| {
@@ -2240,18 +2444,21 @@ mod tests {
         // 4.3: and how far that has applied the log; or that there is no
         // such object
         assert_eq!(asks(&mut b, 1, 3, 1, "a"), [piece("a", 1)]);
-        let none = Body::Piece { object: blob("none"), piece: Some((1, Content::Blob(None))) };
-        assert_eq!(asks(&mut b, 1, 3, 1, "none"), [none]);
-        // Not another start of the node, a node that holds no replica, or
-        // a replica that is not the primary
-        let deaf = [asks(&mut b, 1, 3, 2, "a"), asks(&mut b, 1, 4, 1, "a"), asks(&mut b, 2, 3, 1, "a")];
-        assert_eq!(deaf, [vec![], vec![], vec![]]);
+        let absent = |as_of: u64, name: &str| {
+            Body::Piece { object: blob(name), piece: Ok((as_of, Content::Blob(None))) }
+        };
+        assert_eq!(asks(&mut b, 1, 3, 1, "none"), [absent(1, "none")]);
+        // So does one that is not the primary: this one has yet to learn
+        // that the entry is committed
+        assert_eq!(asks(&mut b, 2, 3, 1, "a"), [absent(0, "a")]);
+        // Not another start of the node, or a node that holds no replica
+        assert_eq!([asks(&mut b, 1, 3, 2, "a"), asks(&mut b, 1, 4, 1, "a")], [vec![], vec![]]);
         // What entries that are committed left is that without a lease too
         b.lease = b.now;
         assert_eq!(asks(&mut b, 1, 3, 1, "a"), [piece("a", 1)]);
         // An object that is missing here as well
         b.store(1, Request::Differs { object: blob("a") });
-        assert_eq!(asks(&mut b, 1, 3, 1, "a"), [Body::Piece { object: blob("a"), piece: None }]);
+        assert_eq!(asks(&mut b, 1, 3, 1, "a"), [none("a", 1)]);
         // What it was asked for in the epoch before it leaves unanswered: the
         // replica asks again
         b.at(1, |group, now, lease, out| group.step(now, lease, n(3), Incarnation(1), fetch("a"), out));
@@ -2279,43 +2486,474 @@ mod tests {
     }
 
     #[test]
-    fn a_piece_that_the_store_does_not_take_is_asked_for_again() {
+    fn a_replica_applies_what_it_held_back_when_every_replica_was_asked_in_vain() {
         let mut b = Bench::new();
-        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "b", None), write(3, "a", None)], 3));
-        assert_eq!(b.asked(1), [fetch("a"), fetch("b")]);
-        // 4.3: one that passed another on its way, which took the log here
-        // beyond an entry that the piece does not have
-        b.tell(3, piece("a", 1));
-        b.hand(3);
-        assert_eq!((b.asked(1), b.missing(3)), (vec![fetch("a")], vec![blob("a"), blob("b")]));
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        let more = (2..=3).map(|number| write(number, "b", Some("x"))).collect();
+        b.tell(3, append(1, 1, more, 3));
+        assert_eq!((b.group(3).commit(), b.log(3).1), (3, 1));
+        b.tell(3, none("a", 3));
+        assert_eq!((b.asked(2), b.log(3).1), (vec![fetch("a")], 1));
+        // G5: it waits for no piece now
+        b.hears(3, 2, none("a", 3));
+        assert_eq!((b.group(3).fetching(), b.log(3).1), (0, 3));
     }
 
     #[test]
-    fn a_piece_that_does_not_come_is_asked_for_again() {
+    fn a_piece_that_is_too_old_is_asked_for_once_more_and_then_of_the_next_replica() {
         let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "a", None)], 2));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        // 4.3: the log here is beyond an entry that the piece does not have.
+        // The replica that gave it may have applied that entry a while later,
+        b.tell(3, piece("a", 1));
+        b.hand(3);
+        b.pass(ms(99));
+        assert_eq!((b.asked(1), b.missing(3)), (vec![], vec![blob("a")]));
+        b.pass(ms(1));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        // and if it has not, another may hold the object as it is now
+        b.tell(3, piece("a", 1));
+        b.hand(3);
+        assert_eq!((b.asked(1), b.asked(2), b.missing(3)), (vec![], vec![fetch("a")], vec![blob("a")]));
+        b.hears(3, 2, piece("a", 2));
+        b.hand(3);
+        assert_eq!((b.missing(3), b.group(3).fetching()), (vec![], 0));
+        // What the store took, and lost again before the replica heard of
+        // it, is asked for as anything else that is missing
+        b.lose(3, "a");
+        b.tell(3, piece("a", 2));
+        b.lose(3, "a");
+        b.hand(3);
+        assert_eq!((b.asked(1), b.missing(3)), (vec![fetch("a"), fetch("a")], vec![blob("a")]));
+    }
+
+    /// @name is no object that the replica which says this holds, with its
+    /// log applied up to @as_of.
+    fn none(name: &str, as_of: u64) -> Body {
+        Body::Piece { object: blob(name), piece: Err(as_of) }
+    }
+
+    #[test]
+    fn a_replica_that_does_not_give_a_piece_is_followed_by_the_next() {
+        let mut b = Bench::new();
+        // With a learner, and a member on a node that the map has down
+        let mut group = config(1);
+        group.replicas.insert(n(4), (Role::Learner, Incarnation(1)));
+        group.replicas.insert(n(5), (Role::InSync, Incarnation(1)));
+        group.down.insert(n(5));
+        b.at(3, |replica, now, _, out| replica.configure(now, group, out));
         b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
         assert_eq!((b.asked(1), b.group(3).deadline()), (vec![fetch("a")], Some(b.now + ms(100))));
-        // 4.3: when the primary has been silent for a while, or is missing
-        // the object too,
+        // 4.3: one that is silent for a while is asked once more,
         b.pass(ms(99));
         assert_eq!(b.asked(1), []);
         b.pass(ms(1));
         assert_eq!(b.asked(1), [fetch("a")]);
-        b.tell(3, Body::Piece { object: blob("a"), piece: None });
+        // and then the next one is: after the primary, the members in sync
         b.pass(ms(100));
-        assert_eq!(b.asked(1), [fetch("a")]);
-        // and at once of the primary of another epoch
-        b.at(3, |group, now, _, out| group.configure(now, Config { primary: Some(start(2)), ..config(2) }, out));
-        assert_eq!(b.asked(2), [fetch("a")]);
-        // whose piece alone it takes
+        assert_eq!((b.asked(1), b.asked(2)), (vec![], vec![fetch("a")]));
+        // A piece is taken from the replica that is asked, and from no other
+        // start of its node
+        let answers = b.replicas[&n(3)].answers.len();
         b.tell(3, piece("a", 1));
+        b.at(3, |replica, now, lease, out| replica.step(now, lease, n(2), Incarnation(2), piece("a", 1), out));
+        assert_eq!((b.replicas[&n(3)].answers.len(), b.group(3).fetching()), (answers, 1));
+        // After one that holds none either come the learners, at once. A
+        // replica on a node that is down is not asked
+        b.hears(3, 2, none("a", 1));
+        assert_eq!((b.asked(2), b.asked(4)), (vec![], vec![fetch("a")]));
+        b.hears(3, 4, none("a", 1));
+        assert_eq!((b.asked(4), b.asked(5), b.group(3).fetching()), (vec![], vec![], 0));
+    }
+
+    #[test]
+    fn what_every_replica_was_asked_for_in_vain_is_asked_for_again_after_a_while() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "b", None), write(3, "c", None)], 3));
+        assert_eq!(b.asked(1), [fetch("a"), fetch("b")]);
+        b.tell(3, none("a", 3));
+        assert_eq!(b.asked(2), [fetch("a")]);
+        // 4.3: it leaves its place among the pieces that are under way,
+        b.hears(3, 2, none("a", 3));
+        let waits = |b: &Bench| (b.group(3).fetching(), b.group(3).unasked());
+        assert_eq!((b.asked(1), waits(&b)), (vec![fetch("c")], (2, false)));
+        b.tell(3, piece("b", 3));
+        b.tell(3, piece("c", 3));
+        b.hand(3);
+        assert_eq!((b.missing(3), waits(&b)), (vec![blob("a")], (0, false)));
+        assert_eq!(b.group(3).deadline(), Some(b.now + ms(1000)));
+        // and is asked for from the first when a slow replica has had its
+        // time
+        b.pass(ms(999));
+        assert_eq!(b.asked(1), []);
+        b.pass(ms(1));
+        assert_eq!((b.asked(1), waits(&b)), (vec![fetch("a")], (1, false)));
+    }
+
+    #[test]
+    fn a_group_that_has_changed_is_asked_at_once_for_what_is_missing() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        b.tell(3, none("a", 1));
+        assert_eq!((b.asked(1), b.asked(2)), (vec![fetch("a")], vec![fetch("a")]));
+        let configure = |b: &mut Bench, config: Config| {
+            b.at(3, |group, now, _, out| group.configure(now, config, out));
+            (b.asked(1), b.asked(2))
+        };
+        // 4.3: from the first, which is the primary of the epoch,
+        let moved = Config { primary: Some(start(2)), ..config(2) };
+        assert_eq!(configure(&mut b, moved.clone()), (vec![], vec![fetch("a")]));
+        // and so with another start of a replica, or a node that the map has
+        // down or up: one that was not asked may hold the object
+        let started = Config { replicas: learns(2).replicas, ..moved.clone() };
+        assert_eq!(configure(&mut b, started.clone()), (vec![], vec![fetch("a")]));
+        let down = Config { down: [n(2)].into(), ..started };
+        assert_eq!(configure(&mut b, down.clone()), (vec![fetch("a")], vec![]));
+        // What every replica was asked for in vain is asked for with the
+        // rest
+        b.tell(3, none("a", 1));
+        assert_eq!((b.group(3).fetching(), b.group(3).deadline()), (0, Some(b.now + ms(1000))));
+        assert_eq!(configure(&mut b, Config { primary: None, ..config(3) }), (vec![fetch("a")], vec![]));
+        // The piece of a replica that was asked before is of no group that
+        // the replica knows
+        b.hears(3, 2, piece("a", 1));
         assert_eq!(b.missing(3), [blob("a")]);
-        // With no primary there is nobody to ask
-        b.at(3, |group, now, _, out| group.configure(now, Config { primary: None, ..config(3) }, out));
+    }
+
+    /// The replicas ask their stores and each other until none has more to
+    /// say. No time passes.
+    fn talk(b: &mut Bench) {
+        for _ in 0..8 {
+            b.run();
+            (1..=3).for_each(|node| b.hand(node));
+        }
+    }
+
+    /// What the client is told that asks the primary for @op.
+    fn told(b: &mut Bench, number: u64, op: Op) -> Option<Result<Done, Error>> {
+        b.ask(number, op);
+        b.hand(1);
+        b.replies.pop().filter(|(request, _)| *request == rid(number)).map(|(_, result)| result)
+    }
+
+    fn read(name: &str) -> Op {
+        Op::Read { name: bytes(name), at: 0, len: 1 }
+    }
+
+    /// A change of the first byte of the blob.
+    fn part(name: &str) -> Op {
+        Op::Write { name: bytes(name), at: 0, data: bytes("y") }
+    }
+
+    #[test]
+    fn an_object_that_no_other_member_holds_is_unfound() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        (1..=3).for_each(|node| b.lose(node, "a"));
+        // Until the members have answered, it may yet come
+        assert_eq!(told(&mut b, 2, read("a")), Some(Err(Error::Busy)));
+        talk(&mut b);
+        // 4.6: a read of it fails, and a change of part of it
+        assert_eq!(told(&mut b, 3, read("a")), Some(Err(Error::Unfound)));
+        assert_eq!(told(&mut b, 4, part("a")), Some(Err(Error::Unfound)));
+        // The group as it is after a change may hold it, and is asked
+        b.at(1, |group, now, _, out| group.configure(now, Config { down: [n(3)].into(), ..config(1) }, out));
+        b.at(1, |group, now, _, out| group.configure(now, config(1), out));
+        assert_eq!(told(&mut b, 5, read("a")), Some(Err(Error::Busy)));
+        talk(&mut b);
+        assert_eq!(told(&mut b, 6, read("a")), Some(Err(Error::Unfound)));
+        // What puts it is carried out, and it is there again
+        b.ask(7, put("a", "z"));
+        b.settle();
+        assert_eq!(b.replies.pop(), Some((rid(7), written(1, 2))));
+        let blob = Some((bytes("z"), 1, Version { epoch: Epoch(1), seq: 2 }));
+        assert_eq!(told(&mut b, 8, read("a")), Some(Ok(Done::Read { blob })));
+        // Lost once more, it is asked for as anything else that is missing
+        b.lose(1, "a");
+        assert_eq!((b.group(1).fetching(), told(&mut b, 9, read("a"))), (1, Some(Err(Error::Busy))));
+    }
+
+    #[test]
+    fn what_the_only_replica_of_a_group_loses_is_unfound_at_once() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        let alone = Config { replicas: [(n(1), (Role::InSync, Incarnation(1)))].into(), min: 1, ..config(2) };
+        b.at(1, |group, now, _, out| group.configure(now, alone, out));
+        b.lose(1, "a");
+        // 4.6: there is nobody to ask
+        assert_eq!((b.group(1).fetching(), told(&mut b, 2, read("a"))), (0, Some(Err(Error::Unfound))));
+    }
+
+    #[test]
+    fn an_object_that_a_learner_may_hold_is_not_unfound() {
+        let mut b = Bench::new();
+        let mut group = config(1);
+        group.replicas.insert(n(4), (Role::Learner, Incarnation(1)));
+        b.at(3, |replica, now, _, out| replica.configure(now, group.clone(), out));
+        b.tell(3, append(0, 0, vec![write(1, "a", None)], 1));
+        let members = |b: &mut Bench| {
+            assert_eq!(b.asked(1), [fetch("a")]);
+            b.tell(3, none("a", 1));
+            b.hears(3, 2, none("a", 1));
+        };
+        members(&mut b);
+        // 4.6: one that says nothing has yet to say that it holds none
         b.pass(ms(100));
-        assert_eq!((b.asked(1), b.asked(2), b.group(3).deadline()), (vec![], vec![], None));
-        b.at(3, |group, now, _, out| group.configure(now, learns(4), out));
+        b.pass(ms(100));
+        assert_eq!((b.asked(4).len(), b.group(3).fetching(), b.group(3).unfound().len()), (2, 0, 0));
+        b.pass(ms(1000));
+        members(&mut b);
+        b.hears(3, 4, none("a", 1));
+        assert_eq!((b.asked(4).len(), b.group(3).unfound().len()), (1, 1));
+        // Nor has one on a node that the map has down, which is not asked
+        group.down.insert(n(4));
+        b.at(3, |replica, now, _, out| replica.configure(now, group, out));
+        assert_eq!(b.group(3).unfound().len(), 0);
+        members(&mut b);
+        assert_eq!((b.asked(4).len(), b.group(3).unfound().len()), (0, 0));
+        // Its own node it does not wait for
+        b.at(3, |replica, now, _, out| replica.configure(now, Config { down: [n(3)].into(), ..config(1) }, out));
+        members(&mut b);
+        assert_eq!(b.group(3).unfound().len(), 1);
+    }
+
+    #[test]
+    fn an_object_is_not_unfound_while_a_member_has_yet_to_say_that_it_holds_none() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        (1..=3).for_each(|node| b.lose(node, "a"));
+        // The second member hears nothing
+        let apart = |b: &mut Bench| {
+            for _ in 0..4 {
+                b.take(2);
+                b.run();
+                [1, 3].into_iter().for_each(|node| b.hand(node));
+            }
+        };
+        apart(&mut b);
+        b.pass(ms(100));
+        apart(&mut b);
+        b.pass(ms(100));
+        apart(&mut b);
+        // 4.6: it may hold the object,
+        assert_eq!((b.group(1).fetching(), told(&mut b, 2, read("a"))), (0, Some(Err(Error::Busy))));
+        // and so may one on a node that the map has down
+        b.at(1, |group, now, _, out| group.configure(now, Config { down: [n(2)].into(), ..config(1) }, out));
+        apart(&mut b);
+        assert_eq!((b.group(1).fetching(), told(&mut b, 3, read("a"))), (0, Some(Err(Error::Busy))));
+        // It says that it holds none
+        b.at(1, |group, now, _, out| group.configure(now, config(1), out));
+        talk(&mut b);
+        assert_eq!(told(&mut b, 4, read("a")), Some(Err(Error::Unfound)));
+    }
+
+    #[test]
+    fn a_replica_that_has_applied_less_has_yet_to_say_that_it_holds_none() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "a", None)], 2));
         assert_eq!(b.asked(1), [fetch("a")]);
+        // 4.6: the second entry may be what gives the object back to the
+        // primary. It is asked once more when it may have applied that,
+        b.tell(3, none("a", 1));
+        b.pass(ms(99));
+        assert_eq!((b.asked(1), b.asked(2), b.group(3).fetching()), (vec![], vec![], 1));
+        b.pass(ms(1));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        // and then the next replica is. The object may yet come
+        b.tell(3, none("a", 1));
+        assert_eq!(b.asked(2), [fetch("a")]);
+        b.hears(3, 2, none("a", 2));
+        assert_eq!((b.group(3).fetching(), b.group(3).unfound().len()), (0, 0));
+        // One that has applied as much has said that it holds none
+        b.pass(ms(1000));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        b.tell(3, none("a", 2));
+        assert_eq!(b.asked(2), [fetch("a")]);
+        b.hears(3, 2, none("a", 1));
+        assert_eq!((b.asked(2), b.group(3).unfound().len()), (vec![], 0));
+        b.pass(ms(100));
+        assert_eq!(b.asked(2), [fetch("a")]);
+        b.hears(3, 2, none("a", 3));
+        assert_eq!((b.group(3).fetching(), b.group(3).unfound().len()), (0, 1));
+    }
+
+    #[test]
+    fn a_replica_whose_piece_is_too_old_has_yet_to_say_that_it_holds_none() {
+        let mut b = Bench::new();
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "a", None)], 2));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        b.tell(3, piece("a", 1));
+        b.hand(3);
+        b.pass(ms(100));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        b.tell(3, piece("a", 1));
+        b.hand(3);
+        // 4.6: the primary holds the object, as it was
+        assert_eq!(b.asked(2), [fetch("a")]);
+        b.hears(3, 2, none("a", 2));
+        assert_eq!((b.group(3).fetching(), b.group(3).unfound().len()), (0, 0));
+    }
+
+    #[test]
+    fn a_replica_that_holds_none_says_how_far_it_had_applied_when_its_store_was_asked() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        b.lose(1, "a");
+        b.sent.clear();
+        b.hears(1, 3, fetch("a"));
+        // 4.6: what it applies before its store has answered may be what
+        // gives it the object
+        b.ask(2, put("a", "y"));
+        b.settle();
+        b.hand(1);
+        assert!(b.take(3).contains(&none("a", 1)));
+    }
+
+    #[test]
+    fn a_piece_of_the_group_as_it_was_leaves_no_object_unfound() {
+        let mut b = Bench::new();
+        let with = |epoch: u64, fifth: Role| {
+            let mut group = config(epoch);
+            group.replicas.insert(n(4), (Role::Learner, Incarnation(1)));
+            group.replicas.insert(n(5), (fifth, Incarnation(1)));
+            group
+        };
+        b.at(3, |replica, now, _, out| replica.configure(now, with(1, Role::Learner), out));
+        b.tell(3, append(0, 0, vec![write(1, "a", None), write(2, "a", None)], 2));
+        // The members hold none, and a learner what is too old
+        b.tell(3, none("a", 2));
+        b.hears(3, 2, none("a", 2));
+        assert_eq!((b.asked(1), b.asked(4)), (vec![fetch("a")], vec![fetch("a")]));
+        b.hears(3, 4, piece("a", 1));
+        // 4.6: a member that the group has since then was not asked
+        b.at(3, |replica, now, _, out| replica.configure(now, with(2, Role::InSync), out));
+        b.hand(3);
+        b.pass(ms(100));
+        assert_eq!(b.asked(4), [fetch("a")]);
+        b.hears(3, 4, none("a", 2));
+        assert_eq!((b.group(3).fetching(), b.group(3).unfound.len()), (0, 0));
+        // It is when the others have had their time
+        b.pass(ms(1000));
+        assert_eq!(b.asked(1), [fetch("a")]);
+        b.tell(3, none("a", 2));
+        b.hears(3, 2, none("a", 2));
+        assert_eq!(b.asked(5), [fetch("a")]);
+        b.hears(3, 5, piece("a", 2));
+        b.hand(3);
+        assert_eq!(b.missing(3), []);
+    }
+
+    #[test]
+    fn a_primary_fetches_what_it_is_missing_and_holds_back_nothing() {
+        let mut b = Bench::new();
+        b.committed(1);
+        b.lose(1, "a");
+        assert_eq!((b.asked(2), b.missing(1)), (vec![fetch("a")], vec![blob("a")]));
+        // The member has yet to learn that the entry is committed, and what it
+        // has is too old
+        b.gives(2, 1, "a");
+        b.run();
+        b.hand(1);
+        assert_eq!((b.asked(2), b.missing(1)), (vec![], vec![blob("a")]));
+        // 3.4: the reads are the primary's. It applies what is committed,
+        // whatever it waits for
+        b.ask(2, put("b", "y"));
+        b.settle();
+        assert_eq!((b.log(1).1, told(&mut b, 3, read("b")).map(|result| result.is_ok())), (2, Some(true)));
+        assert_eq!(told(&mut b, 4, read("a")), Some(Err(Error::Busy)));
+        // The member is asked once more when it has had the time to apply
+        // what the primary had
+        b.pass(ms(90));
+        assert_eq!(b.asked(2), [fetch("a")]);
+        b.gives(2, 1, "a");
+        b.run();
+        b.hand(1);
+        assert_eq!((b.missing(1), told(&mut b, 5, read("a")).map(|result| result.is_ok())), (vec![], Some(true)));
+    }
+
+    #[test]
+    fn a_replica_takes_no_change_of_part_of_a_blob_that_it_is_missing() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        b.lose(3, "a");
+        assert_eq!(b.asked(1), [fetch("a")]);
+        let part = |number: u64| {
+            (Entry { action: Action::Write { at: 0 }, ..write(number, "a", None).0 }, Some(bytes("y")))
+        };
+        let other = |number: u64| write(number, "b", Some("x"));
+        let acked = |b: &mut Bench| b.take(1).into_iter().rev().find(|body| matches!(body, Body::Ack { .. }));
+        // G9: nor what follows it. Its acknowledgement shows where it stopped
+        b.tell(3, append(1, 1, vec![other(2), part(3), other(4)], 1));
+        b.flush(3);
+        assert_eq!((b.log(3).0, acked(&mut b)), (vec![1, 2], Some(Body::Ack { end: 2, commit: 1, complete: false })));
+        // With the blob whole again it takes them
+        b.tell(3, piece("a", 1));
+        b.hand(3);
+        b.tell(3, append(2, 1, vec![part(3), other(4)], 1));
+        assert_eq!((b.missing(3), b.log(3).0), (vec![], vec![1, 2, 3, 4]));
+
+        // What is committed waits for no replica, and is taken as it comes
+        b.lose(3, "a");
+        b.tell(3, append(4, 1, vec![part(5), part(6)], 5));
+        assert_eq!((b.missing(3), b.log(3).0), (vec![blob("a")], vec![1, 2, 3, 4, 5]));
+        // 4.6: and so is a change of a blob that no replica holds, which no
+        // fetch brings back
+        b.tell(3, none("a", 1));
+        b.tell(3, append(5, 1, vec![part(6)], 5));
+        assert_eq!(b.log(3).0, [1, 2, 3, 4, 5]);
+        b.hears(3, 2, none("a", 1));
+        b.tell(3, append(5, 1, vec![part(6)], 5));
+        assert_eq!((b.missing(3), b.log(3).0), (vec![blob("a")], vec![1, 2, 3, 4, 5, 6]));
+    }
+
+    #[test]
+    fn a_group_commits_a_change_of_part_of_a_blob_that_all_its_members_have_lost() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        // The others lose it, and then the primary, with the change in its
+        // log
+        b.lose(2, "a");
+        b.lose(3, "a");
+        b.ask(2, part("a"));
+        b.lose(1, "a");
+        talk(&mut b);
+        assert_eq!((b.log(1).0, b.log(2).0, b.log(3).0), (vec![1, 2], vec![1], vec![1]));
+        // 4.6: they find that no replica holds it, and take the change when
+        // the primary sends it again
+        b.pass(ms(100));
+        b.settle();
+        assert_eq!((b.log(2).0, b.log(3).0, b.replies.pop()), (vec![1, 2], vec![1, 2], Some((rid(2), written(1, 2)))));
+        assert_eq!(told(&mut b, 3, read("a")), Some(Err(Error::Unfound)));
+    }
+
+    #[test]
+    fn a_primary_changes_no_part_of_a_blob_that_it_is_missing() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        // A change that waits for room among the entries
+        (2..=5).for_each(|number| b.ask(number, put("b", "x")));
+        b.ask(6, part("a"));
+        b.run();
+        b.lose(1, "a");
+        // G9: the client tries again, and finds the blob fetched
+        assert_eq!(told(&mut b, 7, part("a")), Some(Err(Error::Busy)));
+        b.take(2);
+        b.settle();
+        assert_eq!((b.log(1).0, b.replies.pop()), (vec![1, 2, 3, 4, 5], Some((rid(6), Err(Error::Busy)))));
+        // What replaces the blob needs none of it
+        b.ask(8, put("a", "z"));
+        b.settle();
+        assert_eq!((b.missing(1), b.replies.pop()), (vec![], Some((rid(8), written(1, 6)))));
+        b.ask(9, part("a"));
+        assert_eq!(b.log(1).0, [1, 2, 3, 4, 5, 8, 9]);
     }
 
     #[test]
@@ -2340,9 +2978,11 @@ mod tests {
         b.tell(2, append(0, 0, vec![write(1, "a", None), write(2, "b", Some("x"))], 1));
         b.tell(2, append(2, 1, vec![], 2));
         assert_eq!((b.group(2).commit(), b.log(2).1), (2, 1));
-        // 3.4: what a primary reads has every entry that is committed
+        assert_eq!(b.asked(1), [fetch("a")]);
+        // 3.4: what a primary reads has every entry that is committed. It
+        // asks the members for what it is missing
         b.at(2, |group, now, _, out| group.configure(now, Config { primary: Some(start(2)), ..config(2) }, out));
-        assert_eq!(b.log(2).1, 2);
+        assert_eq!((b.log(2).1, b.asked(1), b.asked(3)), (2, vec![fetch("a")], vec![]));
     }
 
     #[test]
@@ -3653,9 +4293,9 @@ mod tests {
             Body::Position { end: 3, runs: runs(&[(0, 0), (2, 2)]) },
             fetch("a"),
             piece("a", 3),
-            Body::Piece { object: blob("a"), piece: None },
-            Body::Piece { object: blob("a"), piece: Some((3, Content::Blob(None))) },
-            Body::Piece { object: blob("a"), piece: Some((3, Content::Map(Some((version, keys))))) },
+            none("a", 3),
+            Body::Piece { object: blob("a"), piece: Ok((3, Content::Blob(None))) },
+            Body::Piece { object: blob("a"), piece: Ok((3, Content::Map(Some((version, keys))))) },
             Body::Offer { base: 3, epoch: Epoch(2) },
             Body::Scan { from: NameHash(7) },
             Body::Records { from: NameHash(7), as_of: 3, objects: vec![], next: None },

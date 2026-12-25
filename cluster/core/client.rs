@@ -56,6 +56,12 @@ pub enum Outcome {
     Done(Done),
     /// It asks for more than the cluster takes, and nothing was done.
     TooLarge,
+    /// The object is unfound: every replica of its group has told the
+    /// primary that it holds none (protocol.md, 4.6). That is no verdict,
+    /// and the object may be found yet. A write may have been done all the
+    /// same, and may yet be, by a copy of it that finds the object whole
+    /// again.
+    Unfound,
     /// There was no answer. If the operation was @sent, it may have been
     /// done, and may yet be.
     GaveUp { sent: bool },
@@ -232,6 +238,7 @@ impl Client {
                 let outcome = match result {
                     Ok(done) => Outcome::Done(done),
                     Err(Error::TooLarge) => Outcome::TooLarge,
+                    Err(Error::Unfound) => Outcome::Unfound,
                     // The node knows of a map that this client has not
                     Err(Error::NotPrimary { epoch }) if epoch > self.epoch() => return self.refresh(now, Some(from)),
                     // The operation is tried again when its time comes: the
@@ -469,14 +476,16 @@ mod tests {
     fn an_answer_ends_its_operation() {
         let mut b = Bench::with_map();
         let first = name(0);
-        for _ in 0..3 {
+        for _ in 0..4 {
             b.request(&first);
         }
         b.sent();
 
         b.reply(1, 2, written(5));
         b.reply(1, 3, Err(Error::TooLarge));
-        let done = vec![(2, Outcome::Done(written(5).expect("a write that was done"))), (3, Outcome::TooLarge)];
+        b.reply(1, 4, Err(Error::Unfound));
+        let wrote = Outcome::Done(written(5).expect("a write that was done"));
+        let done = vec![(2, wrote), (3, Outcome::TooLarge), (4, Outcome::Unfound)];
         assert_eq!(b.c.done, done);
         // An answer that comes twice, one to nothing that was asked, and
         // one to another client

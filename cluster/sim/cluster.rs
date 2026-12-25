@@ -671,6 +671,7 @@ impl Checker {
                 client::Outcome::Done(_) => Some(false),
                 client::Outcome::TooLarge => Some(true),
                 client::Outcome::GaveUp { .. } => None,
+                client::Outcome::Unfound => Some(false),
             };
             let large = !limits().allow(&asked.op);
             assert!(refused.is_none_or(|refused| refused == large), "{request:?}, {:?}, is {outcome:?}", asked.op);
