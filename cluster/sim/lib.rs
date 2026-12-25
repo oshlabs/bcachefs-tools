@@ -100,6 +100,8 @@ pub trait Machine: Sized {
     fn io(&mut self) -> &mut Io;
     /// A disk of its own completes nothing until @until.
     fn stall(&mut self, _until: Instant) {}
+    /// The node is about to be stopped on purpose.
+    fn resign(&mut self, _now: Instant) {}
 }
 
 /// How long something takes, in nanoseconds: between the two, and for one in

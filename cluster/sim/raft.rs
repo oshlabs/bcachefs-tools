@@ -240,6 +240,8 @@ pub struct Outcome {
     pub applied:  usize,
     pub leaders:  usize,
     pub changes:  usize,
+    /// How often a leader asked a voter to lead in its place.
+    pub handed:   usize,
     pub crashes:  usize,
     pub installs: usize,
 }
@@ -251,6 +253,7 @@ impl std::ops::AddAssign for Outcome {
         self.applied += o.applied;
         self.leaders += o.leaders;
         self.changes += o.changes;
+        self.handed += o.handed;
         self.crashes += o.crashes;
         self.installs += o.installs;
     }
@@ -315,7 +318,11 @@ pub fn run(seed: u64) -> Outcome {
         w.run_until(until, |w| check.check(w));
 
         match rng.below(100) {
-            0..42 => if let Some(l) = leader(&w, &mut rng) {
+            0..4 => if let Some(l) = leader(&w, &mut rng) {
+                let asked = w.with(l, |n, now| n.call(now, |raft, io, _| raft.hand_over(now, io)));
+                out.handed += asked.is_some_and(|asked| asked) as usize;
+            },
+            4..42 => if let Some(l) = leader(&w, &mut rng) {
                 if rng.chance(1, 4) {
                     name_learners(&mut w, l);
                 }
@@ -402,6 +409,65 @@ pub fn run(seed: u64) -> Outcome {
     out
 }
 
+/// One run: three to five voters on a network that loses nothing, and a
+/// leader that hands the lead over, eight times. Each time another node
+/// leads the next term in a quarter of the least that an election waits,
+/// and no term has a leader beside those.
+pub fn handover(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let mut w = World::<Node>::new(rng.u64());
+    let nodes = rng.range(3, 5) as u32;
+    w.net.delay = Delay { from: MS / 5, to: [2, 20][rng.below(2) as usize] * MS, slow: 0 };
+    w.disk = Delay { from: MS / 10, to: [1, 10][rng.below(2) as usize] * MS, slow: 0 };
+    for id in (1..=nodes).map(NodeId) {
+        let mut records = Records::new();
+        if id.0 == 1 {
+            record::apply(&mut records, &Raft::bootstrap(id));
+        }
+        w.add(id, records, rng.range(0, 100_000) as i64 - 50_000);
+        w.start(id);
+    }
+    let mut check = Checker::default();
+    let leads = |w: &World<Node>| {
+        let led = led(w);
+        let [(l, term)] = led[..] else { panic!("not one leader: {led:?}") };
+        (l, term)
+    };
+
+    w.run_until(3 * SEC, |w| check.check(w));
+    for id in (2..=nodes).map(NodeId) {
+        let (l, _) = leads(&w);
+        name_learners(&mut w, l);
+        w.run_until(w.now() + SEC / 2, |w| check.check(w));
+        let changed = w.with(l, |n, now| {
+            let mut voters = n.raft.voters().clone();
+            voters.insert(id);
+            n.call(now, |raft, io, out| raft.propose_voters(now, voters, io, out))
+        });
+        assert!(changed.flatten().is_some(), "{l:?} takes no voter");
+        w.run_until(w.now() + SEC / 2, |w| check.check(w));
+    }
+
+    const TIMES: usize = 8;
+    for command in 0..TIMES {
+        let (l, term) = leads(&w);
+        let c = Bytes(command.to_le_bytes().to_vec());
+        w.with(l, |n, now| n.call(now, |raft, io, out| raft.propose(now, c, io, out)));
+        w.run_until(w.now() + 200 * MS, |w| check.check(w));
+        let asked = w.with(l, |n, now| n.call(now, |raft, io, _| raft.hand_over(now, io)));
+        assert_eq!(asked, Some(true), "{l:?} finds no voter to hand the lead to");
+        w.run_until(w.now() + 250 * MS, |w| check.check(w));
+        let (heir, next) = leads(&w);
+        assert!(heir != l && next == Term(term.0 + 1), "{l:?} of {term:?} handed over, and {heir:?} leads {next:?}");
+    }
+    w.run_until(w.now() + SEC, |w| check.check(w));
+    for (id, n) in w.machines() {
+        assert_eq!(n.applied.len(), TIMES, "{id:?} has not applied what was proposed");
+    }
+    assert_eq!(check.leaders.len(), 1 + TIMES, "a term had a leader that nobody handed the lead to");
+    Outcome { nodes, events: check.events, applied: TIMES, leaders: check.leaders.len(), handed: TIMES, ..Outcome::default() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +475,11 @@ mod tests {
     #[test]
     fn seeds() {
         crate::seeds(200, run);
+    }
+
+    #[test]
+    fn a_leader_that_hands_the_lead_over_is_followed_without_an_election() {
+        crate::seeds(100, handover);
     }
 
     #[test]

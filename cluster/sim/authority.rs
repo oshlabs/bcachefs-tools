@@ -102,6 +102,10 @@ impl Machine for Node {
     fn io(&mut self) -> &mut Io {
         &mut self.io
     }
+
+    fn resign(&mut self, now: Instant) {
+        self.a.resign(now, &mut self.io);
+    }
 }
 
 /// Leases short enough that many run out in a run. Two elections fit
@@ -642,7 +646,7 @@ impl Faults {
         leader: Option<NodeId>,
     ) {
         let any = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
-        match rng.below(44) {
+        match rng.below(47) {
             0..6 => w.crash(any(rng)),
             6..18 => w.start(any(rng)),
             18..22 => {
@@ -678,6 +682,14 @@ impl Faults {
                     w.cut(a, b, true);
                     self.ends.entry(at).or_default().push(End::Mend(a, b));
                 }
+            }
+            // A node is stopped on purpose, the one that leads more often
+            // than another: it is told so, and is down a little later
+            43..46 => {
+                let node = leader.filter(|_| rng.chance(2, 3)).unwrap_or_else(|| any(rng));
+                w.with(node, |machine, now| machine.resign(now));
+                let at = w.now() + rng.range(0, 200 * MS);
+                self.ends.entry(at).or_default().push(End::Crash(node));
             }
             // The power goes
             _ => ids.iter().for_each(|id| w.crash(*id)),

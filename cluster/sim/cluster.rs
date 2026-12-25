@@ -423,6 +423,12 @@ impl Machine for Party {
             host.stalled = until;
         }
     }
+
+    fn resign(&mut self, now: Instant) {
+        if let Party::Host(host) = self {
+            host.node.resign(now, &mut host.io);
+        }
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
