@@ -51,14 +51,14 @@ in the tree that is worked in.
 
 | Table | Rules |
 |---|---|
-| authority.json | 78 |
+| authority.json | 84 |
 | client.json | 15 |
 | group.json | 237 |
 | map.json | 98 |
 | model.json | 66 |
-| node.json | 48 |
+| node.json | 49 |
 | placement.json | 43 |
-| raft.json | 30 |
+| raft.json | 48 |
 | voters.json | 19 |
 
 As of 2026-12-25. The unit tests catch every rule, and that is kept: a

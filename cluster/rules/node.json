@@ -481,6 +481,16 @@
           "            return;\n"
         ]
       ]
+    },
+    {
+      "name": "a node that is about to stop tells its authority nothing",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "    pub fn resign(&mut self, now: Instant, io: &mut Io) -> bool {\n        self.authority.resign(now, io)\n    }",
+          "    pub fn resign(&mut self, _now: Instant, _io: &mut Io) -> bool {\n        false\n    }"
+        ]
+      ]
     }
   ]
 }

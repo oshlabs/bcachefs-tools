@@ -377,8 +377,8 @@
       "file": "cluster/core/authority.rs",
       "edits": [
         [
-          "        if !lead.dirty || lead.flight.is_some() || self.raft.snap().index < lead.from {",
-          "        if !lead.dirty || lead.flight.is_some() {"
+          "let waits = lead.flight.is_some() || self.raft.snap().index < lead.from || self.raft.hands_over();",
+          "let waits = lead.flight.is_some() || self.raft.hands_over();"
         ]
       ]
     },
@@ -387,8 +387,8 @@
       "file": "cluster/core/authority.rs",
       "edits": [
         [
-          "        if !lead.dirty || lead.flight.is_some() || self.raft.snap().index < lead.from {",
-          "        if !lead.dirty || self.raft.snap().index < lead.from {"
+          "let waits = lead.flight.is_some() || self.raft.snap().index < lead.from || self.raft.hands_over();",
+          "let waits = self.raft.snap().index < lead.from || self.raft.hands_over();"
         ]
       ]
     },
@@ -467,8 +467,8 @@
       "file": "cluster/core/authority.rs",
       "edits": [
         [
-          "            voters = next.and_then(|next| self.raft.propose_voters(now, next, io, &mut out));",
-          "            voters = next.filter(|_| false).and_then(|next| self.raft.propose_voters(now, next, io, &mut out));"
+          "            } else if let Some(next) = next {\n                voters = self.raft.propose_voters(now, next, io, &mut out);",
+          "            } else if let Some(next) = next.filter(|_| false) {\n                voters = self.raft.propose_voters(now, next, io, &mut out);"
         ]
       ]
     },
@@ -783,6 +783,66 @@
         [
           "        self.ran = now;",
           "        self.ran = self.ran;"
+        ]
+      ]
+    },
+    {
+      "name": "a leader that hands the lead over proposes",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "|| self.raft.snap().index < lead.from || self.raft.hands_over();",
+          "|| self.raft.snap().index < lead.from;"
+        ]
+      ]
+    },
+    {
+      "name": "a leader gives up its own vote without asking another to lead",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "if next.as_ref().is_some_and(|next| !next.contains(&me)) && !lead.handed {",
+          "if false {"
+        ]
+      ]
+    },
+    {
+      "name": "a leader asks another to lead for a step that leaves it its vote",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "if next.as_ref().is_some_and(|next| !next.contains(&me)) && !lead.handed {",
+          "if next.is_some() && !lead.handed {"
+        ]
+      ]
+    },
+    {
+      "name": "a leader asks another to lead again and again",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "if next.as_ref().is_some_and(|next| !next.contains(&me)) && !lead.handed {",
+          "if next.as_ref().is_some_and(|next| !next.contains(&me)) {"
+        ]
+      ]
+    },
+    {
+      "name": "a leader that has asked another to lead goes on to propose",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "                if lead.handed {\n                    return;\n                }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a node that is about to stop asks nobody to lead",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "    pub fn resign(&mut self, now: Instant, io: &mut Io) -> bool {\n        self.raft.hand_over(now, io)\n    }",
+          "    pub fn resign(&mut self, _now: Instant, _io: &mut Io) -> bool {\n        false\n    }"
         ]
       ]
     }

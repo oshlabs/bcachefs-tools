@@ -47,8 +47,8 @@
       "file": "cluster/core/raft.rs",
       "edits": [
         [
-          "if self.commit < l.first || !self.voters_settled() {",
-          "let _ = l;\n        if !self.voters_settled() {"
+          "if self.commit < l.first || !self.voters_settled() || l.heir.is_some() {",
+          "if !self.voters_settled() || l.heir.is_some() {"
         ]
       ]
     },
@@ -57,8 +57,8 @@
       "file": "cluster/core/raft.rs",
       "edits": [
         [
-          "if self.commit < l.first || !self.voters_settled() {",
-          "if self.commit < l.first {"
+          "if self.commit < l.first || !self.voters_settled() || l.heir.is_some() {",
+          "if self.commit < l.first || l.heir.is_some() {"
         ]
       ]
     },
@@ -197,8 +197,8 @@
       "file": "cluster/core/raft.rs",
       "edits": [
         [
-          "                if self.has_leader(now) {\n                    return;\n                }\n                if term > self.hard.term {",
-          "                if term > self.hard.term {"
+          "                if self.has_leader(now) && !asked {\n                    return;\n                }\n                if term > self.hard.term {",
+          "                let _ = asked;\n                if term > self.hard.term {"
         ]
       ]
     },
@@ -299,6 +299,186 @@
         [
           "                } else if p.flight.is_none_or(|(_, sent)| round >= sent) {",
           "                } else {"
+        ]
+      ]
+    },
+    {
+      "name": "a vote that the leader asked for is not given by a node that hears it",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if self.has_leader(now) && !asked {",
+          "if self.has_leader(now) {"
+        ]
+      ]
+    },
+    {
+      "name": "a node stands when the leader of another term asks it to",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if term == self.hard.term && self.leader == Some(from) && self.may_stand() {",
+          "if self.leader == Some(from) && self.may_stand() {"
+        ]
+      ]
+    },
+    {
+      "name": "a node stands when one that is not its leader asks it to",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if term == self.hard.term && self.leader == Some(from) && self.may_stand() {",
+          "if term == self.hard.term && self.may_stand() {"
+        ]
+      ]
+    },
+    {
+      "name": "a node with no vote stands when it is asked to",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if term == self.hard.term && self.leader == Some(from) && self.may_stand() {",
+          "if term == self.hard.term && self.leader == Some(from) {"
+        ]
+      ]
+    },
+    {
+      "name": "a node that is asked to stand does not say so",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                    self.stand(now, true, io);",
+          "                    self.stand(now, false, io);"
+        ]
+      ]
+    },
+    {
+      "name": "a node that stands by itself says that it was asked to",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                    if grants.len() >= quorum {\n                        self.stand(now, false, io);",
+          "                    if grants.len() >= quorum {\n                        self.stand(now, true, io);"
+        ]
+      ]
+    },
+    {
+      "name": "a leader that hands over waits past an election timeout",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "l.heir.take_if(|until| *until <= now);",
+          "l.heir.take_if(|until| *until < now);"
+        ]
+      ]
+    },
+    {
+      "name": "a leader that hands over never goes on",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "            l.heir.take_if(|until| *until <= now);\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a leader that hands over goes on at the next tick",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "l.heir.take_if(|until| *until <= now);",
+          "l.heir.take_if(|_| true);"
+        ]
+      ]
+    },
+    {
+      "name": "a leader asks a second voter while the first is asked",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        if l.heir.is_some() {\n            return false;\n        }\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a leader hands the lead to a learner",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "self.voters.contains(n) && p.matched == last;",
+          "p.matched == last;"
+        ]
+      ]
+    },
+    {
+      "name": "a leader hands the lead to a voter that lacks an entry",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "self.voters.contains(n) && p.matched == last;",
+          "self.voters.contains(n);"
+        ]
+      ]
+    },
+    {
+      "name": "the lead goes to the voter that answered first",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          ".max_by_key(|(_, p)| p.heard)",
+          ".min_by_key(|(_, p)| p.heard)"
+        ]
+      ]
+    },
+    {
+      "name": "a leader that hands over waits no time",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "l.heir = Some(now + self.cfg.election);",
+          "l.heir = Some(now);"
+        ]
+      ]
+    },
+    {
+      "name": "a leader that hands over asks nobody",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        self.send(io, to, Message::Stand { term });\n        true",
+          "        true"
+        ]
+      ]
+    },
+    {
+      "name": "a leader that hands over proposes",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if !self.is_leader() || self.hands_over() {",
+          "if !self.is_leader() {"
+        ]
+      ]
+    },
+    {
+      "name": "a leader that hands over changes the voters",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "if self.commit < l.first || !self.voters_settled() || l.heir.is_some() {",
+          "if self.commit < l.first || !self.voters_settled() {"
+        ]
+      ]
+    },
+    {
+      "name": "a leader is not said to hand over",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "self.leading().is_some_and(|l| l.heir.is_some())",
+          "self.leading().is_some_and(|l| l.heir.is_none())"
         ]
       ]
     }
