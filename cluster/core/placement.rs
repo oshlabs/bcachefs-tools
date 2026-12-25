@@ -57,14 +57,16 @@ impl<'a> Pool<'a> {
     }
 
     /// How near a copy on @store would be to the copies of @t: how many its
-    /// rack has, and the store itself, as far as the pool minds.
-    fn near(&self, t: &Target, store: NodeId, n: &Node) -> (u32, u32) {
+    /// rack has, and the store itself, as far as the pool minds. Before
+    /// that, a group is to be on as many stores as it commits with (3.5).
+    fn near(&self, t: &Target, store: NodeId, n: &Node) -> (bool, u32, u32) {
         let racked = |(id, o): &(NodeId, &Node)| if rack(id, o) == rack(&store, n) { on(t, *id) } else { 0 };
-        match self.policy.apart {
+        let (in_rack, on_store) = match self.policy.apart {
             Apart::Rack => (self.stores.iter().map(racked).sum(), on(t, store)),
             Apart::Host => (0, on(t, store)),
             Apart::Disk => (0, 0),
-        }
+        };
+        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)
     }
 
     /// The stores that one more copy of a group at @t may go to: of those
@@ -374,6 +376,24 @@ mod tests {
         };
         // Before even() has a hand in it: the second store has three times the share of the first
         assert_eq!([next(), next(), next(), next()], [2, 2, 1, 2]);
+    }
+
+    #[test]
+    fn a_group_is_on_as_many_stores_as_its_pool_commits_with() {
+        let moved = |stores: &[Store], copies: u8, min: u8, apart: Apart| {
+            let mut b = Bench::new(stores);
+            let groups = alloc::vec![((1..=copies as u32).map(|store| (NodeId(store), 1)).collect(), NodeId(1))];
+            let policy = Policy { copies, min, apart };
+            b.change(Change::CreatePool { name: "pool".into(), key: HashKey([0; 16]), policy, groups });
+            b.place()
+        };
+        // Disks alone are kept apart, and the first store has nine tenths of
+        // the room: it would have both copies
+        let stores = [("", 9, 2), ("", 1, 2)];
+        assert_eq!((moved(&stores, 2, 1, Apart::Disk), moved(&stores, 2, 2, Apart::Disk)), (1, 0));
+        // A fourth copy would go to the rack that has one, and its store
+        let stores = [("a", 1, 3), ("b", 1, 1), ("b", 1, 1), ("b", 1, 1)];
+        assert_eq!((moved(&stores, 4, 3, Apart::Rack), moved(&stores, 4, 4, Apart::Rack)), (1, 0));
     }
 
     #[test]
