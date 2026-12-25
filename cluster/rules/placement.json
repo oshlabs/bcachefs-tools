@@ -137,7 +137,7 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "            if targets[id].is_empty() {\n                let disks = |(n, copies): (&NodeId, &u8)| (*n, (*copies).min(map.nodes()[n].about.max_copies.max(1)));\n                targets.insert(*id, g.target.iter().map(disks).collect());\n            }\n",
+          "            if targets[id].is_empty() {\n                targets.insert(*id, g.target.clone());\n            }\n",
           ""
         ]
       ]
@@ -227,8 +227,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          " | Remove { .. } | CreatePool { .. } | Target { .. })",
-          " | Remove { .. } | Target { .. })"
+          " | Remove { .. } | CreatePool { .. } | SetPolicy",
+          " | Remove { .. } | SetPolicy"
         ]
       ]
     },
@@ -237,8 +237,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "matches!(change, Up { .. } | State { .. }",
-          "matches!(change, State { .. }"
+          "        Up { .. } | State { .. } | Describe",
+          "        State { .. } | Describe"
         ]
       ]
     },
@@ -247,8 +247,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "matches!(change, Up { .. } | State { .. } | Describe { .. }",
-          "matches!(change, Up { .. } | Describe { .. }"
+          "        Up { .. } | State { .. } | Describe { .. }",
+          "        Up { .. } | Describe { .. }"
         ]
       ]
     },
@@ -277,8 +277,18 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          " | CreatePool { .. } | Target { .. })",
-          " | CreatePool { .. })"
+          " | SetPolicy { .. } | Target { .. }",
+          " | SetPolicy { .. }"
+        ]
+      ]
+    },
+    {
+      "name": "a pool that keeps another policy does not touch the targets",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          " | CreatePool { .. } | SetPolicy { .. } | Target",
+          " | CreatePool { .. } | Target"
         ]
       ]
     },
@@ -293,22 +303,42 @@
       ]
     },
     {
-      "name": "a group with nowhere to be keeps more copies than its stores have disks for",
-      "file": "cluster/core/placement.rs",
-      "edits": [
-        [
-          "(*n, (*copies).min(map.nodes()[n].about.max_copies.max(1)))",
-          "(*n, *copies)"
-        ]
-      ]
-    },
-    {
       "name": "a member goes that the group needs to commit",
       "file": "cluster/core/placement.rs",
       "edits": [
         [
           "            // 3.5: the copies may be on fewer stores than the group needs to commit\n            0 if g.without(map.nodes(), node) < min => None,\n",
           ""
+        ]
+      ]
+    },
+    {
+      "name": "a group is on fewer stores than its pool commits with",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)",
+          "        (false, in_rack, on_store)"
+        ]
+      ]
+    },
+    {
+      "name": "a group is on one store fewer than its pool commits with",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)",
+          "        (t.len() + 1 < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)"
+        ]
+      ]
+    },
+    {
+      "name": "a store with a copy comes last for a group that has its stores",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)",
+          "        (t.contains_key(&store), in_rack, on_store)"
         ]
       ]
     }

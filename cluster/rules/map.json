@@ -651,6 +651,246 @@
           "                g.target = target.clone();\n"
         ]
       ]
+    },
+    {
+      "name": "a pool is given a minimum of none",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let p = self.pools.get_mut(pool).ok_or(Refused::NoPool)?;\n                if policy.min == 0 || policy.min > policy.copies {",
+          "                let p = self.pools.get_mut(pool).ok_or(Refused::NoPool)?;\n                if policy.min > policy.copies {"
+        ]
+      ]
+    },
+    {
+      "name": "a pool is given a minimum beyond its copies",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let p = self.pools.get_mut(pool).ok_or(Refused::NoPool)?;\n                if policy.min == 0 || policy.min > policy.copies {",
+          "                let p = self.pools.get_mut(pool).ok_or(Refused::NoPool)?;\n                if policy.min == 0 {"
+        ]
+      ]
+    },
+    {
+      "name": "a pool is given the policy that it keeps",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if p.policy == *policy {\n                    return Err(Refused::Done);\n                }",
+          "                if false {\n                    return Err(Refused::Done);\n                }"
+        ]
+      ]
+    },
+    {
+      "name": "a minimum is raised over what a group has in sync and up",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if policy.min > p.policy.min && self.groups.range(groups.clone()).any(short) {",
+          "                if false && self.groups.range(groups.clone()).any(short) {"
+        ]
+      ]
+    },
+    {
+      "name": "a policy that leaves the minimum alone is held against it",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if policy.min > p.policy.min && self.groups.range(groups.clone()).any(short) {",
+          "                if self.groups.range(groups.clone()).any(short) {"
+        ]
+      ]
+    },
+    {
+      "name": "a member that is down counts for a minimum that is raised",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let live = |g: &Group| g.in_sync().filter(|n| self.nodes[n].up).count();",
+          "                let live = |g: &Group| g.in_sync().filter(|n| self.nodes.contains_key(n)).count();"
+        ]
+      ]
+    },
+    {
+      "name": "a learner counts for a minimum that is raised",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let live = |g: &Group| g.in_sync().filter(|n| self.nodes[n].up).count();",
+          "                let live = |g: &Group| g.replicas.keys().filter(|n| self.nodes[n].up).count();"
+        ]
+      ]
+    },
+    {
+      "name": "a policy with the minimum as it was moves the epochs of its groups",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if p.policy.min != policy.min {\n                    for (id, g) in self.groups.range_mut(groups) {",
+          "                if true {\n                    for (id, g) in self.groups.range_mut(groups) {"
+        ]
+      ]
+    },
+    {
+      "name": "another minimum leaves the epochs of its groups",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if p.policy.min != policy.min {\n                    for (id, g) in self.groups.range_mut(groups) {",
+          "                if false {\n                    for (id, g) in self.groups.range_mut(groups) {"
+        ]
+      ]
+    },
+    {
+      "name": "a lower minimum leaves the epochs of its groups",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                if p.policy.min != policy.min {\n                    for (id, g) in self.groups.range_mut(groups) {",
+          "                if p.policy.min < policy.min {\n                    for (id, g) in self.groups.range_mut(groups) {"
+        ]
+      ]
+    },
+    {
+      "name": "another minimum moves the epochs of every pool",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let groups = GroupId { pool: *pool, index: 0 }..=GroupId { pool: *pool, index: u32::MAX };\n                let live",
+          "                let groups = GroupId { pool: PoolId(0), index: 0 }..=GroupId { pool: PoolId(u32::MAX), index: u32::MAX };\n                let live"
+        ]
+      ]
+    },
+    {
+      "name": "the policy that a pool is given is not kept",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                p.policy = *policy;\n                touched.pools.insert(*pool);",
+          "                touched.pools.insert(*pool);"
+        ]
+      ]
+    },
+    {
+      "name": "the record of a pool that keeps another policy is not written",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                p.policy = *policy;\n                touched.pools.insert(*pool);",
+          "                p.policy = *policy;"
+        ]
+      ]
+    },
+    {
+      "name": "the records of the groups of a pool with another minimum are not written",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                        g.epoch = now;\n                        touched.groups.insert(*id);\n                    }\n                }\n                p.policy = *policy;",
+          "                        g.epoch = now;\n                    }\n                }\n                p.policy = *policy;"
+        ]
+      ]
+    },
+    {
+      "name": "a pool is made with fewer members than its minimum",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if replicas.len() < policy.min as usize {\n                        return Err(Refused::BelowMinimum);\n                    }",
+          "                    if false {\n                        return Err(Refused::BelowMinimum);\n                    }"
+        ]
+      ]
+    },
+    {
+      "name": "a store that has fewer disks keeps its copies in the map",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    let held = g.replicas.get_mut(node).map(|r| &mut r.copies);",
+          "                    let held = None::<&mut u8>;"
+        ]
+      ]
+    },
+    {
+      "name": "a store that has fewer disks is to keep the copies of its targets",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    for copies in held.into_iter().chain(g.target.get_mut(node)).filter(|copies| **copies > disks) {",
+          "                    for copies in held.into_iter().filter(|copies| **copies > disks) {"
+        ]
+      ]
+    },
+    {
+      "name": "fewer copies on a store leave the epoch of a group",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if fewer {\n                        g.epoch = now;\n                        touched.groups.insert(*id);",
+          "                    if fewer {\n                        touched.groups.insert(*id);"
+        ]
+      ]
+    },
+    {
+      "name": "a store that is described anew moves the epoch of every group",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if fewer {\n                        g.epoch = now;\n                        touched.groups.insert(*id);",
+          "                    if true {\n                        g.epoch = now;\n                        touched.groups.insert(*id);"
+        ]
+      ]
+    },
+    {
+      "name": "the record of a group with fewer copies on a store is not written",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                    if fewer {\n                        g.epoch = now;\n                        touched.groups.insert(*id);",
+          "                    if fewer {\n                        g.epoch = now;"
+        ]
+      ]
+    },
+    {
+      "name": "a store without a disk keeps no copy",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let disks = about.max_copies.max(1);",
+          "                let disks = about.max_copies;"
+        ]
+      ]
+    },
+    {
+      "name": "a map where a replica has more copies than its store has disks passes",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let fits = disks(n).is_some_and(|disks| (1..=disks).contains(&r.copies));",
+          "                let fits = disks(n).is_some_and(|_| r.copies > 0);"
+        ]
+      ]
+    },
+    {
+      "name": "a map where a target has more copies than a store has disks passes",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "                let fits = disks(n).is_some_and(|disks| (1..=disks).contains(copies));",
+          "                let fits = disks(n).is_some_and(|_| *copies > 0);"
+        ]
+      ]
+    },
+    {
+      "name": "a map where a group has fewer in sync than its minimum passes",
+      "file": "cluster/core/map.rs",
+      "edits": [
+        [
+          "            ensure!(in_sync >= pool.policy.min as usize, \"{id:?} has {in_sync} in sync, of a minimum of {}\", pool.policy.min);",
+          "            ensure!(in_sync >= 1, \"{id:?} has {in_sync} in sync, of a minimum of {}\", pool.policy.min);"
+        ]
+      ]
     }
   ]
 }

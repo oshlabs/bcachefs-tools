@@ -54,10 +54,10 @@ in the tree that is worked in.
 | authority.json | 76 |
 | client.json | 15 |
 | group.json | 229 |
-| map.json | 65 |
+| map.json | 89 |
 | model.json | 66 |
 | node.json | 47 |
-| placement.json | 31 |
+| placement.json | 34 |
 | raft.json | 30 |
 | voters.json | 19 |
 
