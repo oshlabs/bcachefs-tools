@@ -495,7 +495,10 @@ holds. Until the replica has acknowledged that message, it is sent no entry
 by itself, which could arrive first, and what it says of its log brings
 nothing more. The same holds of what a silent replica is sent again by the
 clock. So a message that arrives out of order costs no wait, and one that
-is lost costs a wait for the clock at the most.
+is lost costs a wait for the clock at the most. A replica whose node the
+map has down is sent once more what it has not acknowledged, and then
+again when the map has the node up or the replica has answered: a store
+that is gone costs its groups no more than that.
 
 A replica speaks when it is spoken to. So a learner that has every entry
 is sent the commit point again, at intervals, until its promotion is
