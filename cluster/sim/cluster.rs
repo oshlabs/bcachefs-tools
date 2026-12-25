@@ -510,7 +510,6 @@ fn objects(store: &Model, group: GroupId) -> Vec<(ObjectId, Answer)> {
     objects.into_iter().map(fetch).collect()
 }
 
-/// The objects that a replica lists as missing.
 /// Whether a replica that has applied @entry holds @object whole, whatever
 /// it held before.
 fn makes(entry: &Entry, object: &ObjectId) -> bool {
@@ -518,6 +517,7 @@ fn makes(entry: &Entry, object: &ObjectId) -> bool {
     whole && entry.name == object.name && entry.action.kind() == object.kind
 }
 
+/// The objects that a replica lists as missing.
 fn missing(store: &Model, group: GroupId) -> Vec<ObjectId> {
     let all = Request::Missing { from: NameHash(0), limit: u32::MAX };
     let Answer::Missing(names, None) = store.read(group, all) else { panic!("all that is missing") };
