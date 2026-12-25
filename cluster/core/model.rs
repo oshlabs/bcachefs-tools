@@ -1564,6 +1564,20 @@ mod tests {
         assert_eq!((cursor(&mut b), b.read("a"), b.read("b")), (None, has("theirs", lost), Ok(None)));
     }
 
+    #[test]
+    fn a_piece_that_is_not_the_last_of_its_object_is_durable_with_what_follows_it() {
+        let mut b = Bench::new();
+        let lost = b.run("a", Action::Put, None);
+        assert!(b.takes("a", lost, part(0, "the", lost, Some(3))));
+        assert_eq!(b.0.asked(), 1);
+        // What a crash takes of an object, the store is to take anew
+        b.0.crash();
+        assert!(!b.takes("a", lost, part(3, "irs", lost, None)));
+        assert!(b.takes("a", lost, part(0, "the", lost, Some(3))));
+        assert!(b.takes("a", lost, part(3, "irs", lost, None)));
+        assert_eq!((b.0.asked(), b.read("a")), (0, has("theirs", lost)));
+    }
+
     const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
 
     /// A store of @disks disks. Its replica of G keeps @copies local copies,
