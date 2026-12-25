@@ -88,7 +88,7 @@ The map is small and every node and client holds a copy. It contains:
   incarnation, whether the node is up or down, and whether its store is in,
   draining or out; for stores, capacity and use;
 - **pools**: id, name, number of groups, the key of its placement hash,
-  policy (copies, the least number of in-sync copies that still accepts
+  policy (copies, the least number of stores in sync that still accepts
   writes, what copies are kept apart by), and the IO options of its data
   (compression, checksum, target);
 - **groups**: for each, its configuration epoch, its replicas with their
@@ -131,6 +131,12 @@ pool that keeps only disks apart may so have two copies of a group on one
 large host, which lets it fill hosts of unequal size; one that keeps hosts
 apart can give a host no more than one copy of each group, however large
 the host.
+
+A pool's minimum counts stores: the copies on one host are lost together.
+So a group is placed on as many stores as its pool's minimum where there
+are that many, also in a pool that keeps only disks apart. The operator
+can change what a pool keeps, and placement then takes its groups there;
+a minimum is raised only when every group has that many stores in sync.
 
 **Tables.** For each group the map lists its replicas. When nodes or weights
 change, the authority leader computes a new target that keeps the policy,

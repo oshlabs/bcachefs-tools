@@ -90,9 +90,13 @@ seed that fails.
   Where the group cores would be, this simulator stands in for
   them: a store raises its copies as its target has them, and a primary
   promotes the learners that it would have filled and lets go of a group
-  that placement takes from it. At the quiet ends every group then has to
-  have the target that placement gives it, and no step may be left to take
-  for a group whose primary lives; 200 000 seeds have passed so. Three
+  that placement takes from it. What they ask for has to be made
+  unless the group has changed by then, and the map by itself is
+  held to the same: a change that it would make for a primary, it
+  has to make for as long as the group stays at its epoch (I17). At
+  the quiet ends every group then has to have the target that
+  placement gives it, and no step may be left to take for a group
+  whose primary lives; 200 000 seeds have passed so. Three
   scenarios are an operator's steps under the same faults, with a rest
   after each step (`operator.rs`): a cluster grows from one node to three
   and shrinks back, its three copies placed at every rest as the table in
@@ -147,7 +151,9 @@ seed that fails.
   set, in its log with the bytes or applied (I12), but for a member whose
   replica the map has taken from it since, and that set no smaller than the
   pool's minimum; no group may be left with fewer members in sync than that
-  (I16); no replica may have applied more, or hold another entry in its
+  (I16); what a primary asks for its group, or a store of its
+  copies, may be refused only because the group has changed (I17);
+  no replica may have applied more, or hold another entry in its
   place (I3, I4); what a replica holds of an object, unless it lists the
   object as missing or a backfill has yet to reach it, has to be what the
   entries that it has applied make of it (I8); a member in sync may list
@@ -196,7 +202,11 @@ seed that fails.
   nothing while the other is away. One is of the groups alone: with a
   pool that asks for both copies in sync, the store that is left takes
   the lost one out of no set and commits nothing, and goes on with both
-  when the first is back. And one is of the disks: of three stores with a
+  when the first is back. In another the first stays away, and the
+  operator has the pool commit with one store: the second has the
+  first taken out and goes on alone, the minimum is not raised
+  while a group has one member, and it is when the first is back
+  and in sync. And one is of the disks: of three stores with a
   copy each, a disk dies on one that has two, and is replaced; then a
   disk of one that leads a group; then a blob meets a media error on each
   store in turn. No client is told that an object is unfound, and in the
@@ -209,7 +219,7 @@ seed that fails.
   of them: one operator for another, the body of a function for a value.
   What it does not cover is written out in tables, each rule with the edit
   that breaks it, mostly a statement taken out, a value in the place of
-  another or half of a condition. Those are about 570, most of them the
+  another or half of a condition. Those are about 600, most of them the
   group's, the authority's and the map's. The unit tests catch every rule
   of the tables and every change of the tool, but for a few of the tool's
   that break no rule and are listed with the reason. Both are in

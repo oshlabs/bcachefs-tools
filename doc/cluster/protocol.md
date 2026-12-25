@@ -51,8 +51,8 @@ personality's state btree. A witness keeps it in a file.
 | Register an incarnation | a node, at every start | Fences the node's earlier incarnation (2.4). |
 | Mark a node down or up | the leader, from leases | 2.3. |
 | Set a store in, draining or out | the operator; the leader when a node stays down long | Placement reacts. |
-| Change labels, addresses, weight | the operator or the node | |
-| Create, change, delete a pool | the operator | |
+| Change labels, addresses, weight, disks | the operator or the node | The map counts no more copies on a store than it has disks for (5). |
+| Create, change, delete a pool | the operator | Placement reacts. A pool is given no minimum that a group of it does not have in sync and up (3.5). |
 | Shrink a group's in-sync set | the group's primary | 3.5. |
 | Promote a learner | the group's primary | 3.5. |
 | Release and name a primary | the leader | 3.5. |
@@ -349,7 +349,12 @@ has it is answered once.
   the group's epoch changes, and only then does the primary stop counting
   the learner. A primary asks for one change of its group at a time: a
   member that is lost goes first, then a learner comes in, and then a
-  primary that is to leave lets the group go.
+  primary that is to leave lets the group go. What it asks for is made
+  unless the group is at another epoch by then (I17): the authority holds
+  such a change against the group, against the pool's minimum, and against
+  which of the nodes that it counts on are up; and a group is at a new
+  epoch when a node of it goes down, or its pool has another minimum. So
+  no primary waits for a change that is not to come.
 - **Change of primary.** Planned: P2. On failure: when the authority marks
   the primary down it names, in the same epoch, another member of *S* that
   is up, preferring one that is complete (4.1). The new primary has the
@@ -372,10 +377,16 @@ has it is answered once.
   of placement (5) leaves *S* smaller than the minimum (I16): whatever
   fails, the map goes on naming that many nodes that have every
   acknowledged write in their logs, and that hold its data or know that
-  they have yet to fetch it (4.1). A group whose *S* is smaller all the
-  same, as in a pool made on fewer stores than it asks for, commits
-  nothing (G4): no entry is committed, answered or read with fewer copies
-  than the minimum.
+  they have yet to fetch it (4.1). No entry is committed, answered or read
+  on fewer stores than the minimum (G4).
+- **Another minimum.** The minimum counts stores, and is the operator's to
+  change. A pool is made with no fewer members to a group than its
+  minimum. The operator lowers it for a pool to go on with the stores that
+  are left: the primaries then have the others taken out. It is raised
+  when every group of the pool has that many members of *S* on nodes that
+  are up, and not before. With another minimum every group of the pool is
+  at a new epoch, so that a primary goes by one minimum for as long as it
+  leads an epoch, and starts again (3.6) with the next.
 
 ### 3.6 Starting as primary
 
@@ -796,12 +807,20 @@ keeps its replica. The leader gives a store only a few groups to fill at a
 time, and counts only those that have a primary to fill them. Recovery
 traffic yields to client traffic.
 
+A target names as many stores as the pool's minimum where there are that
+many, whatever the pool keeps apart: two copies of a group go to one store
+only when the group has the stores that it commits with. And no store is
+counted for more copies of a group than it has disks for, or asked for
+them. When a store is described anew with fewer disks, the map lowers what
+it counts there and what the targets ask of it, in that command, and
+placement has the copies made elsewhere.
+
 The leader reads the targets again when it begins to lead, and after every
 change that they depend on: a store that comes up, changes state or is
-described anew, a node that is removed, a new pool. A group whose in-sync
-copies are all on stores that are gone gets no learner, since nobody could
-fill it: it stays as it is until one of them returns, or an operator forces
-a learner in (3.5).
+described anew, a node that is removed, a new pool or another policy for
+one. A group whose in-sync copies are all on stores that are gone gets no
+learner, since nobody could fill it: it stays as it is until one of them
+returns, or an operator forces a learner in (3.5).
 
 A store drops a replica that the map has taken from it, with all that it
 holds of it: the group has its copies without it (step 4). The node asks
@@ -843,7 +862,7 @@ For the specification and the simulator's checkers.
 - **I9.** A replica never returns data from its missing set.
 - **I10.** Map epochs only increase, and every group change was made
   against the epoch it replaced. A group is at a new epoch whenever its
-  replicas, its primary or its target change.
+  replicas, its primary, its target or the minimum of its pool change.
 - **I11.** A placement step does not lower the number of in-sync copies on
   nodes that are up.
 - **I12.** When an entry is committed, at least the pool's minimum number
@@ -855,8 +874,11 @@ For the specification and the simulator's checkers.
   replica that was counted for it is complete for the blob, or has lost it
   since it took the entry, or took the entry when the blob was unfound to
   it (4.6).
-- **I16.** Neither a shrink nor the removal of a replica leaves a group's
-  in-sync set smaller than the pool's minimum.
+- **I16.** An in-sync set is never smaller than its pool's minimum. Only a
+  node that goes down takes a group below that many members in sync and
+  up, or further below.
+- **I17.** Within an epoch of a group, a change that its primary may ask
+  for (3.5) and that the map would make stays one that the map makes.
 
 ## 8. Messages
 
@@ -895,7 +917,7 @@ Defaults to start the simulation with; none is settled.
 | Objects under way | 4 for a replica, 16 for a node | Missing objects that are asked for and have yet to come (4.3). |
 | Piece | 1 MiB | The most that a replica gives of an object at a time: bytes of a blob, or keys of a map with their values, and of those one key at the least (4.3). |
 | Groups per pool | 256 | Fixed at creation in the first version. |
-| Minimum in-sync copies | 1 of 2, 2 of 3 | With fewer in sync and up a group commits nothing, and neither a shrink nor placement leaves fewer. |
+| Minimum in sync | 1 of 2, 2 of 3 | The stores that hold a write, at the least, when it is acknowledged. With fewer in sync and up a group commits nothing, and neither a shrink nor placement leaves fewer. The operator's to change (3.5). |
 
 ## 10. Open points
 
@@ -928,15 +950,6 @@ Defaults to start the simulation with; none is settled.
   What it has appended itself and not committed it may drop. Of an entry
   from an earlier epoch it would have to know that a member does not hold
   it.
-- **Changes that the map refuses.** A primary asks for one change of its
-  group at a time and waits for the map to make it (3.5). The map may
-  refuse the change for what it knows of a node and the primary did not
-  yet: a learner whose node it has down, a member without which too few
-  would be up. The primary then waits for a change that does not come, and
-  counts the learner for what it commits, until its group has a new epoch
-  for another reason. The faults of the simulator do not bring this about.
-  A refusal that begins a new epoch of the group would end the wait, and
-  make stale whatever copy of the request is still on its way.
 - **Reads at other replicas.** Blobs that are never rewritten, as S3 data
   is, could be read from any complete replica.
 - **Map deltas.** A client whose map is old is sent the whole map. A node
