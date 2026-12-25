@@ -701,8 +701,8 @@
       "file": "cluster/core/authority.rs",
       "edits": [
         [
-          "                if changes.is_empty() {\n                    changes = lead.place(&self.map, self.cfg.fills);\n                }",
-          "                changes.extend(lead.place(&self.map, self.cfg.fills));"
+          "                if changes.is_empty() {\n                    changes = lead.place(&self.map, &self.cfg);\n                }",
+          "                changes.extend(lead.place(&self.map, &self.cfg));"
         ]
       ]
     },
@@ -731,7 +731,7 @@
       "file": "cluster/core/authority.rs",
       "edits": [
         [
-          "return self.plan.drain(..self.plan.len().min(BATCH)).collect();",
+          "return self.plan.drain(..self.plan.len().min(cfg.command)).collect();",
           "return self.plan.drain(..).collect();"
         ]
       ]
