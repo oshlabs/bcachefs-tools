@@ -115,6 +115,14 @@ S3's read-after-write and list-after-write consistency follow from
 linearizable map operations. Concurrent PUTs to one key leave one winner
 and never a mix, because each record names its own blobs.
 
+### Errors
+
+What the cluster cannot do now is an error of the server, 503, and never
+an answer about the key. That holds for an object that is unfound
+([protocol.md](protocol.md), 4.6): while the stores that may hold a record
+or a stripe are away, a GET fails. It is not told "no such key", which
+would say that there is nothing to wait for.
+
 ### The process
 
 A separate binary, built on tokio, hyper and rustls (decision 11), linking
@@ -133,6 +141,10 @@ Decided: for QEMU and Firecracker first.
   truncates or deletes. Every acknowledged write is durable, so a guest's
   flush only has to wait for writes in flight. Small writes ride the journal
   ([store.md](store.md#writes)).
+- **Errors.** An object that is unfound ([protocol.md](protocol.md), 4.6)
+  is an I/O error to the guest, for a read of it and for a write to part of
+  it. It never reads as zeros: that is what an object that does not exist
+  reads as.
 - **One writer.** An image is open for writing by one client at a time,
   through a lease recorded in the image's metadata. Taking the lease from a
   holder that may still be alive needs that holder fenced: the authority

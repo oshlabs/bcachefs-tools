@@ -304,6 +304,10 @@ The primary answers reads from applied state, under P1. A read of an
 object waits until every committed entry for that object is applied. Reads
 at other replicas are not in the first version.
 
+A primary has a bounded number of reads at its store at a time, and tells
+one beyond them to come again. A read that arrives again while the store
+has it is answered once.
+
 ### 3.5 Changing the configuration
 
 - **Shrink.** Only a group's primary has a member taken out of *S*, and
