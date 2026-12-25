@@ -12,8 +12,9 @@
 //! What that leaves open the balance decides: a copy goes to the store that
 //! is furthest below its share of the pool, and the shares are by capacity.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use crate::ids::{GroupId, NodeId};
 use crate::map::{Apart, Change, Kind, Map, Node, Policy, Replica, Role, StoreState};
@@ -37,73 +38,208 @@ fn less(t: &mut Target, store: NodeId) {
     }
 }
 
-struct Share {
+/// A store that may be named for the groups of a pool.
+struct Store {
+    /// What the pool keeps apart, by number: the rack of the store, or the
+    /// store.
+    rack:   usize,
+    disks:  u32,
     weight: u128,
     /// The copies of the pool's groups that the store is to keep.
     load:   u128,
 }
 
+/// How near a copy would be to the copies of its group (Pool::near()).
+type Near = (bool, u32, u32);
+
 /// A pool on the stores that may be named for its groups.
-struct Pool<'a> {
+struct Pool {
     policy: Policy,
-    stores: &'a [(NodeId, &'a Node)],
-    shares: BTreeMap<NodeId, Share>,
+    stores: BTreeMap<NodeId, Store>,
+    /// How many stores each rack has.
+    racks:  Vec<u32>,
 }
 
-impl<'a> Pool<'a> {
-    fn new(policy: Policy, stores: &'a [(NodeId, &'a Node)]) -> Self {
-        let share = |(id, n): &(NodeId, &Node)| (*id, Share { weight: n.about.capacity.max(1) as u128, load: 0 });
-        Pool { policy, stores, shares: stores.iter().map(share).collect() }
+/// The stores in an order: those of each rack, and of each rack the first.
+/// The first store that a copy may go to is looked for rack by rack
+/// (Pool::first()), since a rack that the copy may not go to can hold most
+/// of the stores.
+struct Order<K> {
+    racks:  Vec<BTreeSet<(K, NodeId)>>,
+    firsts: BTreeSet<(K, NodeId)>,
+}
+
+impl<K: Ord + Copy> Order<K> {
+    fn new(racks: usize, stores: impl Iterator<Item = (usize, K, NodeId)>) -> Self {
+        let mut racks = alloc::vec![BTreeSet::new(); racks];
+        for (rack, key, store) in stores {
+            racks[rack].insert((key, store));
+        }
+        let firsts = racks.iter().filter_map(|stores| stores.first().copied()).collect();
+        Order { racks, firsts }
+    }
+
+    /// @store of @rack had the key @was, and has @is.
+    fn set(&mut self, rack: usize, store: NodeId, was: K, is: K) {
+        let stores = &mut self.racks[rack];
+        self.firsts.remove(stores.first().expect("a store of the rack"));
+        stores.remove(&(was, store));
+        stores.insert((is, store));
+        self.firsts.insert(*stores.first().expect("a store of the rack"));
+    }
+}
+
+/// How full a store is with a copy more, by its weight.
+#[derive(Clone, Copy)]
+struct Fuller {
+    load:   u128,
+    weight: u128,
+}
+
+impl Ord for Fuller {
+    fn cmp(&self, other: &Self) -> Ordering {
+        ((self.load + 1) * other.weight).cmp(&((other.load + 1) * self.weight))
+    }
+}
+
+impl PartialOrd for Fuller {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Fuller {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Fuller {}
+
+impl Pool {
+    fn new(policy: Policy, stores: &[(NodeId, &Node)]) -> Self {
+        let mut pool = Pool { policy, stores: BTreeMap::new(), racks: Vec::new() };
+        let mut numbers = BTreeMap::new();
+        for (id, n) in stores {
+            let apart = match policy.apart {
+                Apart::Rack => rack(id, n),
+                Apart::Host | Apart::Disk => (None, Some(*id)),
+            };
+            let rack = *numbers.entry(apart).or_insert(pool.racks.len());
+            if rack == pool.racks.len() {
+                pool.racks.push(0);
+            }
+            pool.racks[rack] += 1;
+            let (disks, weight) = (n.about.max_copies.max(1) as u32, n.about.capacity.max(1) as u128);
+            pool.stores.insert(*id, Store { rack, disks, weight, load: 0 });
+        }
+        pool
+    }
+
+    /// The copies of @t in @rack, and the stores that they are on.
+    fn in_rack(&self, t: &Target, rack: usize) -> (u32, u32) {
+        let there = t.iter().filter(|(store, _)| self.stores[store].rack == rack);
+        there.fold((0, 0), |(copies, stores), (_, on)| (copies + *on as u32, stores + 1))
+    }
+
+    /// The copies of @t that one more in @rack would be beside, as far as
+    /// the pool minds.
+    fn beside(&self, t: &Target, rack: usize) -> u32 {
+        match self.policy.apart {
+            Apart::Disk => 0,
+            Apart::Host | Apart::Rack => self.in_rack(t, rack).0,
+        }
     }
 
     /// How near a copy on @store would be to the copies of @t: how many its
     /// rack has, and the store itself, as far as the pool minds. Before
     /// that, a group is to be on as many stores as it commits with (3.5).
-    fn near(&self, t: &Target, store: NodeId, n: &Node) -> (bool, u32, u32) {
-        let racked = |(id, o): &(NodeId, &Node)| if rack(id, o) == rack(&store, n) { on(t, *id) } else { 0 };
-        let (in_rack, on_store) = match self.policy.apart {
-            Apart::Rack => (self.stores.iter().map(racked).sum(), on(t, store)),
-            Apart::Host => (0, on(t, store)),
-            Apart::Disk => (0, 0),
-        };
-        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)
+    fn near(&self, t: &Target, store: NodeId) -> Near {
+        let short = t.len() < self.policy.min as usize && t.contains_key(&store);
+        match self.policy.apart {
+            Apart::Disk => (short, 0, 0),
+            Apart::Host | Apart::Rack => (short, self.beside(t, self.stores[&store].rack), on(t, store)),
+        }
     }
 
-    /// The stores that one more copy of a group at @t may go to: of those
-    /// with a disk for it, the ones furthest from the copies there are.
-    fn open<'b>(&'b self, t: &'b Target) -> impl Iterator<Item = NodeId> + 'b {
-        let room = move |(id, n): &&(NodeId, &Node)| on(t, *id) < n.about.max_copies.max(1) as u32;
-        let least = self.stores.iter().filter(room).map(|(id, n)| self.near(t, *id, n)).min();
-        let furthest = move |(id, n): &&(NodeId, &Node)| Some(self.near(t, *id, n)) == least;
-        self.stores.iter().filter(room).filter(furthest).map(|(id, _)| *id)
+    /// How near one more copy of a group at @t would be at the least, on a
+    /// store that has a disk for it. No store is looked at that has none of
+    /// the copies: such a store is as near as its rack has copies, and a
+    /// rack that has none is there when @t is in fewer racks than there
+    /// are.
+    fn least(&self, t: &Target) -> Option<Near> {
+        let room = |store: &&NodeId| on(t, **store) < self.stores[*store].disks;
+        let held = t.keys().filter(room).map(|store| self.near(t, *store)).min();
+
+        // The racks that have a copy, each once
+        let racks = || t.keys().map(|store| self.stores[store].rack);
+        let once = |(at, rack): &(usize, usize)| racks().take(*at).all(|earlier| earlier != *rack);
+        let touched = || racks().enumerate().filter(once).map(|(_, rack)| rack);
+        let fresh = if touched().count() < self.racks.len() {
+            Some(0)
+        } else {
+            let free = |rack: &usize| self.racks[*rack] > self.in_rack(t, *rack).1;
+            touched().filter(free).map(|rack| self.beside(t, rack)).min()
+        };
+        held.into_iter().chain(fresh.map(|beside| (false, beside, 0))).min()
+    }
+
+    /// Whether one more copy of a group at @t may go to @store: it has a
+    /// disk for it, and no store is further from the copies there are.
+    /// @least is least() of @t.
+    fn open(&self, t: &Target, least: Option<Near>, store: NodeId) -> bool {
+        self.stores.get(&store).is_some_and(|s| on(t, store) < s.disks) && Some(self.near(t, store)) == least
     }
 
     fn put(&mut self, t: &mut Target, store: NodeId) {
         *t.entry(store).or_insert(0) += 1;
-        self.shares.get_mut(&store).expect("a store of the pool").load += 1;
+        self.stores.get_mut(&store).expect("a store of the pool").load += 1;
     }
 
     /// The copies of @now that may stay where they are.
     fn keep(&mut self, now: &Target) -> Target {
         let (mut left, mut t) = (now.clone(), Target::new());
         while copies(&t) < self.policy.copies as u32 {
-            let Some(store) = self.open(&t).find(|store| left.contains_key(store)) else { break };
+            let least = self.least(&t);
+            let Some(store) = left.keys().copied().find(|store| self.open(&t, least, *store)) else { break };
             less(&mut left, store);
             self.put(&mut t, store);
         }
         t
     }
 
-    /// The copies that @t lacks go where a copy more leaves a store
+    /// The first store of @order that one more copy of a group at @t may
+    /// go to. The stores that it may not go to are those that have a copy,
+    /// and the racks that have more of them than another: few, so that few
+    /// stores are looked at.
+    fn first<K: Ord + Copy>(&self, order: &Order<K>, t: &Target) -> Option<(K, NodeId)> {
+        let least = self.least(t)?;
+        let mut first: Option<(K, NodeId)> = None;
+        for of_rack in &order.firsts {
+            if first.is_some_and(|first| first < *of_rack) {
+                break;
+            }
+            let rack = self.stores[&of_rack.1].rack;
+            if self.beside(t, rack) == least.1 {
+                let open = order.racks[rack].iter().find(|(_, store)| self.open(t, Some(least), *store));
+                first = first.into_iter().chain(open.copied()).min();
+            }
+        }
+        first
+    }
+
+    /// The copies that @targets lack go where a copy more leaves a store
     /// furthest below its share.
-    fn fill(&mut self, t: &mut Target) {
-        while copies(t) < self.policy.copies as u32 {
-            let fuller = |a: &NodeId, b: &NodeId| {
-                let (a, b) = (&self.shares[a], &self.shares[b]);
-                ((a.load + 1) * b.weight).cmp(&((b.load + 1) * a.weight))
-            };
-            let Some(store) = self.open(t).min_by(fuller) else { break };
-            self.put(t, store);
+    fn fill<'t>(&mut self, targets: impl Iterator<Item = &'t mut Target>) {
+        let fuller = |s: &Store| Fuller { load: s.load, weight: s.weight };
+        let mut order = Order::new(self.racks.len(), self.stores.iter().map(|(id, s)| (s.rack, fuller(s), *id)));
+        for t in targets {
+            while copies(t) < self.policy.copies as u32 {
+                let Some((was, store)) = self.first(&order, t) else { break };
+                self.put(t, store);
+                let s = &self.stores[&store];
+                order.set(s.rack, store, was, fuller(s));
+            }
         }
     }
 
@@ -118,13 +254,13 @@ impl<'a> Pool<'a> {
         now: impl Fn(&GroupId) -> NodeId,
     ) -> BTreeMap<GroupId, NodeId> {
         let named = || targets.iter().filter(|(_, t)| !t.is_empty());
-        let (copies, groups) = (self.shares.values().map(|s| s.load).sum::<u128>(), named().count() as u128);
-        let mut leads: BTreeMap<NodeId, u128> = self.shares.keys().map(|store| (*store, 0)).collect();
+        let (copies, groups) = (self.stores.values().map(|s| s.load).sum::<u128>(), named().count() as u128);
+        let mut leads: BTreeMap<NodeId, u128> = self.stores.keys().map(|store| (*store, 0)).collect();
         let mut homes = BTreeMap::new();
 
         // How far a store is above its share, in groups times @copies
         let above = |leads: &BTreeMap<NodeId, u128>, store: &NodeId| {
-            (leads[store] * copies) as i128 - (groups * self.shares[store].load) as i128
+            (leads[store] * copies) as i128 - (groups * self.stores[store].load) as i128
         };
         let lowest = |leads: &BTreeMap<NodeId, u128>, t: &Target| {
             *t.keys().min_by_key(|store| above(leads, store)).expect("a store of the target")
@@ -159,35 +295,97 @@ impl<'a> Pool<'a> {
         }
     }
 
+    /// The store that the copy on @from of a group at @t would go to, and
+    /// how far that one is above its share: of the stores that leave the
+    /// group apart, the one furthest below.
+    fn taker(&self, order: &Order<i128>, t: &Target, from: NodeId) -> Option<(i128, NodeId)> {
+        let mut without = t.clone();
+        less(&mut without, from);
+        self.first(order, &without)
+    }
+
     /// Copies go from the stores furthest above their shares to those
     /// furthest below, for as long as a move brings two stores closer to
-    /// their shares and leaves its group apart.
-    fn even(&mut self, targets: &mut BTreeMap<GroupId, Target>) {
-        let weight: u128 = self.shares.values().map(|s| s.weight).sum();
+    /// their shares and leaves its group apart. The store furthest above
+    /// gives first, so that none gives what another then has to give it
+    /// back; and of its groups it gives those first that @home has another
+    /// store lead: the others would have to be led from elsewhere.
+    fn even(&mut self, targets: &mut BTreeMap<GroupId, Target>, home: impl Fn(&GroupId) -> NodeId) {
+        let weight: u128 = self.stores.values().map(|s| s.weight).sum();
+        let load: u128 = self.stores.values().map(|s| s.load).sum();
+        // How far a store is above its share, in copies times @weight
+        let above = |s: &Store| (s.load * weight) as i128 - (load * s.weight) as i128;
+        let mut order = Order::new(self.racks.len(), self.stores.iter().map(|(id, s)| (s.rack, above(s), *id)));
+        // Two stores come closer when they are more than a copy apart
+        let closer = |gives: i128, takes: i128| gives - takes > weight as i128;
+        let lowest = |order: &Order<i128>| order.firsts.first().map_or(0, |(takes, _)| *takes);
+
+        // Mostly there is nothing to move, and then no more is done than to
+        // look at every group once, and for a store to take a copy only
+        // where the lowest of them would come closer by it
+        let spare = |t: &Target, from: &NodeId| {
+            let gives = above(&self.stores[from]);
+            closer(gives, lowest(&order)) && self.taker(&order, t, *from).is_some_and(|(takes, _)| closer(gives, takes))
+        };
+        if !targets.values().any(|t| t.keys().any(|from| spare(t, from))) {
+            return;
+        }
+
+        // The groups that each store has or had a copy of, those last that
+        // it leads, and where among them it looks next for one to give
+        let mut held: BTreeMap<NodeId, (Vec<GroupId>, usize)> = BTreeMap::new();
+        for leads in [false, true] {
+            for (id, t) in targets.iter() {
+                let home = home(id);
+                let stores = t.keys().filter(|store| (**store == home) == leads);
+                stores.for_each(|store| held.entry(*store).or_default().0.push(*id));
+            }
+        }
+
         loop {
-            let load: u128 = self.shares.values().map(|s| s.load).sum();
-            // How far a store is above its share, in copies times @weight
-            let above = |store: &NodeId| {
-                let share = &self.shares[store];
-                (share.load * weight) as i128 - (load * share.weight) as i128
-            };
-            let mut order: Vec<NodeId> = self.shares.keys().copied().collect();
-            order.sort_by_key(|store| core::cmp::Reverse(above(store)));
+            let mut moved = false;
+            let mut givers: BTreeSet<(i128, NodeId)> = self.stores.iter().map(|(id, s)| (above(s), *id)).collect();
+            while let Some(&(gives, from)) = givers.last() {
+                if !closer(gives, lowest(&order)) {
+                    break;
+                }
+                let found = held.get(&from).and_then(|(groups, next)| {
+                    let taker = |at: usize| {
+                        let t = targets.get(&groups[at]).filter(|t| t.contains_key(&from))?;
+                        let (takes, to) = self.taker(&order, t, from)?;
+                        closer(gives, takes).then_some((at, groups[at], to))
+                    };
+                    (0..groups.len()).map(|at| (next + at) % groups.len()).find_map(taker)
+                });
+                let Some((at, group, to)) = found else {
+                    // A store that has no copy to give may have one when
+                    // others have given theirs: it is looked at again the
+                    // next time round
+                    givers.pop_last();
+                    continue;
+                };
 
-            let pairs = order.iter().flat_map(|from| order.iter().rev().map(move |to| (*from, *to)));
-            let closer = pairs.filter(|(from, to)| above(from) - above(to) > weight as i128);
-            let moves = |t: &Target, from: NodeId, to: NodeId| {
-                let mut without = t.clone();
-                less(&mut without, from);
-                t.contains_key(&from) && self.open(&without).any(|store| store == to)
-            };
-            let group = |(from, to)| Some((*targets.iter().find(|(_, t)| moves(t, from, to))?.0, from, to));
-            let Some((id, from, to)) = closer.filter_map(group).next() else { break };
-
-            let t = targets.get_mut(&id).expect("a group of the pool");
-            less(t, from);
-            self.shares.get_mut(&from).expect("a store of the pool").load -= 1;
-            self.put(t, to);
+                let t = targets.get_mut(&group).expect("a group of the pool");
+                less(t, from);
+                if !t.contains_key(&to) {
+                    held.entry(to).or_default().0.push(group);
+                }
+                *t.entry(to).or_insert(0) += 1;
+                held.get_mut(&from).expect("a store that has copies").1 = at;
+                for (store, more) in [(from, false), (to, true)] {
+                    let s = self.stores.get_mut(&store).expect("a store of the pool");
+                    let was = above(s);
+                    s.load = if more { s.load + 1 } else { s.load - 1 };
+                    order.set(s.rack, store, was, above(s));
+                    if givers.remove(&(was, store)) {
+                        givers.insert((above(s), store));
+                    }
+                }
+                moved = true;
+            }
+            if !moved {
+                return;
+            }
         }
     }
 }
@@ -205,9 +403,10 @@ pub fn targets(map: &Map) -> BTreeMap<GroupId, (Target, NodeId)> {
         let groups = || map.groups().range(GroupId { pool: *id, index: 0 }..=GroupId { pool: *id, index: u32::MAX });
         let mut pool = Pool::new(p.policy, &stores);
         let mut targets: BTreeMap<GroupId, Target> = groups().map(|(id, g)| (*id, pool.keep(&g.target))).collect();
-        targets.values_mut().for_each(|t| pool.fill(t));
-        pool.even(&mut targets);
-        let homes = pool.homes(&targets, |id| map.groups()[id].home);
+        pool.fill(targets.values_mut());
+        let home = |id: &GroupId| map.groups()[id].home;
+        pool.even(&mut targets, home);
+        let homes = pool.homes(&targets, home);
 
         // A group that no store can be named for stays where it is
         for (id, g) in groups() {
@@ -409,6 +608,18 @@ mod tests {
             was.iter().all(|(store, copies)| *store == fourth || on(t, *store) >= *copies as u32)
         };
         assert!(b.map.groups().iter().all(|(id, g)| kept(id, &g.target)));
+
+        // The stores of a small rack are above their shares for good. One
+        // that joins the large rack takes from its stores alone, and each
+        // of them gives as much as the next
+        let mut stores = alloc::vec![("a", 1, 1); 8];
+        stores.extend([("b", 1, 1); 4].into_iter().chain([("c", 1, 1); 4]));
+        let mut b = Bench::new(&stores);
+        let pool = b.pool(3, Apart::Rack, 64);
+        assert_eq!(b.loads(pool), [[8; 8], [16; 8]].concat());
+        b.join(("a", 1, 1));
+        assert_eq!(b.place(), 7);
+        assert_eq!(b.loads(pool), [alloc::vec![8], alloc::vec![7; 7], alloc::vec![16; 8], alloc::vec![7]].concat());
     }
 
     #[test]
@@ -443,11 +654,26 @@ mod tests {
         let mut pool = Pool::new(Policy { copies: 1, min: 1, apart: Apart::Host }, &stores);
         let mut next = || {
             let mut t = Target::new();
-            pool.fill(&mut t);
+            pool.fill([&mut t].into_iter());
             t.into_keys().next().expect("a store for the copy").0
         };
         // Before even() has a hand in it: the second store has three times the share of the first
         assert_eq!([next(), next(), next(), next()], [2, 2, 1, 2]);
+
+        // In whichever rack it is: the first rack has the store furthest
+        // below, which has a copy, and the one furthest above
+        let b = Bench::new(&[("a", 8, 1), ("a", 2, 1), ("b", 3, 1), ("b", 4, 1)]);
+        let stores: Vec<(NodeId, &Node)> = b.map.nodes().iter().map(|(id, n)| (*id, n)).collect();
+        let mut pool = Pool::new(Policy { copies: 3, min: 1, apart: Apart::Rack }, &stores);
+        let mut t = Target::from([(NodeId(1), 1), (NodeId(3), 1)]);
+        pool.fill([&mut t].into_iter());
+        assert_eq!(t.into_keys().map(|store| store.0).collect::<Vec<_>>(), [1, 3, 4]);
+
+        // Two stores are as full as each other when their copies are as
+        // their weights
+        let fuller = |load, weight| Fuller { load, weight };
+        assert!(fuller(1, 4) == fuller(3, 8) && fuller(1, 4) != fuller(2, 8));
+        assert!(fuller(2, 8) < fuller(1, 4) && fuller(1, 4) < fuller(1, 3));
     }
 
     #[test]
@@ -544,6 +770,10 @@ mod tests {
         let pool = b.pool(3, Apart::Rack, 16);
         assert!(b.groups(pool).all(|t| t.len() == 3 && matches!(racks(t), (1, 2) | (2, 1))));
         assert_eq!(b.loads(pool), [12, 12, 12, 12]);
+        // ... also where the host that has a copy has the most room
+        let mut roomy = Bench::new(&[("a", 8, 2), ("a", 1, 2), ("b", 1, 2)]);
+        let pool = roomy.pool(3, Apart::Rack, 1);
+        assert_eq!(roomy.groups(pool).next().unwrap().len(), 3);
 
         // A pool that keeps hosts apart does not mind the racks
         let mut b = Bench::new(&[("a", 1, 1), ("a", 1, 1), ("b", 1, 1)]);
@@ -571,6 +801,11 @@ mod tests {
         assert_eq!(b.loads(pool), [1, 2]);
         let pool = b.pool(4, Apart::Disk, 1);
         assert_eq!(b.loads(pool), [1, 2]);
+        // A store with no disk left does not hold the next to as few copies
+        // as it has
+        let mut wide = Bench::new(&[("", 1, 1), ("", 1, 3)]);
+        let pool = wide.pool(4, Apart::Host, 1);
+        assert_eq!(wide.loads(pool), [1, 3]);
 
         // With no store that is in, the groups stay where they are
         b.change(Change::State { node: NodeId(1), state: StoreState::Draining });
