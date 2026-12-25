@@ -58,7 +58,7 @@ in the tree that is worked in.
 | model.json | 66 |
 | node.json | 47 |
 | placement.json | 31 |
-| raft.json | 23 |
+| raft.json | 30 |
 | voters.json | 19 |
 
 As of 2026-12-25. The unit tests catch every rule, and that is kept: a

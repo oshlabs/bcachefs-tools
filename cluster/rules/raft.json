@@ -231,6 +231,76 @@
           "all.first().copied()"
         ]
       ]
+    },
+    {
+      "name": "entries are sent while others are on their way",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        } else if let Some((end, _)) = p.flight {",
+          "        } else if let Some((end, _)) = p.flight.filter(|_| false) {"
+        ]
+      ]
+    },
+    {
+      "name": "any answer ends what is on its way",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                    p.flight.take_if(|(end, _)| index >= *end);",
+          "                    p.flight = None;"
+        ]
+      ]
+    },
+    {
+      "name": "a refusal leaves what is on its way",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                    p.next = Index((index.0 + 1).min(p.next.0).max(p.matched.0 + 1));\n                    p.flight = None;",
+          "                    p.next = Index((index.0 + 1).min(p.next.0).max(p.matched.0 + 1));"
+        ]
+      ]
+    },
+    {
+      "name": "an append without entries starts before what is on its way",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "            (end, Vec::new())\n        } else {",
+          "            (Index(p.next.0 - 1), Vec::new())\n        } else {"
+        ]
+      ]
+    },
+    {
+      "name": "the commit point that a peer was sent is forgotten",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "        (p.flight, p.told) = (flight, told);",
+          "        p.flight = flight;"
+        ]
+      ]
+    },
+    {
+      "name": "a refusal moves a peer on",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                    p.next = Index((index.0 + 1).min(p.next.0).max(p.matched.0 + 1));",
+          "                    p.next = Index((index.0 + 1).max(p.matched.0 + 1));"
+        ]
+      ]
+    },
+    {
+      "name": "a refusal from before the entries were sent has them sent again",
+      "file": "cluster/core/raft.rs",
+      "edits": [
+        [
+          "                } else if p.flight.is_none_or(|(_, sent)| round >= sent) {",
+          "                } else {"
+        ]
+      ]
     }
   ]
 }
