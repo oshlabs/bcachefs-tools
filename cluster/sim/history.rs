@@ -226,7 +226,9 @@ impl History {
             self.replay(*group, of, log, |store, entry| {
                 match entry {
                     None => reads.values_mut().for_each(|reads| see(store, reads, 0)),
-                    Some((object, count)) => reads.get_mut(object).into_iter().for_each(|reads| see(store, reads, count)),
+                    Some((object, count)) => {
+                        reads.get_mut(object).into_iter().for_each(|reads| see(store, reads, count));
+                    }
                 }
                 if let Some((entry, _)) = next.next() {
                     let op = &self.asked[&entry.request].op;
@@ -374,7 +376,8 @@ mod tests {
         // and so may one of a blob that was unfound
         b.asks(12, put("three"), 61, Some((70, Outcome::GaveUp { sent: true })));
         b.commits(12, 80);
-        b.asks(15, Op::Write { name: bytes("a"), at: 0, data: bytes("T"), expect: None }, 61, Some((70, Outcome::Unfound)));
+        let part = Op::Write { name: bytes("a"), at: 0, data: bytes("T"), expect: None };
+        b.asks(15, part, 61, Some((70, Outcome::Unfound)));
         b.commits(15, 80);
         b.asks(13, put("four"), 61, None);
         b.commits(13, 81);

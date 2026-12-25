@@ -960,7 +960,8 @@ mod tests {
         assert_eq!((b.read("a"), b.read("b"), b.read("w")), (Err(Missing), Err(Missing), has("whole", 2)));
         for object in lost.clone() {
             assert_eq!(b.ask(Request::Stat { object: object.clone() }), Answer::Stat(Err(Missing)));
-            assert_eq!(b.ask(Request::Versions { object: object.clone(), keys: vec![] }), Answer::Versions(Err(Missing)));
+            let versions = Request::Versions { object: object.clone(), keys: vec![] };
+            assert_eq!(b.ask(versions), Answer::Versions(Err(Missing)));
             assert_eq!(b.ask(Request::Fetch { object }), Answer::Fetched(Err(Missing)));
         }
         assert_eq!(b.ask(Request::Get { name: bytes("m"), keys: vec![bytes("k")] }), Answer::Got(Err(Missing)));
