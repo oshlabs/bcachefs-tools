@@ -32,6 +32,10 @@ pub struct Node {
     /// For the checker: the last round of each leader's term that reached
     /// this node while it was in that term.
     pub rounds:  BTreeMap<(NodeId, Term), u64>,
+    /// Of each peer in a term that this node led: how often an append
+    /// carried an entry to it, and how often it said that it did not hold
+    /// what an append began after.
+    carried:     BTreeMap<(Term, NodeId), (BTreeMap<Index, usize>, usize)>,
 }
 
 impl Node {
@@ -71,6 +75,7 @@ impl Machine for Node {
             io:      Io::default(),
             applied: records.get(&SM).map_or(Vec::new(), |v| record::get(v).expect("the list as it was written")),
             rounds:  BTreeMap::new(),
+            carried: BTreeMap::new(),
         }
     }
 
@@ -78,6 +83,9 @@ impl Machine for Node {
 
     fn message(&mut self, now: Instant, from: NodeId, m: Message) {
         let Message::Raft(m) = m else { return };
+        if let raft::Message::AppendReply { term, ok: false, .. } = &m {
+            self.carried.entry((*term, from)).or_default().1 += 1;
+        }
         let round = match &m {
             raft::Message::Append { term, round, .. } | raft::Message::Snapshot { term, round, .. } => {
                 Some((*term, *round))
@@ -105,6 +113,17 @@ impl Machine for Node {
     }
 
     fn io(&mut self) -> &mut Io {
+        // An entry goes to a peer once, and again only when the peer has said
+        // that it does not hold what it was sent
+        for (to, m) in &self.io.send {
+            let Message::Raft(raft::Message::Append { term, prev, entries, .. }) = m else { continue };
+            let (sent, refusals) = self.carried.entry((*term, *to)).or_default();
+            for i in (prev.0 + 1..).map(Index).take(entries.len()) {
+                let times = sent.entry(i).or_default();
+                *times += 1;
+                assert!(*times <= 1 + *refusals, "{to:?} was sent {i:?} {times} times in {term:?}, and refused {refusals}");
+            }
+        }
         &mut self.io
     }
 }
