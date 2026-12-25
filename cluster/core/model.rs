@@ -1328,13 +1328,13 @@ mod tests {
     fn a_blob_in_two_local_copies_outlives_a_disk_and_is_copied_again() {
         let mut b = stocked(3, 2);
         b.0.fail(0);
-        assert_eq!(gone(&mut b), Vec::<&str>::new());
+        assert_eq!((gone(&mut b), b.0.disks()), (vec![], 0b110));
         // With one disk left there is nowhere to keep a second copy
         b.0.fail(1);
         b.put("new", "new");
         b.0.replace(0);
         b.0.fail(2);
-        assert_eq!((gone(&mut b), b.read("new")), (vec![], has("new", 10)));
+        assert_eq!((gone(&mut b), b.read("new"), b.0.disks()), (vec![], has("new", 10), 0b001));
     }
 
     #[test]

@@ -2034,6 +2034,9 @@ mod tests {
         let asked = b.replicas[&n(2)].answers.len();
         step(&mut b, append(3, 1, vec![], 3));
         assert_eq!(b.replicas[&n(2)].answers.len(), asked);
+        // What a message compares ends with its last entry, whether the
+        // replica had its first ones or not
+        assert_eq!(step(&mut b, append(2, 1, vec![entry(1, 3), entry(1, 4)], 6)), (4, 4));
     }
 
     #[test]
@@ -2553,6 +2556,9 @@ mod tests {
         // and then the next one is: after the primary, the members in sync
         b.pass(ms(100));
         assert_eq!((b.asked(1), b.asked(2)), (vec![], vec![fetch("a")]));
+        // Each is asked once more
+        b.pass(ms(100));
+        assert_eq!((b.asked(2), b.asked(4)), (vec![fetch("a")], vec![]));
         // A piece is taken from the replica that is asked, and from no other
         // start of its node
         let answers = b.replicas[&n(3)].answers.len();
@@ -2905,8 +2911,10 @@ mod tests {
         // 4.6: and so is a change of a blob that no replica holds, which no
         // fetch brings back
         b.tell(3, none("a", 1));
+        let answers = b.replicas[&n(3)].answers.len();
         b.tell(3, append(5, 1, vec![part(6)], 5));
-        assert_eq!(b.log(3).0, [1, 2, 3, 4, 5]);
+        // It takes nothing, and asks its store for nothing
+        assert_eq!((b.log(3).0, b.replicas[&n(3)].answers.len()), (vec![1, 2, 3, 4, 5], answers));
         b.hears(3, 2, none("a", 1));
         b.tell(3, append(5, 1, vec![part(6)], 5));
         assert_eq!((b.missing(3), b.log(3).0), (vec![blob("a")], vec![1, 2, 3, 4, 5, 6]));
