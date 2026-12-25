@@ -189,11 +189,16 @@ struct Peer {
     filled:  Option<u64>,
     /// Until it acknowledges an entry, the last that it is taken to hold as
     /// this log has it: what was committed when the epoch began, which a
-    /// member in sync holds (I3), or less, if it has said so (4.3).
+    /// member in sync holds (I3), or what it has said since (4.3).
     holds:   u64,
     /// The last entry that it was sent. One that is sent every entry as it
     /// is written holds its bytes, however late it acknowledges.
     sent:    u64,
+    /// The last entry that it was sent again, in one piece with those before
+    /// it. Until it holds that one, no entry is sent it as it is written,
+    /// which could come before those, and what it says of its log brings
+    /// none at once.
+    resent:  u64,
     /// The number under which the store is asked for entries that it lacks,
     /// which are committed, and the entry that they come after, with its
     /// epoch.
@@ -204,6 +209,15 @@ struct Peer {
     resend:  Option<Instant>,
     /// An entry that it has yet to acknowledge, and by when (3.5).
     slow:    Option<(u64, Instant)>,
+}
+
+impl Peer {
+    /// It holds what it was sent again, or will not get it: the entries that
+    /// are sent it one by one, as they are written, come after nothing that
+    /// is on its way in one piece.
+    fn in_step(&self) -> bool {
+        self.acked.max(self.holds) >= self.resent
+    }
 }
 
 #[derive(Default)]
@@ -439,7 +453,8 @@ impl Group {
         self.apply(self.commit, out);
         let slow = (self.end > 0).then_some((self.end, now + self.tuning.slow));
         let (holds, sent, resend) = (self.commit, self.commit, Some(now));
-        let peer = Peer { acked: 0, commit: 0, filled: None, holds, sent, reading: None, tell: None, resend, slow };
+        let (resent, reading, tell) = (0, None, None);
+        let peer = Peer { acked: 0, commit: 0, filled: None, holds, sent, resent, reading, tell, resend, slow };
         let peers = self.config.replicas.keys().filter(|node| **node != self.me.node);
         let mut lead = Lead {
             serving: self.commit == self.end,
@@ -748,19 +763,22 @@ impl Group {
                 self.advance(now, lease, out);
             }
             Body::Position { end, runs } => {
-                let joins = self.joins(end, &runs);
+                let (joins, last) = (self.joins(end, &runs), self.end);
                 let begins = runs.first_key_value().map_or(0, |(seq, _)| *seq);
                 let peer = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&from));
                 let Some(peer) = peer.filter(|_| known) else { return };
                 // It holds less than it was taken to: up to where its log
-                // joins this one, or nothing that this one has (4.4). What
-                // says no less is old, or of entries on their way, which the
-                // clock sends again; unless its log begins after what it was
-                // taken to hold, and it can take nothing that is sent from
-                // there
+                // joins this one, or nothing that this one has (4.4). Or its
+                // log begins after what it was taken to hold, and it can take
+                // nothing that is sent from there
                 let holds = joins.unwrap_or(peer.acked);
-                if holds >= peer.acked && (holds < peer.holds || peer.holds < begins) {
-                    (peer.holds, peer.sent, peer.resend) = (holds, holds, Some(now + self.tuning.resend));
+                // 4.2: or less than it was sent as the entries were written.
+                // One of them did not come, or came before another, and it
+                // took none from there on
+                let lost = holds < peer.sent && peer.in_step();
+                if holds >= peer.acked && (holds < peer.holds || peer.holds < begins || lost) {
+                    (peer.holds, peer.sent, peer.resent) = (holds, holds, last);
+                    peer.resend = Some(now + self.tuning.resend);
                     self.feed(now, lease, from, out);
                 }
             }
@@ -974,7 +992,7 @@ impl Group {
         let lead = self.lead.as_mut().expect("it leads");
         for (node, peer) in &mut lead.peers {
             // One that is brought up to date is sent what it lacks first
-            if peer.sent == prev {
+            if peer.sent == prev && peer.in_step() {
                 let entries = vec![(entry.clone(), bytes.clone())];
                 out.send.push((*node, Body::Append { prev, prev_epoch, entries, commit }));
                 (peer.sent, peer.tell) = (prev + 1, None);
@@ -1178,12 +1196,14 @@ impl Group {
         let late: Vec<NodeId> =
             lead.peers.iter().filter(|(_, peer)| due(peer.tell) || due(peer.resend)).map(|(node, _)| *node).collect();
         for node in late {
+            let (end, again) = (self.end, Some(now + self.tuning.resend));
             let peer = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&node)).expect("a peer");
             if due(peer.resend) {
                 // What it was sent and has not acknowledged may be lost
-                peer.sent = peer.acked.max(peer.holds);
+                (peer.sent, peer.resent, peer.resend) = (peer.acked.max(peer.holds), end, again);
             }
-            (peer.tell, peer.resend) = (None, Some(now + self.tuning.resend));
+            // The commit point by itself does not put that off
+            (peer.tell, peer.resend) = (None, peer.resend.or(again));
             self.feed(now, lease, node, out);
         }
         if let Some(lead) = self.lead.as_mut().filter(|_| now >= lease) {
@@ -1881,6 +1901,13 @@ mod tests {
         assert_eq!(entries.iter().map(|(entry, _)| entry.request.number).collect::<Vec<_>>(), [1, 2]);
         // ... and the other, which is not behind, is not
         assert_eq!(b.sent.len(), 0);
+        // Nor is it sent an entry by itself before it holds those, which
+        // that one could come before
+        b.ask(3, put("a", "z"));
+        assert_eq!(b.take(3), []);
+        b.run();
+        b.flush(2);
+        b.run();
 
         // It is silent from then on, and is sent them again
         b.pass(ms(100));
@@ -1889,6 +1916,79 @@ mod tests {
         b.flush(3);
         b.run();
         assert_eq!((b.group(1).commit(), b.replies.len()), (2, 2));
+    }
+
+    #[test]
+    fn a_replica_that_could_not_take_an_entry_is_sent_at_once_what_it_lacks() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.ask(2, put("a", "y"));
+        let second = b.take(3).pop().expect("the second entry");
+        b.run();
+        // 4.2: the second entry comes without the first, and the replica
+        // says where its log ends. It is sent both in one piece, and not
+        // when the clock has it
+        b.tell(3, second.clone());
+        b.deliver();
+        let again = b.take(3);
+        let [Body::Append { prev: 0, entries, .. }] = &again[..] else { panic!("no entries") };
+        assert_eq!(entries.iter().map(|(entry, _)| entry.request.number).collect::<Vec<_>>(), [1, 2]);
+        // Once: what it says before it holds those brings nothing more,
+        b.tell(3, second);
+        b.deliver();
+        assert_eq!(b.sent.len(), 0);
+        // and no entry is sent it by itself, which could come before them
+        b.ask(3, put("a", "z"));
+        assert_eq!(b.take(3), []);
+        // It is sent that one when it has those
+        again.into_iter().for_each(|body| b.tell(3, body));
+        b.flush(3);
+        b.run();
+        assert_eq!(b.log(3).0, [1, 2, 3]);
+        // ... and the next as it is written
+        (1..=3).for_each(|node| b.flush(node));
+        b.run();
+        b.ask(4, put("a", "w"));
+        assert_eq!(b.appends(3).len(), 1);
+    }
+
+    #[test]
+    fn what_a_replica_has_said_that_it_holds_the_clock_does_not_send_it() {
+        let mut b = Bench::new();
+        (1..=3).for_each(|number| b.ask(number, put("a", "x")));
+        // The third replica has made the first entry durable, which the
+        // primary does not hear, and gets the third without the second
+        let mut apart = b.take(3);
+        b.tell(3, apart.remove(0));
+        b.flush(3);
+        b.sent.clear();
+        b.tell(3, apart.pop().expect("the third entry"));
+        b.deliver();
+        // What it is sent at once does not come either
+        b.sent.clear();
+        b.pass(ms(100));
+        let Some(Body::Append { prev: 1, entries, .. }) = b.take(3).pop() else { panic!("no entries") };
+        assert_eq!(entries.iter().map(|(entry, _)| entry.request.number).collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    fn the_commit_point_by_itself_does_not_put_off_what_a_silent_replica_is_sent_again() {
+        let mut b = Bench::new();
+        b.written(1);
+        b.ask(2, put("a", "y"));
+        // The third replica does not get the second entry
+        b.take(3);
+        b.run();
+        b.pass(ms(50));
+        (1..=3).for_each(|node| b.flush(node));
+        b.run();
+        let silent = b.now + ms(100);
+        assert_eq!((b.group(1).commit(), b.group(1).deadline()), (1, Some(b.now + ms(10))));
+        b.pass(ms(10));
+        b.sent.clear();
+        assert_eq!(b.group(1).deadline(), Some(silent));
+        b.pass(ms(90));
+        assert_eq!(b.take(3).len(), 1);
     }
 
     #[test]
@@ -2799,12 +2899,13 @@ mod tests {
         b.sent.clear();
         // A second entry, which the third replica does not get
         b.ask(2, put("a", "y"));
-        b.deliver();
-        b.sent.clear();
+        b.pass(ms(100));
+        b.take(3);
+        b.run();
 
         // 3.5: the second replica makes both durable in time. The third does
         // so with the first, and has as long again for the next
-        b.pass(ms(399));
+        b.pass(ms(299));
         b.flush(2);
         b.flush(3);
         b.run();
