@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcachefs_cluster_core::ids::{Epoch, GroupId, Incarnation, NodeId, PoolId, Uuid};
-use bcachefs_cluster_core::map::{About, Apart, Applied, Change, Kind, Map, Policy, Refused, Role, Settings, StoreState};
+use bcachefs_cluster_core::map::{
+    About, Apart, Applied, Change, Group, Kind, Map, Policy, Refused, Role, Settings, StoreState,
+};
 use bcachefs_cluster_core::object::HashKey;
 use bcachefs_cluster_core::rand::Rng;
 use bcachefs_cluster_core::{record, wire};
@@ -87,6 +89,7 @@ impl Checker {
                 before.groups().get(id).is_some_and(|g| g.replicas.contains_key(node) || g.target.contains_key(node))
             }
             Change::CreatePool { .. } => !before.groups().contains_key(id),
+            Change::SetPolicy { pool, .. } => id.pool == *pool,
             Change::Shrink { group, .. }
             | Change::Promote { group, .. }
             | Change::Release { group, .. }
@@ -97,7 +100,11 @@ impl Checker {
             | Change::Target { group, .. } => id == group,
             _ => false,
         };
-        let pool_may = |id: &PoolId| matches!(change, Change::CreatePool { .. }) && !before.pools().contains_key(id);
+        let pool_may = |id: &PoolId| match change {
+            Change::CreatePool { .. } => !before.pools().contains_key(id),
+            Change::SetPolicy { pool, .. } => id == pool,
+            _ => false,
+        };
         let (nodes, groups) = (changed(before.nodes(), after.nodes()), changed(before.groups(), after.groups()));
         ensure!(nodes.iter().all(node_may), "the change also changed nodes: {nodes:?}");
         ensure!(groups.iter().all(group_may), "the change also changed groups: {groups:?}");
@@ -121,6 +128,17 @@ impl Checker {
             if let Some(p) = now.primary().filter(|p| was.primary() != Some(*p)) {
                 ensure!(was.is_in_sync(p), "I7: {id:?} goes to {p:?}, which was not in sync");
             }
+        }
+
+        let live = |map: &Map, g: &Group| g.in_sync().filter(|n| map.nodes()[n].up).count();
+        for (id, now) in after.groups() {
+            let (min, left) = (after.pools()[&id.pool].policy.min, live(after, now));
+            let was = before.groups().get(id).filter(|_| before.pools()[&id.pool].policy.min >= min);
+            let kept = left >= min as usize || was.is_some_and(|was| live(before, was) <= left);
+            ensure!(
+                kept || matches!(change, Change::Down { .. }),
+                "I16: {id:?} is left {left} members in sync and up, of a minimum of {min}"
+            );
         }
 
         match change {
@@ -183,6 +201,14 @@ impl Checker {
                     let held = now.replicas.get(node).map(|r| r.copies) == was.replicas.get(node).map(|r| disks(r.copies));
                     let aimed = now.target.get(node).copied() == was.target.get(node).map(|copies| disks(*copies));
                     ensure!(held && aimed, "5: {id:?} does not keep the copies that {node:?} has disks for");
+                }
+            }
+            Change::SetPolicy { pool, policy } => {
+                let was = before.pools()[pool].policy;
+                ensure!(after.pools()[pool].policy == *policy, "the pool keeps another policy than it was given");
+                for (id, now) in after.groups().iter().filter(|(id, _)| id.pool == *pool) {
+                    let moved = if was.min == policy.min { *now == before.groups()[id] } else { now.epoch == e };
+                    ensure!(moved, "3.5: {id:?} is at {:?}, and the minimum went from {} to {}", now.epoch, was.min, policy.min);
                 }
             }
             Change::Remove { node } => {
@@ -349,7 +375,14 @@ impl Gen {
                 Change::Register { node, incarnation, nonce, primaries: self.primaries(map) }
             }
             16..26 => Change::Down { node: self.node(map), primaries: self.primaries(map) },
-            26..40 => Change::Up { node: self.node(map) },
+            26..38 => Change::Up { node: self.node(map) },
+            38..40 => {
+                let pools: Vec<PoolId> = map.pools().keys().copied().collect();
+                let pool = self.pick(&pools).filter(|_| !self.rng.chance(1, 12)).unwrap_or(PoolId(self.rng.below(5) as u32));
+                let copies = self.rng.range(1, 3) as u8;
+                let apart = [Apart::Disk, Apart::Host, Apart::Rack][self.rng.below(3) as usize];
+                Change::SetPolicy { pool, policy: Policy { copies, min: self.rng.range(0, copies as u64 + 1) as u8, apart } }
+            }
             40..45 => {
                 let state = [StoreState::In, StoreState::Draining, StoreState::Out][self.rng.below(3) as usize];
                 Change::State { node: self.node(map), state }
@@ -483,7 +516,7 @@ mod tests {
     fn every_change_is_applied_and_refused() {
         let mut sum = Outcome::default();
         (0..20).for_each(|seed| sum += run(seed));
-        assert_eq!(sum.changes.len(), 17, "{sum:?}");
+        assert_eq!(sum.changes.len(), 18, "{sum:?}");
         for (kind, (applied, refused)) in &sum.changes {
             let both = *applied > 0 && (*refused > 0 || kind == "NewLineage");
             assert!(both, "{kind}: {applied} applied, {refused} refused");

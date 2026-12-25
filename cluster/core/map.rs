@@ -139,7 +139,8 @@ pub enum Apart {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policy {
     pub copies: u8,
-    /// A group with fewer copies in sync commits nothing (protocol.md, 3.5).
+    /// A group commits with no fewer members in sync, each a store, and the
+    /// map leaves it no fewer (protocol.md, 3.5).
     pub min:    u8,
     pub apart:  Apart,
 }
@@ -270,6 +271,10 @@ pub enum Change {
     /// keeps, and the primary. All are in sync: there is nothing to fill.
     /// Whoever proposes the pool draws its key.
     CreatePool { name: String, key: HashKey, policy: Policy, groups: Vec<(BTreeMap<NodeId, u8>, NodeId)> },
+    /// What a pool keeps from here on: placement takes its groups there (5).
+    /// With another minimum each of them begins a new epoch, since a primary
+    /// goes by the minimum of the epoch that it leads (3.5).
+    SetPolicy { pool: PoolId, policy: Policy },
 
     // A change to a group names the epoch of the group that it was computed
     // against, and is refused if the group has changed since (2.2), also by
@@ -342,7 +347,7 @@ refused! {
     NoCopy        = 18, "a replica keeps a copy";
     NotInSync     = 19, "the node is not in sync";
     Primary       = 20, "the node is the group's primary";
-    BelowMinimum  = 21, "the group would have fewer members in sync and up than its pool's minimum";
+    BelowMinimum  = 21, "a group would have fewer members in sync and up than its pool's minimum";
     NotLearner    = 22, "the node is not a learner of the group";
     LearnerDown   = 23, "the learner is down";
     NoPrimary     = 24, "the group has no primary";
@@ -355,6 +360,7 @@ refused! {
     Leaders       = 31, "the request has a change that only the leader makes";
     Votes         = 32, "the node has a vote: the leader takes it once the node is out, or drained";
     MemberDown    = 33, "the member is down";
+    NoPool        = 34, "there is no such pool";
 }
 
 pub struct Applied {
@@ -670,6 +676,9 @@ impl Map {
                     if replicas.iter().any(|(n, copies)| *copies > self.nodes[n].about.max_copies.max(1)) {
                         return Err(Refused::TooManyCopies);
                     }
+                    if replicas.len() < policy.min as usize {
+                        return Err(Refused::BelowMinimum);
+                    }
                 }
 
                 let pool = PoolId(self.next_pool);
@@ -692,6 +701,30 @@ impl Map {
                     self.groups.insert(id, group);
                     touched.groups.insert(id);
                 }
+            }
+
+            Change::SetPolicy { pool, policy } => {
+                let p = self.pools.get_mut(pool).ok_or(Refused::NoPool)?;
+                if policy.min == 0 || policy.min > policy.copies {
+                    return Err(Refused::PoolMin);
+                }
+                if p.policy == *policy {
+                    return Err(Refused::Done);
+                }
+                let groups = GroupId { pool: *pool, index: 0 }..=GroupId { pool: *pool, index: u32::MAX };
+                let live = |g: &Group| g.in_sync().filter(|n| self.nodes[n].up).count();
+                let short = |(_, g): (&GroupId, &Group)| live(g) < policy.min as usize;
+                if policy.min > p.policy.min && self.groups.range(groups.clone()).any(short) {
+                    return Err(Refused::BelowMinimum);
+                }
+                if p.policy.min != policy.min {
+                    for (id, g) in self.groups.range_mut(groups) {
+                        g.epoch = now;
+                        touched.groups.insert(*id);
+                    }
+                }
+                p.policy = *policy;
+                touched.pools.insert(*pool);
             }
 
             Change::Shrink { group, epoch, node } => {
@@ -897,7 +930,8 @@ impl Map {
             }
             ensure!(!g.target.is_empty(), "{id:?} has no target");
 
-            ensure!(g.in_sync().next().is_some(), "{id:?} has nobody in sync");
+            let in_sync = g.in_sync().count();
+            ensure!(in_sync >= pool.policy.min as usize, "{id:?} has {in_sync} in sync, of a minimum of {}", pool.policy.min);
             if let Some(p) = g.primary() {
                 ensure!(g.is_in_sync(p), "{id:?}: its primary {p:?} is not in sync");
                 let current = self.nodes.get(&p).is_some_and(|n| n.incarnation == g.named.incarnation);
@@ -1006,6 +1040,7 @@ wire_sum!(Change {
     Describe      = 6 { node, about },
     Remove        = 7 { node },
     CreatePool    = 10 { name, key, policy, groups },
+    SetPolicy     = 11 { pool, policy },
     Shrink        = 20 { group, epoch, node },
     Promote       = 21 { group, epoch, node },
     Release       = 22 { group, epoch },
@@ -1495,6 +1530,7 @@ mod tests {
         assert_eq!(b.one(pool("data", 1, vec![])), Err(Refused::PoolGroups));
         assert_eq!(b.one(pool("data", 3, two.clone())), Err(Refused::PoolMin));
         assert_eq!(b.one(pool("data", 0, two.clone())), Err(Refused::PoolMin));
+        assert_eq!(b.one(pool("data", 2, vec![([(n(1), 2)].into(), n(1))])), Err(Refused::BelowMinimum));
         assert_eq!(b.one(pool("data", 1, vec![(both.clone(), n(3))])), Err(Refused::NewPrimary));
         assert_eq!(b.one(pool("data", 1, vec![([(n(1), 0)].into(), n(1))])), Err(Refused::NoCopy));
         let witness = vec![([(n(1), 1), (n(3), 1)].into(), n(1))];
@@ -1521,6 +1557,76 @@ mod tests {
         assert_eq!(b.one(pool("data", 1, two.clone())), Err(Refused::PoolName));
         assert_eq!(b.one(pool("more", 2, two)), Ok(()));
         assert_eq!(b.map.groups().len(), 4);
+    }
+
+    fn policy(copies: u8, min: u8, apart: Apart) -> Change {
+        Change::SetPolicy { pool: PoolId(1), policy: Policy { copies, min, apart } }
+    }
+
+    #[test]
+    fn a_pool_is_given_a_policy_that_it_can_keep() {
+        let mut b = Bench::new(3);
+        b.pool(3, &[(&[(1, 1), (2, 1), (3, 1)], 1), (&[(1, 1), (2, 1), (3, 1)], 2)]);
+
+        let other = Change::SetPolicy { pool: PoolId(2), policy: Policy { copies: 1, min: 1, apart: Apart::Host } };
+        assert_eq!(b.one(other), Err(Refused::NoPool));
+        assert_eq!(b.one(policy(3, 0, Apart::Host)), Err(Refused::PoolMin));
+        assert_eq!(b.one(policy(2, 3, Apart::Host)), Err(Refused::PoolMin));
+        assert_eq!(b.one(policy(3, 1, Apart::Host)), Err(Refused::Done));
+
+        // What the pool keeps is placement's to bring about
+        let before = b.map.groups().clone();
+        assert_eq!(b.one(policy(2, 1, Apart::Host)), Ok(()));
+        assert_eq!(b.one(policy(2, 1, Apart::Rack)), Ok(()));
+        let kept = Policy { copies: 2, min: 1, apart: Apart::Rack };
+        assert_eq!((b.map.pools()[&PoolId(1)].policy, b.map.groups()), (kept, &before));
+    }
+
+    #[test]
+    fn a_group_begins_a_new_epoch_when_its_pool_has_another_minimum() {
+        let mut b = Bench::new(3);
+        b.pool(3, &[(&[(1, 1), (2, 1), (3, 1)], 1), (&[(1, 1), (2, 1), (3, 1)], 2)]);
+        let one = Policy { copies: 1, min: 1, apart: Apart::Host };
+        let groups = vec![([(n(1), 1)].into(), n(1))];
+        b.one(Change::CreatePool { name: "other".into(), key: KEY, policy: one, groups }).unwrap();
+        let other = GroupId { pool: PoolId(2), index: 0 };
+        let (was, others) = (b.at(0), b.map.groups()[&other].epoch);
+
+        // 3.5: what a primary asked for by the minimum before lapses
+        let shrink = Change::Shrink { group: g(0), epoch: was, node: n(3) };
+        assert_eq!(b.apply(&[policy(3, 3, Apart::Host), shrink]), [Ok(()), Err(Refused::Stale)]);
+        let made = b.map.epoch();
+        assert_eq!((b.at(0), b.at(1), b.map.groups()[&other].epoch), (made, made, others));
+        b.one(policy(3, 2, Apart::Host)).unwrap();
+        assert_eq!((b.at(0), b.at(1)), (b.map.epoch(), b.map.epoch()));
+    }
+
+    #[test]
+    fn a_minimum_is_raised_only_where_every_group_commits_with_it() {
+        let mut b = Bench::new(3);
+        b.pool(3, &[(&[(1, 1), (2, 1), (3, 1)], 1), (&[(1, 1), (2, 1), (3, 1)], 1)]);
+
+        // A learner is none to commit with,
+        b.one(Change::Shrink { group: g(1), epoch: b.at(1), node: n(3) }).unwrap();
+        assert_eq!(b.one(policy(3, 3, Apart::Host)), Err(Refused::BelowMinimum));
+        assert_eq!(b.one(policy(3, 2, Apart::Host)), Ok(()));
+        assert_eq!(b.one(policy(3, 1, Apart::Host)), Ok(()));
+        // and neither is a member that is down
+        b.down(2);
+        assert_eq!(b.one(policy(3, 2, Apart::Host)), Err(Refused::BelowMinimum));
+
+        // A pool that waits for a member is given what leaves its minimum
+        // alone, or lowers it
+        b.one(Change::Up { node: n(2) }).unwrap();
+        assert_eq!(b.one(policy(3, 2, Apart::Host)), Ok(()));
+        b.down(2);
+        assert_eq!(b.one(policy(3, 2, Apart::Rack)), Ok(()));
+        assert_eq!(b.one(policy(3, 1, Apart::Rack)), Ok(()));
+
+        // A group has its pool's minimum in sync, in a map that is one
+        let mut short = b.map.clone();
+        short.pools.get_mut(&PoolId(1)).unwrap().policy.min = 3;
+        assert!(short.check().is_err());
     }
 
     #[test]

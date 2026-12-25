@@ -1854,6 +1854,20 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_that_keeps_another_policy_is_placed_again() {
+        let mut b = Bench::new(3);
+        stacked(&mut b, &[1]);
+        let group = |b: &Bench| b.led().groups()[&g(0)].clone();
+        assert_eq!(b.ask(1, vec![promote(&b, 0, 2)]), [Ok(())]);
+        assert!(group(&b).placed());
+
+        let policy = Policy { copies: 3, min: 1, apart: Apart::Host };
+        assert_eq!(b.ask(2, vec![Change::SetPolicy { pool: g(0).pool, policy }]), [Ok(())]);
+        assert_eq!(group(&b).target, stores(&[(1, 1), (2, 1), (3, 1)]));
+        assert_eq!(learners(&group(&b)), [3]);
+    }
+
+    #[test]
     fn a_store_fills_a_few_groups_at_a_time() {
         let mut b = Bench::new(2);
         stacked(&mut b, &[1, 1, 1, 1]);

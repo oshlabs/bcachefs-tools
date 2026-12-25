@@ -169,7 +169,10 @@ pub fn targets(map: &Map) -> BTreeMap<GroupId, Target> {
 /// Whether @change is to what targets() goes by.
 pub fn touches(change: &Change) -> bool {
     use Change::*;
-    matches!(change, Up { .. } | State { .. } | Describe { .. } | Remove { .. } | CreatePool { .. } | Target { .. })
+    matches!(
+        change,
+        Up { .. } | State { .. } | Describe { .. } | Remove { .. } | CreatePool { .. } | SetPolicy { .. } | Target { .. }
+    )
 }
 
 /// The leader's next step for @group towards its target (protocol.md, 5):
@@ -392,6 +395,15 @@ mod tests {
         // A fourth copy would go to the rack that has one, and its store
         let stores = [("a", 1, 3), ("b", 1, 1), ("b", 1, 1), ("b", 1, 1)];
         assert_eq!((moved(&stores, 4, 3, Apart::Rack), moved(&stores, 4, 4, Apart::Rack)), (1, 0));
+    }
+
+    #[test]
+    fn a_pool_is_placed_again_when_it_keeps_another_policy() {
+        let mut b = Bench::new(&[("", 1, 1); 3]);
+        let pool = b.pool(2, Apart::Host, 4);
+        b.change(Change::SetPolicy { pool, policy: Policy { copies: 3, min: 1, apart: Apart::Host } });
+        assert_eq!(b.place(), 4);
+        assert!(b.groups(pool).all(|t| t.len() == 3));
     }
 
     #[test]
