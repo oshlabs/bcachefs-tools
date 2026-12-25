@@ -129,7 +129,8 @@ pub struct Tuning {
     /// committed. A write beyond them waits for room,
     pub window: usize,
     pub bytes:  usize,
-    /// and beyond so many that wait, it is told to come again.
+    /// and beyond so many that wait, it is told to come again. So is a read
+    /// beyond as many that the store has yet to answer.
     pub queue:  usize,
     /// How many entries at a time a replica is sent that lacks what is
     /// committed (4.3),
@@ -1369,6 +1370,14 @@ impl Group {
     /// 3.4: the store is asked at once. It has been asked to apply whatever
     /// is committed, so what it reads has every entry that was answered.
     fn read(&mut self, id: RequestId, object: ObjectId, request: store::Request, out: &mut Out) {
+        let lead = self.lead.as_ref().expect("it leads");
+        // One that comes again while the store has it has that one's answer
+        if lead.reads.values().any(|(read, _)| *read == id) {
+            return;
+        }
+        if lead.reads.len() >= self.tuning.queue {
+            return out.reply.push((id, Err(Error::Busy)));
+        }
         let asked = self.ask(request, out);
         self.lead.as_mut().expect("it leads").reads.insert(asked, (id, object));
     }
@@ -3532,6 +3541,28 @@ mod tests {
         // An answer that nobody waits for is nobody's
         b.at(1, |group, now, lease, out| group.answer(now, lease, 99, Answer::Done, out));
         assert_eq!(b.replies.len(), 4);
+    }
+
+    #[test]
+    fn reads_beyond_those_that_the_store_may_have_are_told_to_come_again() {
+        let mut b = Bench::new();
+        b.committed(1);
+        b.replies.clear();
+        let read = || Op::Read { name: bytes("a"), at: 0, len: 9 };
+        let blob = || Ok(Done::Read { blob: Some((bytes("x"), 1, Version { epoch: Epoch(1), seq: 1 })) });
+
+        // Two at the store, and one that is told
+        (2..=4).for_each(|number| b.ask(number, read()));
+        assert_eq!(b.replies, [(rid(4), Err(Error::Busy))]);
+        // One that comes again while the store has it is answered once,
+        b.ask(2, read());
+        b.hand(1);
+        assert_eq!(b.replies[1..], [(rid(2), blob()), (rid(3), blob())]);
+        // also where there is room for it
+        b.ask(4, read());
+        b.ask(4, read());
+        b.hand(1);
+        assert_eq!(b.replies[3..], [(rid(4), blob())]);
     }
 
     #[test]
