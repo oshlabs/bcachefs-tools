@@ -22,7 +22,10 @@ use crate::Records;
 #[derive(Default)]
 pub struct Checker {
     /// The highest number that a node has had.
-    top: u32,
+    top:    u32,
+    /// Changes that a primary may ask for, each of which the map would have
+    /// taken at the epoch of its group that it names.
+    wishes: Vec<Change>,
 }
 
 /// Equal, but for the epoch.
@@ -36,7 +39,20 @@ fn changed<K: Ord + Copy, V: PartialEq>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) 
     a.keys().chain(b.keys()).filter(|k| a.get(k) != b.get(k)).copied().collect()
 }
 
+/// Whether @map takes @change as it is.
+fn takes(map: &Map, change: &Change) -> bool {
+    map.clone().apply(Epoch(map.epoch().0 + 1), core::slice::from_ref(change)).results == [Ok(())]
+}
+
 impl Checker {
+    /// What the primary of a group may ask for, to be held against the maps
+    /// that follow if this one takes it.
+    pub fn wish(&mut self, map: &Map, change: Change) {
+        if self.wishes.len() < 2 && takes(map, &change) {
+            self.wishes.push(change);
+        }
+    }
+
     pub fn change(
         &mut self,
         before: &Map,
@@ -139,6 +155,19 @@ impl Checker {
                 kept || matches!(change, Change::Down { .. }),
                 "I16: {id:?} is left {left} members in sync and up, of a minimum of {min}"
             );
+        }
+        // I17: what a primary asks for stands on its group, on nodes that
+        // are up and on the minimum, and its group is at a new epoch when
+        // one of them is no more as the primary knew it
+        let at = |wish: &Change| match wish {
+            Change::Shrink { group, epoch, .. } | Change::Promote { group, epoch, .. } | Change::Release { group, epoch } => {
+                after.groups()[group].epoch == *epoch
+            }
+            _ => false,
+        };
+        self.wishes.retain(at);
+        for wish in &self.wishes {
+            ensure!(takes(after, wish), "I17: the map took {wish:?}, and at the same epoch of the group it does not");
         }
 
         match change {
@@ -347,6 +376,17 @@ impl Gen {
         }
     }
 
+    /// What the primary of a group may ask for.
+    fn wish(&mut self, map: &Map) -> Change {
+        let group = self.group(map);
+        let epoch = map.groups().get(&group).map_or(Epoch(0), |g| g.epoch);
+        match self.rng.below(3) {
+            0 => Change::Shrink { group, epoch, node: self.member(map, group, Some(Role::InSync)) },
+            1 => Change::Promote { group, epoch, node: self.member(map, group, Some(Role::Learner)) },
+            _ => Change::Release { group, epoch },
+        }
+    }
+
     pub(crate) fn change(&mut self, map: &Map) -> Change {
         let group = self.group(map);
         let epoch = self.epoch(map, group);
@@ -467,6 +507,7 @@ pub fn run(seed: u64) -> Outcome {
             epoch = Epoch(epoch.0 + 1);
         }
 
+        checker.wish(&map, generator.wish(&map));
         let mut before = map.clone();
         let Applied { results, ops, groups } = map.apply_seen(epoch, &changes, |after, change, result| {
             if trace {

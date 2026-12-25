@@ -189,8 +189,10 @@ pub struct Checker {
     /// epoch its map was last seen at.
     read:      BTreeMap<NodeId, (u64, usize)>,
     seen:      BTreeMap<NodeId, Epoch>,
-    /// What was asked through a node and is not answered, by the request.
+    /// What was asked through a node and is not answered, by the request,
+    /// and which of that a store asked for its groups.
     pub asked: BTreeMap<(NodeId, u64), Vec<Change>>,
+    wished:    BTreeSet<(NodeId, u64)>,
     out:       Outcome,
     trace:     bool,
 }
@@ -209,6 +211,7 @@ impl Checker {
             read:    BTreeMap::new(),
             seen:    BTreeMap::new(),
             asked:   BTreeMap::new(),
+            wished:  BTreeSet::new(),
             out:     Outcome::default(),
             trace:   std::env::var_os("SIM_TRACE").is_some(),
         }
@@ -341,6 +344,13 @@ impl Checker {
                 let Some(asked) = self.asked.remove(&(id, *request)) else {
                     panic!("{id:?} has an answer to {request}, which it did not ask or has the answer to");
                 };
+                // I17: what a store asks for its groups stands on what
+                // gives a group a new epoch when it is no more
+                let made = |result: &Result<(), Refused>| matches!(result, Ok(()) | Err(Refused::Stale));
+                assert!(
+                    !self.wished.remove(&(id, *request)) || results.iter().all(made),
+                    "I17: {id:?} asked for {asked:?} and was told {results:?}"
+                );
                 self.answer(id, &asked, *epoch, results);
             }
         }
@@ -547,7 +557,9 @@ impl Shells {
             };
             let (born, changes) = (n.born, map.groups().iter().filter_map(wish).collect::<Vec<Change>>());
             if !changes.is_empty() {
-                self.busy.insert(id, (born, ask_for(w, check, id, changes)));
+                let request = ask_for(w, check, id, changes);
+                check.wished.insert((id, request));
+                self.busy.insert(id, (born, request));
             }
         }
     }

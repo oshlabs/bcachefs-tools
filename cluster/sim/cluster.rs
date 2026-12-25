@@ -52,7 +52,7 @@ use bcachefs_cluster_core::client::{self, Client};
 use bcachefs_cluster_core::group::{Group, Tuning};
 use bcachefs_cluster_core::ids::{Epoch, GroupId, NodeId, PoolId, Uuid};
 use bcachefs_cluster_core::io::Io;
-use bcachefs_cluster_core::map::{self, About, Apart, Change, Kind, Map, Policy, Role, Settings, StoreState};
+use bcachefs_cluster_core::map::{self, About, Apart, Change, Kind, Map, Policy, Refused, Role, Settings, StoreState};
 use bcachefs_cluster_core::model::Model;
 use bcachefs_cluster_core::msg::Message;
 use bcachefs_cluster_core::node::{self, Node};
@@ -241,7 +241,17 @@ impl Host {
                 self.io.send.push((*at, message));
             }
         }
-        self.node.events();
+        // I17: what a primary asks for its group, or a store of its copies,
+        // stands on what gives the group a new epoch when it is no more
+        for event in self.node.events() {
+            let authority::Event::Applied { changes, results, .. } = event else { continue };
+            for (change, result) in changes.iter().zip(&results) {
+                use Change::*;
+                let asked = matches!(change, Shrink { .. } | Promote { .. } | Release { .. } | SetCopies { .. });
+                let made = matches!(result, Ok(()) | Err(Refused::Stale));
+                assert!(!asked || made, "I17: {change:?} was refused: {result:?}");
+            }
+        }
     }
 
     /// The node hears what the store has to tell.
