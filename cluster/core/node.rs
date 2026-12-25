@@ -425,6 +425,11 @@ impl Node {
         }
     }
 
+    /// The node is about to stop (Authority::resign()).
+    pub fn resign(&mut self, now: Instant, io: &mut Io) -> bool {
+        self.authority.resign(now, io)
+    }
+
     /// Changes for the authority's leader to propose. The answer is one of
     /// events().
     pub fn request(&mut self, now: Instant, changes: Vec<Change>, io: &mut Io) -> u64 {
@@ -1216,6 +1221,17 @@ mod tests {
         assert_eq!(led(&b), [2, 1]);
         b.ask(2, 1, put(&name(0), "x"));
         assert_eq!(b.told(), [(2, reply(1, b.written(0, 1)))]);
+    }
+
+    #[test]
+    fn a_node_that_is_about_to_stop_has_another_lead_the_authority() {
+        let mut b = Bench::new(3);
+        let leads = |b: &Bench, key: u32| b.node(key).authority().raft().is_leader();
+        assert!(leads(&b, 1));
+        let host = b.hosts.get_mut(&1).unwrap();
+        assert!(host.node.as_mut().unwrap().resign(b.now, &mut host.io));
+        b.pump();
+        assert!(!leads(&b, 1) && (leads(&b, 2) || leads(&b, 3)));
     }
 
     #[test]

@@ -199,6 +199,9 @@ struct Lead {
     held:    Index,
     /// The entry before the next took the voters a step.
     stepped: bool,
+    /// A voter was asked to lead in this node's place, for the step that
+    /// takes its own vote. This node leads still, and takes the step.
+    handed:  bool,
 }
 
 /// A change that stands on what the leader knows of the leases (L4, P2):
@@ -496,6 +499,15 @@ impl Authority {
         self.holds_lease(now) && self.map.groups().get(&group).is_some_and(named)
     }
 
+    /// The node is about to stop. If it leads, a voter that holds the log
+    /// is asked to lead in its place, so that the others need not learn of
+    /// the stop by an election timeout. True when one was asked: this node
+    /// leads no more when that one does, or leads on after an election
+    /// timeout.
+    pub fn resign(&mut self, now: Instant, io: &mut Io) -> bool {
+        self.raft.hand_over(now, io)
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         if self.fault.is_some() {
             return None;
@@ -756,7 +768,8 @@ impl Authority {
     /// answers back.
     fn propose(&mut self, now: Instant, io: &mut Io) {
         let Some(lead) = &mut self.lead else { return };
-        if !lead.dirty || lead.flight.is_some() || self.raft.snap().index < lead.from {
+        let waits = lead.flight.is_some() || self.raft.snap().index < lead.from || self.raft.hands_over();
+        if !lead.dirty || waits {
             return;
         }
         lead.dirty = false;
@@ -776,7 +789,16 @@ impl Authority {
             let follows = |n: NodeId| n == me || self.raft.peer(n).is_some_and(follows);
             let goal = voters::wanted(&self.map, self.raft.voters(), me);
             let next = voters::step(self.raft.voters(), &goal, me, follows);
-            voters = next.and_then(|next| self.raft.propose_voters(now, next, io, &mut out));
+            // 2.5: the step that takes this node's own vote is for another
+            // to take, who then leads without an election to wait for
+            if next.as_ref().is_some_and(|next| !next.contains(&me)) && !lead.handed {
+                lead.handed = self.raft.hand_over(now, io);
+                if lead.handed {
+                    return;
+                }
+            } else if let Some(next) = next {
+                voters = self.raft.propose_voters(now, next, io, &mut out);
+            }
         }
         lead.stepped = voters.is_some();
         lead.flight = match voters {
@@ -1185,6 +1207,13 @@ mod tests {
             let id = m.a.as_mut().unwrap().request(self.now, changes, &mut m.io);
             self.pump();
             id
+        }
+
+        fn resign(&mut self, id: u32) -> bool {
+            let m = self.nodes.get_mut(&n(id)).unwrap();
+            let asked = m.a.as_mut().unwrap().resign(self.now, &mut m.io);
+            self.pump();
+            asked
         }
 
         fn answer(&self, via: u32, id: u64) -> Option<Results> {
@@ -2119,6 +2148,82 @@ mod tests {
             b.run(50);
         }
         assert_eq!(b.voters(), [1, 2, 4]);
+    }
+
+    #[test]
+    fn a_leader_that_is_to_give_up_its_vote_has_another_lead_first() {
+        let mut b = Bench::new(4);
+        assert_eq!((b.leader(), b.voters()), (1, vec![1, 2, 3]));
+        let term = b.a(1).raft.term();
+        b.request(1, vec![Change::State { node: n(1), state: StoreState::Draining }]);
+        // Node 4 gets the vote of node 1, and at no moment does nobody lead
+        for _ in 0..40 {
+            b.run(50);
+            b.leader();
+        }
+        let leader = b.leader();
+        assert_ne!(leader, 1);
+        assert_eq!((b.a(leader).raft.term(), b.voters()), (Term(term.0 + 1), vec![2, 3, 4]));
+    }
+
+    #[test]
+    fn a_leader_gives_up_its_vote_when_the_voter_that_it_asked_does_not_lead() {
+        let mut b = Bench::new(4);
+        b.park = Some(|_, _, m| matches!(m, msg::Message::Raft(raft::Message::Stand { .. })));
+        b.request(1, vec![Change::State { node: n(1), state: StoreState::Draining }]);
+        b.run(900);
+        assert_eq!((b.parked.len(), b.leader(), b.voters()), (1, 1, vec![1, 2, 3, 4]));
+
+        // It asks once: an election timeout later it takes the step itself
+        b.run(4000);
+        assert_eq!((b.parked.len(), b.voters()), (1, vec![2, 3, 4]));
+        assert_ne!(b.leader(), 1);
+    }
+
+    #[test]
+    fn a_leader_that_is_about_to_stop_has_another_lead_in_its_place() {
+        let mut b = Bench::new(3);
+        let (now, term) = (b.now, b.a(1).raft.term());
+        assert!(!b.resign(2), "node 2 does not lead");
+        assert!(b.resign(1));
+        // With no election to wait for
+        let heir = b.leader();
+        assert_ne!(heir, 1);
+        assert_eq!((b.now, b.a(heir).raft.term()), (now, Term(term.0 + 1)));
+        b.crash(1);
+        assert_eq!(b.ask(heir, vec![Change::Describe { node: n(2), about: about("renamed") }]), [Ok(())]);
+    }
+
+    #[test]
+    fn a_leader_proposes_nothing_while_it_hands_the_lead_over() {
+        let mut b = Bench::new(3);
+        b.park = Some(|_, _, m| matches!(m, msg::Message::Raft(raft::Message::Stand { .. })));
+        assert!(b.resign(1));
+        let id = b.request(1, vec![Change::Describe { node: n(2), about: about("renamed") }]);
+        b.run(900);
+        assert_eq!((b.answer(1, id), b.leader()), (None, 1));
+        // The voter that it asked has not heard of it, and it leads on
+        b.run(200);
+        assert_eq!(b.answer(1, id), Some(vec![Ok(())]));
+    }
+
+    #[test]
+    fn what_others_ask_waits_while_the_lead_is_handed_over() {
+        let mut b = Bench::new(4);
+        // An entry is on its way at every moment, and more is asked than goes into one
+        b.park = Some(|from, _, m| from == n(1) && matches!(m, msg::Message::Raft(raft::Message::Append { .. })));
+        let drain = Change::State { node: n(1), state: StoreState::Draining };
+        b.inject(2, 1, Message::Propose { id: 0, changes: vec![drain] });
+        for round in 0..40 {
+            for id in 0..300 {
+                let changes = vec![Change::Remove { node: n(9) }];
+                b.inject(2, 1, Message::Propose { id: 1 + round * 300 + id, changes });
+            }
+            b.pass();
+            b.run(50);
+        }
+        assert_ne!(b.leader(), 1);
+        assert_eq!(b.voters(), [2, 3, 4]);
     }
 
     #[test]

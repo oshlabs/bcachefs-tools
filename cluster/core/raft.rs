@@ -24,6 +24,10 @@
 //! - A node whose log holds a change of the voters that has not committed
 //!   stands for election, voter or not: it may be the only node that holds
 //!   the change (may_stand()).
+//! - A leader hands the lead to a voter that holds its log (hand_over()).
+//!   That voter stands at once, and says that it was asked to: those who
+//!   hear the leader vote all the same. So a leader that is to give up its
+//!   vote, or to stop, leaves nobody waiting for an election timeout.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
@@ -63,7 +67,9 @@ pub enum Message {
     PreVote { term: Term, last: Index, last_term: Term },
     /// @term is the one asked about if granted, and the replier's if not.
     PreVoteReply { term: Term, granted: bool },
-    Vote { term: Term, last: Index, last_term: Term },
+    /// @asked: the leader of the term before asked for it (Stand), and a node
+    /// that hears that leader votes all the same.
+    Vote { term: Term, last: Index, last_term: Term, asked: bool },
     VoteReply { term: Term, granted: bool },
     Append { term: Term, prev: Index, prev_term: Term, entries: Vec<Entry>, commit: Index, round: u64 },
     /// @index is how far the log is the leader's if @ok, and where the
@@ -75,6 +81,9 @@ pub enum Message {
     /// AppendReply, since it answers no round of @term, and the node it goes
     /// to may be leading @term by now.
     Stale { term: Term },
+    /// From the leader of @term to a voter that holds its log: stand for
+    /// election now.
+    Stand { term: Term },
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +148,10 @@ struct Lead {
     first:     Index,
     round:     u64,
     confirmed: u64,
+    /// A voter has been asked to stand (Message::Stand). Until then, or
+    /// until another node leads, nothing is proposed: with an entry more
+    /// the log of that voter would be too short to win.
+    heir:      Option<Instant>,
 }
 
 impl Lead {
@@ -347,6 +360,12 @@ impl Raft {
         self.leading()?.peers.get(&n).map(|p| (p.matched, p.heard))
     }
 
+    /// Whether this node leads and has asked a voter to lead in its place
+    /// (hand_over()).
+    pub fn hands_over(&self) -> bool {
+        self.leading().is_some_and(|l| l.heir.is_some())
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         if self.is_leader() {
             Some(self.heartbeat_at)
@@ -465,12 +484,12 @@ impl Raft {
                 if let Role::PreCandidate(grants) = &mut self.role && term == asked && voter {
                     grants.insert(from);
                     if grants.len() >= quorum {
-                        self.stand(now, io);
+                        self.stand(now, false, io);
                     }
                 }
             }
-            Message::Vote { term, last, last_term } => {
-                if self.has_leader(now) {
+            Message::Vote { term, last, last_term, asked } => {
+                if self.has_leader(now) && !asked {
                     return;
                 }
                 if term > self.hard.term {
@@ -559,11 +578,18 @@ impl Raft {
                     self.follow(now, term, io);
                 }
             }
+            Message::Stand { term } => {
+                if term == self.hard.term && self.leader == Some(from) && self.may_stand() {
+                    self.stand(now, true, io);
+                }
+            }
         }
     }
 
     pub fn tick(&mut self, now: Instant, io: &mut Io, out: &mut Out) {
-        if let Role::Leader(l) = &self.role {
+        if let Role::Leader(l) = &mut self.role {
+            // The voter that was asked to lead does not: this node goes on
+            l.heir.take_if(|until| *until <= now);
             if now < self.heartbeat_at {
                 return;
             }
@@ -582,7 +608,7 @@ impl Raft {
             let elected = own.len() >= self.quorum();
             self.role = Role::PreCandidate(own);
             if elected {
-                return self.stand(now, io);
+                return self.stand(now, false, io);
             }
             let (term, last, last_term) = (Term(self.hard.term.0 + 1), self.last(), self.last_term());
             let m = Message::PreVote { term, last, last_term };
@@ -592,12 +618,12 @@ impl Raft {
         }
     }
 
-    fn stand(&mut self, now: Instant, io: &mut Io) {
+    fn stand(&mut self, now: Instant, asked: bool, io: &mut Io) {
         self.hard = Hard { term: Term(self.hard.term.0 + 1), voted_for: Some(self.cfg.id) };
         let persist = Some(self.persist_hard(io));
         self.reset_election(now);
         self.role = Role::Candidate { votes: BTreeSet::new(), persist };
-        let m = Message::Vote { term: self.hard.term, last: self.last(), last_term: self.last_term() };
+        let m = Message::Vote { term: self.hard.term, last: self.last(), last_term: self.last_term(), asked };
         for v in self.voters.iter().filter(|v| **v != self.cfg.id) {
             self.send(io, *v, m.clone());
         }
@@ -605,7 +631,7 @@ impl Raft {
 
     fn lead(&mut self, now: Instant, io: &mut Io, out: &mut Out) {
         let first = Index(self.last().0 + 1);
-        self.role = Role::Leader(Lead { peers: BTreeMap::new(), first, round: 0, confirmed: 0 });
+        self.role = Role::Leader(Lead { peers: BTreeMap::new(), first, round: 0, confirmed: 0, heir: None });
         self.leader = Some(self.cfg.id);
         self.sync_peers(now);
         self.append_own(Body::Noop, io);
@@ -641,9 +667,10 @@ impl Raft {
         index
     }
 
-    /// An entry for the state machine. None from a node that does not lead.
+    /// An entry for the state machine. None from a node that does not lead,
+    /// or that hands the lead over.
     pub fn propose(&mut self, now: Instant, command: Bytes, io: &mut Io, out: &mut Out) -> Option<Index> {
-        if !self.is_leader() {
+        if !self.is_leader() || self.hands_over() {
             return None;
         }
         let index = self.append_own(Body::Command(command), io);
@@ -652,8 +679,8 @@ impl Raft {
     }
 
     /// A change of the voters by one node. None when this is not the moment:
-    /// this node does not lead, the change before is not committed, or
-    /// nothing of this term is yet.
+    /// this node does not lead or hands the lead over, the change before is
+    /// not committed, or nothing of this term is yet.
     pub fn propose_voters(
         &mut self,
         now: Instant,
@@ -662,7 +689,7 @@ impl Raft {
         out: &mut Out,
     ) -> Option<Index> {
         let l = self.leading()?;
-        if self.commit < l.first || !self.voters_settled() {
+        if self.commit < l.first || !self.voters_settled() || l.heir.is_some() {
             return None;
         }
         if voters.is_empty() || voters.symmetric_difference(&self.voters).count() != 1 {
@@ -672,6 +699,26 @@ impl Raft {
         self.sync_peers(now);
         self.replicate_all(now, false, io, out);
         Some(index)
+    }
+
+    /// The lead goes to a voter that holds this leader's log, if there is
+    /// one: the one that answered last is asked to stand. False when there
+    /// is none, or when one has been asked. This node leads until another
+    /// does, and proposes nothing for an election timeout; then it goes on
+    /// as before.
+    pub fn hand_over(&mut self, now: Instant, io: &mut Io) -> bool {
+        let (last, term) = (self.last(), self.hard.term);
+        let Role::Leader(l) = &mut self.role else { return false };
+        if l.heir.is_some() {
+            return false;
+        }
+        let holds = |(n, p): &(&NodeId, &Peer)| self.voters.contains(n) && p.matched == last;
+        let Some(to) = l.peers.iter().filter(holds).max_by_key(|(_, p)| p.heard).map(|(n, _)| *n) else {
+            return false;
+        };
+        l.heir = Some(now + self.cfg.election);
+        self.send(io, to, Message::Stand { term });
+        true
     }
 
     /// A new round, to every peer. A quorum's answers to it show that this
@@ -937,12 +984,13 @@ impl Wire for Body {
 wire_sum!(Message {
     PreVote      = 1 { term, last, last_term },
     PreVoteReply = 2 { term, granted },
-    Vote         = 3 { term, last, last_term },
+    Vote         = 3 { term, last, last_term, asked },
     VoteReply    = 4 { term, granted },
     Append       = 5 { term, prev, prev_term, entries, commit, round },
     AppendReply  = 6 { term, ok, index, round },
     Snapshot     = 7 { term, index, snap_term, voters, data, round },
     Stale        = 8 { term },
+    Stand        = 9 { term },
 });
 
 #[cfg(test)]
@@ -1209,7 +1257,7 @@ mod tests {
     fn a_vote_outlives_a_crash() {
         let now = Instant::default();
         let mut n = node_with(3, &[1, 2, 3], &[]);
-        let ask = Message::Vote { term: Term(5), last: Index(0), last_term: Term(0) };
+        let ask = Message::Vote { term: Term(5), last: Index(0), last_term: Term(0), asked: false };
         n.raft.step(now, NodeId(1), ask.clone(), &mut n.io, &mut Out::default());
         assert_eq!(sent(&mut n), [], "a vote is given once it is durable");
         n.flush(now);
@@ -1240,7 +1288,8 @@ mod tests {
             let reply = sent(&mut n);
             assert!(matches!(reply[..], [(_, Message::PreVoteReply { granted: g, .. })] if g == granted), "{reply:?}");
 
-            n.raft.step(now, NodeId(1), Message::Vote { term, last, last_term }, &mut n.io, &mut Out::default());
+            let vote = Message::Vote { term, last, last_term, asked: false };
+            n.raft.step(now, NodeId(1), vote, &mut n.io, &mut Out::default());
             n.flush(now);
             assert_eq!(sent(&mut n), [(NodeId(1), Message::VoteReply { term, granted })]);
         }
@@ -1271,10 +1320,15 @@ mod tests {
         let (next, last) = (Term(term.0 + 1), n.raft.last());
         let out = &mut Out::default();
         n.raft.step(now, NodeId(3), Message::PreVote { term: next, last, last_term: term }, &mut n.io, out);
-        n.raft.step(now, NodeId(3), Message::Vote { term: next, last, last_term: term }, &mut n.io, out);
+        n.raft.step(now, NodeId(3), Message::Vote { term: next, last, last_term: term, asked: false }, &mut n.io, out);
         n.flush(now);
         assert_eq!(sent(n), [(NodeId(3), Message::PreVoteReply { term, granted: false })]);
         assert_eq!(n.raft.term(), term);
+
+        // Its leader asked for this one
+        n.raft.step(now, NodeId(3), Message::Vote { term: next, last, last_term: term, asked: true }, &mut n.io, out);
+        n.flush(now);
+        assert_eq!(sent(n), [(NodeId(3), Message::VoteReply { term: next, granted: true })]);
     }
 
     #[test]
@@ -1492,6 +1546,128 @@ mod tests {
         assert!(c.nodes[&NodeId(1)].raft.voters_settled());
     }
 
+    /// Three voters, the first of them leading, and a learner.
+    fn three() -> Cluster {
+        let mut c = Cluster::new(4);
+        c.pass(2000);
+        c.learners(&[2, 3, 4]);
+        c.pass(200);
+        c.voters(&[1, 2]);
+        c.voters(&[1, 2, 3]);
+        c.pass(200);
+        c
+    }
+
+    fn hand_over(c: &mut Cluster) -> bool {
+        let (l, now) = (c.leader(), c.now);
+        let n = c.nodes.get_mut(&l).unwrap();
+        n.raft.hand_over(now, &mut n.io)
+    }
+
+    #[test]
+    fn a_leader_hands_the_lead_to_a_voter_that_holds_its_log() {
+        let mut c = three();
+        c.propose(b"a");
+        let (now, term) = (c.now, c.nodes[&NodeId(1)].raft.term());
+        assert!(hand_over(&mut c));
+        c.settle();
+        // Nobody has waited for an election
+        let heir = c.leader();
+        assert_ne!(heir, NodeId(1));
+        assert_eq!((c.now, c.nodes[&heir].raft.term()), (now, Term(term.0 + 1)));
+        c.learners(&[4]);
+        c.propose(b"b");
+        c.pass(200);
+        for id in 1..=4 {
+            assert_eq!(c.applied(id), [b"a", b"b"]);
+        }
+    }
+
+    #[test]
+    fn the_lead_goes_to_the_voter_that_answered_last() {
+        let mut c = three();
+        c.cut.insert(NodeId(3));
+        c.pass(200);
+        c.cut.clear();
+        assert!(hand_over(&mut c));
+        c.settle();
+        assert_eq!(c.leader(), NodeId(2));
+    }
+
+    #[test]
+    fn the_lead_goes_to_none_but_a_voter_that_holds_the_log() {
+        let mut c = three();
+        // The last entry is with the learner alone, which has no vote
+        c.cut.extend([NodeId(2), NodeId(3)]);
+        c.propose(b"a");
+        c.cut.clear();
+        assert!(!hand_over(&mut c));
+        assert!(!c.nodes[&NodeId(1)].raft.hands_over());
+
+        c.pass(200);
+        assert!(hand_over(&mut c));
+        c.settle();
+        assert_ne!(c.leader(), NodeId(1));
+        let now = c.now;
+        let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+        assert!(!n.raft.hand_over(now, &mut n.io), "it leads no more");
+    }
+
+    #[test]
+    fn a_node_stands_when_its_leader_asks_it_to() {
+        let now = Instant::default();
+        let heartbeat = Message::Append {
+            term: Term(5), prev: Index(0), prev_term: Term(0), entries: Vec::new(), commit: Index(0), round: 1,
+        };
+        // Node 2, which follows node 1 in term 5
+        let asked = |from: u32, term: u64, voters: &[u32]| {
+            let mut n = node_with(2, voters, &[]);
+            let out = &mut Out::default();
+            n.raft.step(now, NodeId(1), heartbeat.clone(), &mut n.io, out);
+            n.flush(now);
+            sent(&mut n);
+            n.raft.step(now, NodeId(from), Message::Stand { term: Term(term) }, &mut n.io, out);
+            n.flush(now);
+            sent(&mut n)
+        };
+        // At once, with no pre-vote
+        let vote = Message::Vote { term: Term(6), last: Index(0), last_term: Term(0), asked: true };
+        assert_eq!(asked(1, 5, &[1, 2, 3]), [(NodeId(1), vote.clone()), (NodeId(3), vote)]);
+        assert_eq!(asked(3, 5, &[1, 2, 3]), [], "node 3 is not its leader");
+        assert_eq!(asked(1, 4, &[1, 2, 3]), [], "the leader of an earlier term");
+        assert_eq!(asked(1, 6, &[1, 2, 3]), [], "a term that it has not heard of");
+        assert_eq!(asked(1, 5, &[1, 3]), [], "it has no vote");
+    }
+
+    #[test]
+    fn a_leader_proposes_nothing_while_it_hands_the_lead_over() {
+        let mut c = three();
+        // The voter that is asked does not hear of it
+        c.cut.extend([NodeId(2), NodeId(3)]);
+        assert!(hand_over(&mut c));
+        c.settle();
+        c.cut.clear();
+        let tries = |c: &mut Cluster| {
+            let now = c.now;
+            let n = c.nodes.get_mut(&NodeId(1)).unwrap();
+            let (out, voters) = (&mut Out::default(), BTreeSet::from([NodeId(1), NodeId(2)]));
+            let entry = n.raft.propose(now, Bytes(vec![1]), &mut n.io, out).is_some();
+            let change = n.raft.propose_voters(now, voters, &mut n.io, out).is_some();
+            (entry, change, n.raft.hand_over(now, &mut n.io))
+        };
+        c.pass(950);
+        assert!(c.nodes[&NodeId(1)].raft.hands_over());
+        assert_eq!(tries(&mut c), (false, false, false));
+
+        // An election timeout after it asked, it goes on
+        c.pass(50);
+        assert!(!c.nodes[&NodeId(1)].raft.hands_over());
+        c.propose(b"a");
+        c.voters(&[1, 2]);
+        assert_eq!(c.leader(), NodeId(1));
+        assert_eq!(c.applied(2), [b"a"]);
+    }
+
     #[test]
     fn a_node_far_behind_gets_the_snapshot() {
         let mut c = Cluster::new(2);
@@ -1552,12 +1728,24 @@ mod tests {
         let mut n = node_with(3, &[1, 2, 3], &[]);
         let out = &mut Out::default();
         let (term, last, last_term) = (Term(5), Index(0), Term(0));
-        n.raft.step(now, NodeId(1), Message::Vote { term, last, last_term }, &mut n.io, out);
+        n.raft.step(now, NodeId(1), Message::Vote { term, last, last_term, asked: false }, &mut n.io, out);
         n.flush(now);
         sent(&mut n);
         // Node 2 has not heard of term 5, and asks before it takes it
         n.raft.step(now, NodeId(2), Message::PreVote { term, last, last_term }, &mut n.io, out);
         assert_eq!(sent(&mut n), [(NodeId(2), Message::PreVoteReply { term: Term(5), granted: false })]);
+    }
+
+    #[test]
+    fn a_node_that_stands_by_itself_does_not_say_that_it_was_asked() {
+        let mut n = node_with(1, &[1, 2, 3], &[]);
+        let now = Instant::default() + Duration::from_millis(3000);
+        let out = &mut Out::default();
+        n.raft.tick(now, &mut n.io, out);
+        n.raft.step(now, NodeId(2), Message::PreVoteReply { term: Term(1), granted: true }, &mut n.io, out);
+        n.flush(now);
+        let vote = Message::Vote { term: Term(1), last: Index(0), last_term: Term(0), asked: false };
+        assert_eq!(sent(&mut n)[2..], [(NodeId(2), vote.clone()), (NodeId(3), vote)]);
     }
 
     #[test]
@@ -1602,7 +1790,7 @@ mod tests {
         let mut now = Instant::default();
         let mut n = node_with(3, &[1, 2, 3, 4, 5], &[]);
         let out = &mut Out::default();
-        let ask = Message::Vote { term: Term(5), last: Index(0), last_term: Term(0) };
+        let ask = Message::Vote { term: Term(5), last: Index(0), last_term: Term(0), asked: false };
         n.raft.step(now, NodeId(1), ask.clone(), &mut n.io, out);
         // Node 2 won the term without this node
         let heartbeat = Message::Append {
@@ -1624,7 +1812,9 @@ mod tests {
         let e = |t| Entry { term: Term(t), body: Body::Noop };
         let mut n = node_with(3, &[1, 2, 3], &[e(1), e(2)]);
         let out = &mut Out::default();
-        let ask = |last, last_term| Message::Vote { term: Term(5), last: Index(last), last_term: Term(last_term) };
+        let ask = |last, last_term| {
+            Message::Vote { term: Term(5), last: Index(last), last_term: Term(last_term), asked: false }
+        };
         n.raft.step(now, NodeId(1), ask(1, 1), &mut n.io, out);
         n.raft.step(now, NodeId(2), ask(2, 2), &mut n.io, out);
         n.flush(now);
@@ -1638,7 +1828,8 @@ mod tests {
     fn a_rival_of_its_term_ends_no_candidacy() {
         let (mut n, now, term) = candidate(1, &[1, 2, 3], &[], &[2]);
         let out = &mut Out::default();
-        n.raft.step(now, NodeId(3), Message::Vote { term, last: Index(0), last_term: Term(0) }, &mut n.io, out);
+        let rival = Message::Vote { term, last: Index(0), last_term: Term(0), asked: false };
+        n.raft.step(now, NodeId(3), rival, &mut n.io, out);
         n.flush(now);
         assert_eq!(sent(&mut n), [(NodeId(3), Message::VoteReply { term, granted: false })]);
         n.raft.step(now, NodeId(2), Message::VoteReply { term, granted: true }, &mut n.io, out);
@@ -1909,7 +2100,7 @@ mod tests {
         let all = [
             Message::PreVote { term: Term(1), last: Index(2), last_term: Term(3) },
             Message::PreVoteReply { term: Term(1), granted: true },
-            Message::Vote { term: Term(1), last: Index(2), last_term: Term(3) },
+            Message::Vote { term: Term(1), last: Index(2), last_term: Term(3), asked: true },
             Message::VoteReply { term: Term(1), granted: false },
             Message::Append {
                 term: Term(1), prev: Index(2), prev_term: Term(3), commit: Index(4), round: 5,
@@ -1925,6 +2116,7 @@ mod tests {
                 data: Bytes(vec![7; 9]), round: 4,
             },
             Message::Stale { term: Term(6) },
+            Message::Stand { term: Term(7) },
         ];
         for m in all {
             let m = msg::Message::Raft(m);
