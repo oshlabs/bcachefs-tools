@@ -25,7 +25,9 @@ here first. Rule and invariant numbers are the protocol's.
   that is proposed by one leader and may be committed by the next.
 - **Messages** are a set that only grows. Any message may be delivered at
   any time, and more than once; none has to be. An append carries any
-  number of entries that follow one another in the primary's log.
+  number of entries that follow one another in the primary's log. An
+  acknowledgement does not say which start of its node sent it: one that
+  a replica sent before a crash counts here, and not in the code.
 - **A crash** loses what a node had not flushed, and everything it kept in
   memory: its role, what its replicas acknowledged, the commit point beyond
   what it applied.
