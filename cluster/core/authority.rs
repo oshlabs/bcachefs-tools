@@ -2296,11 +2296,15 @@ mod tests {
     fn a_new_leader_names_what_the_one_before_left() {
         let mut b = Bench::new(3);
         b.pool(&[2, 3]);
-        b.park = Some(from(2));
+        // Node 2 is not heard, and it asks for no vote: node 3 leads next
+        b.park = Some(|from, _, m| {
+            let stands = matches!(m, msg::Message::Raft(raft::Message::PreVote { .. }));
+            from == n(2) && (stands || matches!(m, msg::Message::Authority(_)))
+        });
         assert_eq!(b.ask(1, vec![Change::Release { group: g(0), epoch: b.group().epoch }]), [Ok(())]);
         b.crash(1);
         b.run(2500);
-        assert_eq!(b.group().primary(), None);
+        assert_eq!((b.leader(), b.group().primary()), (3, None));
 
         b.release();
         b.run(1500);

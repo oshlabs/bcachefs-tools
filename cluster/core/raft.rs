@@ -114,10 +114,18 @@ const fn log_key(i: Index) -> RecordKey {
     RecordKey::new(kind::RAFT_LOG, i.0, 0)
 }
 
+#[derive(Default)]
 struct Peer {
     next:        Index,
     /// How far its log is known to be this leader's, durably.
     matched:     Index,
+    /// The last of the entries that are on their way to it, and the round
+    /// that they were sent in. It is sent no others until it has answered
+    /// for these: each goes to it once, and again when it says that it does
+    /// not hold them.
+    flight:      Option<(Index, u64)>,
+    /// The commit point that it has been sent.
+    told:        Index,
     /// The last round it answered, and when it last answered anything.
     round:       u64,
     heard:       Instant,
@@ -506,7 +514,6 @@ impl Raft {
                 if term > self.hard.term {
                     return self.follow(now, term, io);
                 }
-                let last = self.last();
                 let Role::Leader(l) = &mut self.role else { return };
                 let Some(p) = l.peers.get_mut(&from) else { return };
                 if term != self.hard.term {
@@ -517,15 +524,19 @@ impl Raft {
                 if ok {
                     p.matched = p.matched.max(index);
                     p.next = p.next.max(Index(p.matched.0 + 1));
-                } else {
-                    p.next = Index((index.0 + 1).min(p.next.0 - 1).max(p.matched.0 + 1));
+                    // The answer to an earlier append leaves on its way what is
+                    p.flight.take_if(|(end, _)| index >= *end);
+                } else if p.flight.is_none_or(|(_, sent)| round >= sent) {
+                    // Where the peer says to try, and no further on. It may
+                    // hold what came before the entries that it lacks
+                    p.next = Index((index.0 + 1).min(p.next.0).max(p.matched.0 + 1));
+                    p.flight = None;
                 }
-                let more = !ok || p.next <= last;
                 self.advance(now, io, out);
                 // A peer that needs the snapshot is asked nothing more until
                 // it has it: what it would answer is known.
-                if more && self.serves(from) {
-                    self.replicate(now, from, io, out);
+                if self.serves(from) {
+                    self.replicate(now, from, false, io, out);
                 }
             }
             Message::Snapshot { term, index, snap_term, voters, data, round } => {
@@ -608,7 +619,7 @@ impl Raft {
         let want: BTreeSet<NodeId> = self.voters.union(&self.learners).copied().filter(|n| *n != self.cfg.id).collect();
         l.peers.retain(|n, _| want.contains(n));
         for n in want {
-            l.peers.entry(n).or_insert(Peer { next, matched: Index(0), round: 0, heard: now, snapshot_at: None });
+            l.peers.entry(n).or_insert(Peer { next, heard: now, ..Peer::default() });
         }
     }
 
@@ -636,7 +647,7 @@ impl Raft {
             return None;
         }
         let index = self.append_own(Body::Command(command), io);
-        self.replicate_all(now, io, out);
+        self.replicate_all(now, false, io, out);
         Some(index)
     }
 
@@ -659,7 +670,7 @@ impl Raft {
         }
         let index = self.append_own(Body::Voters(voters), io);
         self.sync_peers(now);
-        self.replicate_all(now, io, out);
+        self.replicate_all(now, false, io, out);
         Some(index)
     }
 
@@ -670,15 +681,15 @@ impl Raft {
         l.round += 1;
         let round = l.round;
         self.heartbeat_at = now + self.cfg.heartbeat;
-        self.replicate_all(now, io, out);
+        self.replicate_all(now, true, io, out);
         self.advance(now, io, out);
         Some(round)
     }
 
-    fn replicate_all(&self, now: Instant, io: &mut Io, out: &mut Out) {
+    fn replicate_all(&mut self, now: Instant, round: bool, io: &mut Io, out: &mut Out) {
         let Some(l) = self.leading() else { return };
-        for to in l.peers.keys() {
-            self.replicate(now, *to, io, out);
+        for to in l.peers.keys().copied().collect::<Vec<_>>() {
+            self.replicate(now, to, round, io, out);
         }
     }
 
@@ -688,25 +699,36 @@ impl Raft {
         p.next >= self.first && self.term_of(Index(p.next.0 - 1)).is_some()
     }
 
-    fn replicate(&self, now: Instant, to: NodeId, io: &mut Io, out: &mut Out) {
+    /// What @to has yet to be sent: the entries after those that it holds or
+    /// that are on their way to it, and the commit point. With @round an
+    /// append goes in any case, for the round to be answered.
+    fn replicate(&mut self, now: Instant, to: NodeId, round: bool, io: &mut Io, out: &mut Out) {
         let Some(l) = self.leading() else { return };
         let Some(p) = l.peers.get(&to) else { return };
-        let (term, commit, round) = (self.hard.term, self.commit, l.round);
-        let m = if self.serves(to) {
-            let prev = Index(p.next.0 - 1);
-            let prev_term = self.term_of(prev).expect("serves() saw it");
-            let from = (p.next.0 - self.first.0) as usize;
-            let entries = self.log.iter().skip(from).take(self.cfg.batch).cloned().collect();
-            Message::Append { term, prev, prev_term, entries, commit, round }
-        } else {
+        let (prev, entries) = if !self.serves(to) {
             if p.snapshot_at.is_none_or(|at| now - at >= self.cfg.election) && !out.want_snapshot.contains(&to) {
                 out.want_snapshot.push(to);
             }
             // Still a sign of life, and a round to answer
-            let (prev, prev_term) = (self.snap.index, self.snap.term);
-            Message::Append { term, prev, prev_term, entries: Vec::new(), commit, round }
+            (self.snap.index, Vec::new())
+        } else if let Some((end, _)) = p.flight {
+            // After those: its answer says whether it holds them
+            (end, Vec::new())
+        } else {
+            let from = (p.next.0 - self.first.0) as usize;
+            (Index(p.next.0 - 1), self.log.iter().skip(from).take(self.cfg.batch).cloned().collect())
         };
+        let end = Index(prev.0 + entries.len() as u64);
+        let (flight, told) = (p.flight.or((end > prev).then_some((end, l.round))), p.told.max(self.commit.min(end)));
+        if entries.is_empty() && told == p.told && !round {
+            return;
+        }
+        let prev_term = self.term_of(prev).expect("the log holds what a peer is sent from, or the snapshot ends there");
+        let m = Message::Append { term: self.hard.term, prev, prev_term, entries, commit: self.commit, round: l.round };
         self.send(io, to, m);
+        let Role::Leader(l) = &mut self.role else { return };
+        let Some(p) = l.peers.get_mut(&to) else { return };
+        (p.flight, p.told) = (flight, told);
     }
 
     /// The caller's snapshot of what it has applied, for a peer that
@@ -734,7 +756,7 @@ impl Raft {
             return;
         }
         self.commit_to(matched, out);
-        self.replicate_all(now, io, out);
+        self.replicate_all(now, false, io, out);
         if !self.is_voter() && self.voters_settled() {
             // The change that removed this node has committed: its last act
             // as leader
@@ -1144,6 +1166,18 @@ mod tests {
             other => unreachable!("Raft sends its own, and this is {other:?}"),
         };
         n.io.send.drain(..).map(|(to, m)| (to, raft(m))).collect()
+    }
+
+    /// The appends that @n has for @to, each as where it starts, how many
+    /// entries it carries and the commit point.
+    fn appends(n: &mut Node, to: u32) -> Vec<(u64, usize, u64)> {
+        let append = |(peer, m)| match m {
+            Message::Append { prev, entries, commit, .. } if peer == NodeId(to) => {
+                Some((prev.0, entries.len(), commit.0))
+            }
+            _ => None,
+        };
+        sent(n).into_iter().filter_map(append).collect()
     }
 
     /// A node that stands in the term after its own, on the pre-votes of
@@ -1727,16 +1761,64 @@ mod tests {
             let reply = Message::AppendReply { term, ok, index: Index(index), round: 1 };
             n.raft.step(now, NodeId(2), reply, &mut n.io, out);
             let to_peer = |(to, m)| match m {
-                Message::Append { prev, .. } if to == NodeId(2) => Some(prev.0 + 1),
+                Message::Append { prev, entries, .. } if to == NodeId(2) && !entries.is_empty() => Some(prev.0 + 1),
                 _ => None,
             };
-            sent(&mut n).into_iter().rev().find_map(to_peer).expect("an append to the peer")
+            sent(&mut n).into_iter().find_map(to_peer)
         };
-        // By an entry at least, wherever the peer says to try
-        assert_eq!(next(false, 6), 6);
-        // And not to below what the peer is known to hold
-        assert_eq!(next(true, 4), 6);
-        assert_eq!(next(false, 0), 5);
+        // To where the peer says to try, and no further on,
+        assert_eq!(next(false, 4), Some(5));
+        assert_eq!(next(false, 6), Some(5));
+        // and not to below what the peer is known to hold
+        assert_eq!(next(true, 4), None);
+        assert_eq!(next(false, 0), Some(5));
+    }
+
+    #[test]
+    fn an_entry_goes_to_a_peer_once() {
+        let (mut n, now, term) = leads(&[]);
+        let out = &mut Out::default();
+        // The leader's first entry is on its way. What is proposed meanwhile
+        // waits for the answer,
+        for c in [b"a", b"b", b"c", b"d", b"e"] {
+            n.raft.propose(now, Bytes(c.to_vec()), &mut n.io, out);
+            n.flush(now);
+        }
+        assert_eq!(appends(&mut n, 2), []);
+        // and then goes in one append, as far as an append takes
+        let ack = |index| Message::AppendReply { term, ok: true, index: Index(index), round: 1 };
+        n.raft.step(now, NodeId(2), ack(1), &mut n.io, out);
+        assert_eq!(appends(&mut n, 2), [(1, 3, 1)]);
+        // An answer that comes twice sends nothing
+        n.raft.step(now, NodeId(2), ack(1), &mut n.io, out);
+        assert_eq!(appends(&mut n, 2), []);
+        n.raft.step(now, NodeId(2), ack(4), &mut n.io, out);
+        assert_eq!(appends(&mut n, 2), [(4, 2, 4)]);
+    }
+
+    #[test]
+    fn a_commit_is_told_to_a_peer_that_has_yet_to_answer() {
+        let (mut n, now, term) = leads(&[]);
+        let ack = Message::AppendReply { term, ok: true, index: Index(1), round: 1 };
+        n.raft.step(now, NodeId(2), ack, &mut n.io, &mut Out::default());
+        // After the entry that is on its way to it, and without it
+        assert_eq!(appends(&mut n, 3), [(1, 0, 1)]);
+    }
+
+    #[test]
+    fn what_a_peer_does_not_hold_is_sent_again() {
+        let (mut n, now, term) = leads(&[]);
+        let out = &mut Out::default();
+        // A round asks after what is on its way
+        n.raft.tick(now + Duration::from_millis(100), &mut n.io, out);
+        assert_eq!(appends(&mut n, 2), [(1, 0, 0)]);
+        let nothing = |round| Message::AppendReply { term, ok: false, index: Index(0), round };
+        n.raft.step(now, NodeId(2), nothing(2), &mut n.io, out);
+        assert_eq!(appends(&mut n, 2), [(0, 1, 0)]);
+        // Once: what it said to the round before comes late, and is not
+        // about these
+        n.raft.step(now, NodeId(2), nothing(1), &mut n.io, out);
+        assert_eq!(appends(&mut n, 2), []);
     }
 
     #[test]
