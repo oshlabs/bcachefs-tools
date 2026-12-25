@@ -83,7 +83,7 @@ Five new ones, of 22 free (key type ids end at 63).
 
 | Type | In | Content |
 |---|---|---|
-| `object` | `objects` | Name, kind (blob or map), version, size, live data id or map root, flags, and what is missing (all, or a short list of ranges) with the last log entry that it did not get. |
+| `object` | `objects` | Name, kind (blob or map), version, size, live data id or map root, flags, and what is missing (all, or a short list of ranges) with the last log entry that it did not get and how far pieces have filled it. |
 | `cluster_log` | `cluster_log` | An entry: epoch, operation, object, new version, request id, the data id its payload was staged under; or a chunk of its inline payload. |
 | `cluster_group` | `cluster_state` | A group replica's state: epoch, role, end of log, commit point, applied point, backfill cursor. |
 | `cluster_record` | `cluster_state` | Bytes the store does not interpret: the node's identity, the map, Raft state, pool settings. |
@@ -462,19 +462,20 @@ What a group replica asks:
   or absent; drop the tail (G2); start the log again at a point, which
   leaves all the group's data unscanned (4.4); apply up to a commit point;
   note that an object is not as a complete replica has it, which lists it
-  as missing; install an object, ranges of a blob or keys of a map as of
-  an entry, which the store takes or refuses as stale; move the backfill
-  cursor; trim applied entries from the head; make the replica, set its
-  local copies, drop it.
+  as missing; install a piece of an object as of an entry, which the store
+  takes or refuses; move the backfill cursor; trim applied entries from
+  the head; make the replica, set its local copies, drop it.
 - **Staging** a payload, outside that order: it is slow, and must not hold
   up the log of its group.
 - **Reads**: the log, to send it again and for its request ids; for
   clients a range of a blob, an object's version and size, keys of a map;
   for a write with a precondition the version of its object, and of the
-  keys that it names (3.3); for another replica a piece with its version
-  and how far this replica has applied, or the answer that the piece is
-  missing here, and the names and versions in a range of hashes; the
-  names that are missing.
+  keys that it names (3.3); for another replica the piece of an object
+  that begins at a place in it, a byte of a blob or a key of a map, and is
+  no larger than asked, with the object's version, where the next piece
+  begins and how far this replica has applied, or the answer that the
+  object is missing here, and the names and versions in a range of hashes;
+  the names that are missing.
 
 What the store tells unasked: how much of the log is durable; that an
 object stopped or started being whole; that the local copies it was asked
@@ -491,36 +492,42 @@ The contract:
    it, never between two entries or inside one.
 3. **Durability.** The store reports in order how many of the appends, tail
    drops and restarts that a replica asked for since the node started are
-   durable. An install, a move of the cursor and a change of the local
-   copies are answered when they are durable, and so is an apply that
-   leaves an object missing or makes one whole: a replica says that it is
-   whole, or done with its backfill, or that it keeps more copies, only of
-   what a crash cannot take back. A drop is answered when it is durable,
-   and the store reports nothing of the replica after that: one that is
-   made again in its place counts from nothing. Nothing waits for another
-   apply, or for a trim, to be durable.
+   durable. A move of the cursor and a change of the local copies are
+   answered when they are durable, and so is an install that makes an
+   object whole and an apply that leaves an object missing or makes one
+   whole: a replica says that it is whole, or done with its backfill, or
+   that it keeps more copies, only of what a crash cannot take back. A drop
+   is answered when it is durable, and the store reports nothing of the
+   replica after that: one that is made again in its place counts from
+   nothing. Nothing waits for another apply, for a piece that is not the
+   last of its object, or for a trim, to be durable.
 4. **A crash** keeps the changes up to some point of their order, and at
    least those reported durable. Staged data that no durable entry names
    is gone.
 5. **The rules about data are the store's**, kept in one step with the
-   data. An entry without payload leaves what it touches missing, and a
-   change to part of a blob that is missing, or that a backfill has not
-   reached, changes nothing (4.3 to 4.5); a map takes the keys of a batch
-   in any case (G9), and what was missing of it stays missing. With a
-   missing piece the store notes the last entry of it that the log has
-   passed: one that left it missing, or one that changed nothing. An
-   install is as of an entry that the replica has applied: the core keeps
-   what it fetched until its log is there, and an install ahead of the log
-   is a bug of the core (G5). The store takes an install only for what the
-   missing set lists, and only if it is as of the noted entry or a later
-   one (4.3, G12). What a backfill has not reached is not listed: an
-   object there that a scan finds to differ is noted first, and is then
-   missing as of what the replica has applied. Where a log starts again,
-   what was listed before is missing as of the point where it starts. What
-   damage takes is missing as of what the replica has applied then, and is
-   recorded after all that was asked before. So what a replica holds whole
-   is at every moment the object as the entries it has applied leave it
-   (I8).
+   data. An entry without payload leaves what it touches missing. A change
+   to part of a blob that is missing, or that a backfill has not reached,
+   leaves it missing, and changes of it only what pieces have filled (4.3
+   to 4.5); a map takes the keys of a batch in any case (G9), and what was
+   missing of it stays missing. With what is missing the store notes the
+   last entry of it that the log has passed. An install is as of an entry
+   that the replica has applied: the core keeps what it fetched until its
+   log is there, and an install ahead of the log is a bug of the core
+   (G5). The store takes an install only for what the missing set lists,
+   and only if it is as of the noted entry or a later one (4.3, G12). An
+   object is installed in pieces, and the store keeps with what is missing
+   how far it is filled: it takes the first piece whatever it holds of the
+   object, and another only where the one before it ended. From where a
+   piece of a map begins, the map has the keys of the piece and no others.
+   With the last piece the object is whole. An entry without payload,
+   damage and a log that starts again leave nothing filled. What a
+   backfill has not reached is not listed: an object there that a scan
+   finds to differ is noted first, and is then missing as of what the
+   replica has applied. Where a log starts again, what was listed before
+   is missing as of the point where it starts. What damage takes is
+   missing as of what the replica has applied then, and is recorded after
+   all that was asked before. So what a replica holds whole is at every
+   moment the object as the entries it has applied leave it (I8).
 6. **Completeness.** The store says when an object stops or starts being
    whole, whatever the cause: damage, an entry applied, a note, an install.
    It says so in the order of the changes, and of what a change does before

@@ -544,11 +544,38 @@ What a member gives it is too old until that member has applied what the
 primary had, and no longer: the primary changes no part of a blob that it
 is missing (G9).
 
+What is fetched comes in pieces of a bounded size (9): no object is too
+large for a message, or for one transaction of the store that takes it. A
+replica asks for the piece that begins at a place in the object, a byte of
+a blob or a key of a map, and is told with it where the next one begins, if
+there is more. It asks the replica that gave it for that one, at once. The
+store takes a piece that begins where the one before it ended. With the
+first piece an object begins anew, whatever the store held of it, and with
+the last it is whole.
+
+Until then the store holds the object as far as it is filled: up to where
+the next piece begins, as the entries leave it that the replica has
+applied. Each piece is taken by the rule above, against a point of its own,
+so the pieces of one object may be as of different points and from
+different replicas: what the log does to the object between two of them it
+does to the part that the store holds. A batch sets and deletes the keys
+of a map, and a write to part of a blob, which a replica holds only if it
+took it before the blob went missing (G9), changes the bytes that are
+filled. The pieces that follow are as of that entry or a later one, and
+bring the rest as it leaves it. An entry that the replica holds without
+its bytes leaves nothing filled, and neither does damage (4.5), or a log
+that begins again (4.4): the object begins anew with its first piece. How
+far an object is filled the store knows, and the replica need not: when
+the store does not take a piece, because it is too old or because the
+store has not kept what came before it, the replica asks for the object
+from its start. So it does after a restart.
+
 A replica asks the others in turn: the primary, then the other members of
 *S*, then the learners. Any of them may hold the object: what a store
 holds whole is the object as committed entries left it, whoever leads. A
 replica on a node that the map has down is not asked. One that does not
-answer is asked once more, and then the next one is. One whose piece was
+answer is asked once more, and then the next one is, for the piece that
+is to come: what the store holds of the object it keeps. One whose piece was
 too old is asked once more when it has had the time to apply what it
 lacked, and then the next one is. One that is missing the object too says
 so, and how far it has applied its log (4.6). When every replica has been
@@ -828,7 +855,7 @@ For the specification and the simulator's checkers.
 | Log tail | primary, learner | An append of entries that the primary has applied, without their payload (4.3). |
 | Backfill offer | primary, learner | Where the primary's log begins, and the epoch of the entry there (4.4). |
 | Scan request, records | learner, replica | Where to begin among the hashes; the names and versions from there on, where the sender stopped, and how far it has applied (4.4, G12). |
-| Fetch, object data | replica, replica | An object, ranges of a blob, or keys of a map, at a version, or that the sender is missing them too; how far the sender has applied (G5, G12, 4.6). |
+| Fetch, piece | replica, replica | An object, and where in it the piece is to begin; a bounded part of the object from there at its version, where the next piece begins if there is more, and how far the sender has applied, or that the sender is missing the object too (4.3, G5, G12, 4.6). |
 | Admin | CLI, any node | Forwarded to the leader. |
 
 Every message carries the cluster id, the sender's node id and incarnation,
@@ -850,6 +877,7 @@ Defaults to start the simulation with; none is settled.
 | Retry limit | 1 min | How long a client repeats a request. A connection that is silent for half of it is given up, and a node that did nothing for half of it was stopped (3.7). |
 | Log retention | 10 000 entries per group, and none younger than twice the retry limit | For recovery from the log; the floor is for request ids (3.7). |
 | Objects under way | 4 for a replica, 16 for a node | Missing objects that are asked for and have yet to come (4.3). |
+| Piece | 1 MiB | The most that a replica gives of an object at a time: bytes of a blob, or keys of a map with their values, and of those one key at the least (4.3). |
 | Groups per pool | 256 | Fixed at creation in the first version. |
 | Minimum in-sync copies | 1 of 2, 2 of 3 | With fewer in sync and up a group commits nothing, and neither a shrink nor placement leaves fewer. |
 
