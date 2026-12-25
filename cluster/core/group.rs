@@ -572,8 +572,9 @@ impl Group {
             // 4.2: a replica that has started again knows the commit point
             // no more, and may have lost entries that were on their way
             let started = |node: &NodeId| before.replicas.get(node) != self.config.replicas.get(node);
-            // 4.1: a learner whose node was down was not asked meanwhile
-            let back = |node: &NodeId| self.config.learns(node) && !before.learns(node);
+            // 4.1, 4.2: one whose node was down was not asked meanwhile, nor
+            // sent again what it has not acknowledged
+            let back = |node: &NodeId| before.down.contains(node) && !self.config.down.contains(node);
             for (node, peer) in self.lead.iter_mut().flat_map(|lead| &mut lead.peers) {
                 if started(node) {
                     (peer.commit, peer.resend) = (0, Some(now));
@@ -1313,7 +1314,9 @@ impl Group {
                 out.send.push((*node, Body::Append { prev, prev_epoch, entries, commit }));
                 (peer.sent, peer.tell) = (prev + 1, None);
             }
-            peer.resend = peer.resend.or(Some(now + self.tuning.resend));
+            if !self.config.down.contains(node) {
+                peer.resend = peer.resend.or(Some(now + self.tuning.resend));
+            }
             peer.slow = peer.slow.or(Some(slow));
         }
         lead.bytes += bytes.as_ref().map_or(0, |bytes| bytes.0.len());
@@ -1568,7 +1571,9 @@ impl Group {
         let late: Vec<NodeId> =
             lead.peers.iter().filter(|(_, peer)| due(peer.tell) || due(peer.resend)).map(|(node, _)| *node).collect();
         for node in late {
-            let (end, again) = (self.end, Some(now + self.tuning.resend));
+            // 4.2: one whose node the map has down is sent again once more.
+            // The next time is when the map has it up, or it has answered
+            let (end, again) = (self.end, (!self.config.down.contains(&node)).then_some(now + self.tuning.resend));
             let peer = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&node)).expect("a peer");
             if due(peer.resend) {
                 // What it was sent and has not acknowledged may be lost
@@ -2336,6 +2341,39 @@ mod tests {
         b.flush(3);
         b.run();
         assert_eq!((b.group(1).commit(), b.replies.len()), (2, 2));
+    }
+
+    #[test]
+    fn a_replica_whose_node_the_map_has_down_is_sent_its_entries_again_once() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        assert_eq!(b.take(3).len(), 1);
+        b.run();
+        b.flush(1);
+        b.flush(2);
+        b.run();
+        // 4.2: the node may be there all the same, and what it was sent lost
+        let down = Config { down: BTreeSet::from([n(3)]), ..config(1) };
+        b.at(1, |group, now, _, out| group.configure(now, down.clone(), out));
+        b.pass(ms(100));
+        assert_eq!(b.take(3).len(), 1);
+        // Then it is sent nothing by the clock, no entry as it is written,
+        // and nothing when the map changes and has it down as before
+        b.ask(2, put("a", "y"));
+        b.run();
+        b.flush(1);
+        b.flush(2);
+        b.run();
+        b.at(1, |group, now, _, out| group.configure(now, down, out));
+        b.pass(ms(1000));
+        assert_eq!(b.take(3), []);
+
+        // ... until the map has it up
+        b.at(1, |group, now, _, out| group.configure(now, config(1), out));
+        assert_eq!(b.group(1).deadline(), Some(b.now));
+        b.pass(ms(0));
+        let Some(Body::Append { prev: 0, entries, .. }) = b.take(3).pop() else { panic!("no entries") };
+        assert_eq!(entries.len(), 2);
     }
 
     #[test]
