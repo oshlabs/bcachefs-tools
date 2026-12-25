@@ -10,8 +10,8 @@ changes that were written by hand, one for a rule.
 
 [cargo-mutants](https://mutants.rs) changes what can be changed without
 knowing the code: one operator for another, the body of a function for a
-value, a field or a match arm left out. Of the core that is some 1700
-changes, and eight minutes:
+value, a field or a match arm left out. Of the core that is some 2000
+changes, and eleven minutes:
 
     cargo mutants --config cluster/rules/mutants.toml \
         -p bcachefs-cluster-core -j 12 -o /tmp/mutants
@@ -19,9 +19,9 @@ changes, and eight minutes:
 It works on copies of the tree and leaves the tree alone. The run is
 good when it counts no change as missed: its last line names none, and
 `missed.txt` in `/tmp/mutants/mutants.out` is empty. The exit status
-does not tell. Twenty changes end in a timeout, because under them a
-loop does not end or a test runs for too long, and for those the tool
-exits with 3 whether it missed a change or not.
+does not tell. Some two dozen changes end in a timeout, because under
+them a loop does not end or a test runs for too long, and for those the
+tool exits with 3 whether it missed a change or not.
 
 A change that is missed is a rule without a test, and gets one; or it
 breaks no rule, and goes into `mutants.toml` with the reason. Version
@@ -57,7 +57,7 @@ in the tree that is worked in.
 | map.json | 98 |
 | model.json | 66 |
 | node.json | 49 |
-| placement.json | 43 |
+| placement.json | 48 |
 | raft.json | 48 |
 | voters.json | 19 |
 

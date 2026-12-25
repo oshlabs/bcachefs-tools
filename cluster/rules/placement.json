@@ -27,8 +27,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "Apart::Rack => (self.stores.iter().map(racked).sum(), on(t, store)),",
-          "Apart::Rack => (0, on(t, store)),"
+          "Apart::Rack => rack(id, n),",
+          "Apart::Rack => (None::<&str>, Some(*id)),"
         ]
       ]
     },
@@ -37,8 +37,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "Apart::Rack => (self.stores.iter().map(racked).sum(), on(t, store)),",
-          "Apart::Rack => (self.stores.iter().map(racked).sum(), 0),"
+          "Apart::Host | Apart::Rack => (short, self.beside(t, self.stores[&store].rack), on(t, store)),",
+          "Apart::Host => (short, self.beside(t, self.stores[&store].rack), on(t, store)),\n            Apart::Rack => (short, self.beside(t, self.stores[&store].rack), 0),"
         ]
       ]
     },
@@ -47,8 +47,12 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "Apart::Host => (0, on(t, store)),",
-          "Apart::Host => (0, 0),"
+          "            Apart::Disk => (short, 0, 0),\n            Apart::Host | Apart::Rack => (short,",
+          "            Apart::Disk | Apart::Host => (short, 0, 0),\n            Apart::Rack => (short,"
+        ],
+        [
+          "            Apart::Disk => 0,\n            Apart::Host | Apart::Rack => self.in_rack(t, rack).0,",
+          "            Apart::Disk | Apart::Host => 0,\n            Apart::Rack => self.in_rack(t, rack).0,"
         ]
       ]
     },
@@ -57,8 +61,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "Apart::Disk => (0, 0),",
-          "Apart::Disk => (0, on(t, store)),"
+          "Apart::Disk => (short, 0, 0),",
+          "Apart::Disk => (short, 0, on(t, store)),"
         ]
       ]
     },
@@ -67,8 +71,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "on(t, *id) < n.about.max_copies.max(1) as u32;",
-          "on(t, *id) < 200;"
+          "let (disks, weight) = (n.about.max_copies.max(1) as u32, n.about.capacity.max(1) as u128);",
+          "let (disks, weight) = (200, n.about.capacity.max(1) as u128);"
         ]
       ]
     },
@@ -77,8 +81,22 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "let furthest = move |(id, n): &&(NodeId, &Node)| Some(self.near(t, *id, n)) == least;",
-          "let furthest = move |(id, n): &&(NodeId, &Node)| Some(self.near(t, *id, n)) >= least;"
+          "&& Some(self.near(t, store)) == least",
+          "&& Some(self.near(t, store)) >= least"
+        ],
+        [
+          "if self.beside(t, rack) == least.1 {",
+          "if self.beside(t, rack) >= least.1 {"
+        ]
+      ]
+    },
+    {
+      "name": "with a copy in every rack the next goes to a store that has one",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "touched().filter(free).map(|rack| self.beside(t, rack)).min()",
+          "None"
         ]
       ]
     },
@@ -87,8 +105,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          ".find(|store| left.contains_key(store))",
-          ".find(|_| false)"
+          "left.keys().copied().find(|store| self.open(&t, least, *store))",
+          "left.keys().copied().find(|_| false)"
         ]
       ]
     },
@@ -97,8 +115,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "weight: n.about.capacity.max(1) as u128, load: 0",
-          "weight: 1, load: 0"
+          "let (disks, weight) = (n.about.max_copies.max(1) as u32, n.about.capacity.max(1) as u128);",
+          "let (disks, weight) = (n.about.max_copies.max(1) as u32, 1);"
         ]
       ]
     },
@@ -107,8 +125,28 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "((a.load + 1) * b.weight).cmp(&((b.load + 1) * a.weight))",
-          "((b.load + 1) * a.weight).cmp(&((a.load + 1) * b.weight))"
+          "((self.load + 1) * other.weight).cmp(&((other.load + 1) * self.weight))",
+          "((other.load + 1) * self.weight).cmp(&((self.load + 1) * other.weight))"
+        ]
+      ]
+    },
+    {
+      "name": "in a rack a copy goes to the store that is furthest above its share",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "order.racks[rack].iter().find(|(_, store)| self.open(t, Some(least), *store))",
+          "order.racks[rack].iter().rev().find(|(_, store)| self.open(t, Some(least), *store))"
+        ]
+      ]
+    },
+    {
+      "name": "a rack is taken for as full as it was before copies moved",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "        self.firsts.remove(stores.first().expect(\"a store of the rack\"));\n        stores.remove(&(was, store));\n        stores.insert((is, store));\n        self.firsts.insert(*stores.first().expect(\"a store of the rack\"));",
+          "        stores.remove(&(was, store));\n        stores.insert((is, store));"
         ]
       ]
     },
@@ -117,18 +155,38 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "        pool.even(&mut targets);\n",
+          "        pool.even(&mut targets, home);\n",
           ""
         ]
       ]
     },
     {
-      "name": "a copy moves from a store that has none of the group",
+      "name": "a store gives a copy of a group that it has none of",
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "t.contains_key(&from) && self.open(&without).any(|store| store == to)",
-          "self.open(&without).any(|store| store == to)"
+          "let t = targets.get(&groups[at]).filter(|t| t.contains_key(&from))?;",
+          "let t = targets.get(&groups[at])?;"
+        ]
+      ]
+    },
+    {
+      "name": "a store gives the groups first that it leads",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "for leads in [false, true] {",
+          "for leads in [true, false] {"
+        ]
+      ]
+    },
+    {
+      "name": "a store that had no copy to give is not asked again",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "            if !moved {\n                return;\n            }",
+          "            return;"
         ]
       ]
     },
@@ -317,8 +375,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)",
-          "        (false, in_rack, on_store)"
+          "let short = t.len() < self.policy.min as usize && t.contains_key(&store);",
+          "let short = false;"
         ]
       ]
     },
@@ -327,8 +385,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)",
-          "        (t.len() + 1 < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)"
+          "let short = t.len() < self.policy.min as usize && t.contains_key(&store);",
+          "let short = t.len() + 1 < self.policy.min as usize && t.contains_key(&store);"
         ]
       ]
     },
@@ -337,8 +395,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)",
-          "        (t.contains_key(&store), in_rack, on_store)"
+          "let short = t.len() < self.policy.min as usize && t.contains_key(&store);",
+          "let short = t.contains_key(&store);"
         ]
       ]
     },
@@ -367,8 +425,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "            (leads[store] * copies) as i128 - (groups * self.shares[store].load) as i128",
-          "            (leads[store] * copies) as i128 - (groups * copies / self.shares.len() as u128) as i128"
+          "(leads[store] * copies) as i128 - (groups * self.stores[store].load) as i128",
+          "(leads[store] * copies) as i128 - (groups * copies / self.stores.len() as u128) as i128"
         ]
       ]
     },
@@ -377,8 +435,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "            *t.keys().min_by_key(|store| above(leads, store)).expect(\"a store of the target\")",
-          "            *self.shares.keys().min_by_key(|store| above(leads, store)).expect(\"a store of the target\")"
+          "*t.keys().min_by_key(|store| above(leads, store)).expect(\"a store of the target\")",
+          "*self.stores.keys().min_by_key(|store| above(leads, store)).expect(\"a store of the target\")"
         ]
       ]
     },

@@ -50,4 +50,12 @@ exclude_re = [
     # No entry deletes a map and sets a key of it: what changed a key is
     # never the entry that deleted its map.
     'replace > with >= in Group::finds',
+
+    # The racks whose first store is no better than the one found would
+    # be looked through as well: the same store, at a cost.
+    'replace < with (==|<=) in Pool::first',
+
+    # A store would be looked for where the lowest of them comes no
+    # closer: there is none, at a cost.
+    'replace && with \|\| in Pool::even',
 ]
