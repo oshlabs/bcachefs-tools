@@ -183,6 +183,36 @@
       ]
     },
     {
+      "name": "a primary has as many reads at its store as are asked of it",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "if lead.reads.len() >= self.tuning.queue {",
+          "if false {"
+        ]
+      ]
+    },
+    {
+      "name": "a primary has one read more at its store than it may",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "if lead.reads.len() >= self.tuning.queue {",
+          "if lead.reads.len() > self.tuning.queue {"
+        ]
+      ]
+    },
+    {
+      "name": "a read that comes again while the store has it is taken for another",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        if lead.reads.values().any(|(read, _)| *read == id) {\n            return;\n        }\n",
+          ""
+        ]
+      ]
+    },
+    {
       "name": "below the minimum a group commits",
       "file": "cluster/core/group.rs",
       "edits": [
