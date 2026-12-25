@@ -15,8 +15,8 @@ here first. Rule and invariant numbers are the protocol's.
 
 - **The authority** is one sequence of maps. A command makes the next map in
   one step, so Raft is not modelled. Every command of protocol 2.2 that
-  touches a group is there; a shrink may happen whenever it leaves the
-  group its minimum in sync and up, whoever asks.
+  touches a group is there, but for a pool's policy; a shrink may happen
+  whenever it leaves the group its minimum in sync and up, whoever asks.
 - **A lease** is, in `group.qnt`, a flag. A node gets it with a heartbeat,
   which also brings it the current map, and loses it when its own clock says
   so, at the latest when the authority marks the node down. That last part
@@ -60,11 +60,12 @@ here first. Rule and invariant numbers are the protocol's.
   replica that would not hold the object whole. The invariants compare the
   nodes with it.
 
-Not modelled: the operator's overrides (3.5, 2.5), splitting a group (6),
-the voters of the authority (2.5), preconditions and the entries of
-refused operations (3.3), the pieces that an object is fetched in (4.3),
-and anything about progress. The models check safety only. The lease
-model follows a node until it is marked down, not beyond.
+Not modelled: the operator's overrides (3.5, 2.5), a pool's policy that
+changes (3.5: the minimum is one for a run), splitting a group (6), the
+voters of the authority (2.5), preconditions and the entries of refused
+operations (3.3), the pieces that an object is fetched in (4.3), and
+anything about progress. The models check safety only. The lease model
+follows a node until it is marked down, not beyond.
 
 ## Invariants
 
