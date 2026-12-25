@@ -2301,6 +2301,36 @@
           "                    self.acknowledge(out);\n"
         ]
       ]
+    },
+    {
+      "name": "a replica whose node is down is sent again for as long as it is silent",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "let (end, again) = (self.end, (!self.config.down.contains(&node)).then_some(now + self.tuning.resend));",
+          "let (end, again) = (self.end, Some(now + self.tuning.resend));"
+        ]
+      ]
+    },
+    {
+      "name": "an entry that is written has a replica whose node is down sent again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            if !self.config.down.contains(node) {\n                peer.resend = peer.resend.or(Some(now + self.tuning.resend));\n            }",
+          "            peer.resend = peer.resend.or(Some(now + self.tuning.resend));"
+        ]
+      ]
+    },
+    {
+      "name": "a member whose node is up again waits for the clock",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "let back = |node: &NodeId| before.down.contains(node) && !self.config.down.contains(node);",
+          "let back = |node: &NodeId| self.config.learns(node) && !before.learns(node);"
+        ]
+      ]
     }
   ]
 }
