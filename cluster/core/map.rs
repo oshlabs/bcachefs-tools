@@ -216,6 +216,18 @@ impl Group {
         self.in_sync().filter(|n| *n != node && nodes.get(n).is_some_and(|n| n.up)).count()
     }
 
+    /// Who is to lead the group before whom, the lower the sooner: its
+    /// home, then the others that the target keeps, then the rest (5).
+    pub fn rank(&self, node: NodeId) -> u8 {
+        if node == self.home {
+            0
+        } else if self.target.contains_key(&node) {
+            1
+        } else {
+            2
+        }
+    }
+
     /// Whether the group is where placement is taking it.
     pub fn placed(&self) -> bool {
         let there = |(n, copies): (&NodeId, &u8)| {
@@ -1673,6 +1685,9 @@ mod tests {
         b.pool(2, &[(&[(1, 1), (2, 1)], 2)]);
         // A pool is made with each group led from where it is to be
         assert_eq!(b.group(0).home, n(2));
+        // 5: that store leads before the others of the target, and those
+        // before the rest
+        assert_eq!([1, 2, 3].map(|id| b.group(0).rank(n(id))), [1, 0, 2]);
 
         let target = |to: &[u32], home: u32| {
             Change::Target { group: g(0), target: to.iter().map(|id| (n(*id), 1)).collect(), home: n(home) }

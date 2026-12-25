@@ -87,8 +87,8 @@ pub struct Config {
     /// Of the pool: with fewer in sync the group commits nothing, and with
     /// fewer of them up it takes no write and lets no member go (3.5).
     pub min:      u8,
-    /// The group is to go to another member: its target has no place for
-    /// its primary, and has one for a member that is in sync and up (5).
+    /// The group is to go to another member: one that is to lead it before
+    /// its primary is in sync and up (5).
     pub leave:    bool,
 }
 
@@ -148,6 +148,10 @@ pub struct Tuning {
     /// How many names the store is asked for at a time: of what a backfill
     /// compares (4.4), and of what is missing when the node starts.
     pub names:  u32,
+    /// For how long a group has been as it is before its primary lets it go
+    /// to a member that is to lead before it (5): a store that fails again
+    /// and again gets no group back.
+    pub steady: Duration,
 }
 
 /// What the store holds of a replica when its node starts.
@@ -295,6 +299,10 @@ struct Lead {
     /// was asked for. Its answer is the next epoch. A learner that it was
     /// asked to promote counts from then on (3.5).
     wanted:  Option<Want>,
+    /// 5: when the group will have been as it is for long enough to let it
+    /// go: since this primary took it in this epoch, and since a member last
+    /// started again or came back. None once that is so.
+    steady:  Option<Instant>,
 }
 
 /// Where a replica is with asking the others for an object (4.3): the one
@@ -500,7 +508,7 @@ impl Group {
         let waited = |node: &NodeId| lead.wanted.is_none() && self.config.spares(node);
         let slow = |node: &NodeId, peer: &Peer| peer.slow.filter(|_| waited(node)).map(|(_, at)| at);
         let peers = lead.peers.iter().flat_map(|(node, peer)| [peer.tell, peer.resend, slow(node, peer)]).flatten();
-        peers.chain(asks).min()
+        peers.chain(asks).chain(lead.steady.filter(|_| self.config.leave)).min()
     }
 
     fn epoch_at(&self, seq: u64) -> Epoch {
@@ -547,6 +555,7 @@ impl Group {
             reads: BTreeMap::new(),
             scans: BTreeMap::new(),
             wanted: None,
+            steady: Some(now + self.tuning.steady),
             ..was
         };
         if !lead.serving && lead.held.is_empty() && lead.loading.is_none() {
@@ -581,6 +590,11 @@ impl Group {
                 } else if back(node) {
                     peer.resend = Some(now);
                 }
+            }
+            // 5: such a member may not stay
+            let anew = self.config.replicas.keys().any(|node| started(node) || back(node));
+            if let Some(lead) = self.lead.as_mut().filter(|_| anew) {
+                lead.steady = Some(now + self.tuning.steady);
             }
             self.rounds(now, out);
         }
@@ -1182,7 +1196,7 @@ impl Group {
         if self.config.up().count() < self.config.min as usize {
             // It could not commit it, and has no member taken out for it
             Some(Error::BelowMinimum)
-        } else if self.config.leave {
+        } else if self.leaves() {
             // It takes on nothing more, so that it can let the group go
             Some(Error::Busy)
         } else {
@@ -1247,7 +1261,7 @@ impl Group {
     /// that is to let the group go does so when it has nothing left to
     /// commit.
     fn want(&mut self, now: Instant, out: &mut Out) {
-        let idle = self.commit == self.end;
+        let (idle, leaves) = (self.commit == self.end, self.leaves());
         let Group { config, lead, .. } = self;
         let lead = lead.as_mut().expect("it leads");
         let late = |peer: &Peer| peer.slow.is_some_and(|(_, at)| at <= now);
@@ -1258,11 +1272,18 @@ impl Group {
         let upto = if lead.serving { self.commit } else { self.end };
         let filled = |node: &NodeId, peer: &Peer| config.learns(node) && peer.filled.is_some_and(|at| at >= upto);
         let promote = lead.peers.iter().find(|(node, peer)| filled(node, peer)).map(|(node, _)| Want::Promote(*node));
-        let release = (config.leave && idle).then_some(Want::Release);
+        let release = (leaves && idle).then_some(Want::Release);
         if lead.wanted.is_none() {
             lead.wanted = shrink.or(promote).or(release);
             out.want.extend(lead.wanted);
         }
+    }
+
+    /// 5: whether the primary is to let the group go: a member that is to
+    /// lead before it is in sync and up, and the group has been as it is for
+    /// a while.
+    fn leaves(&self) -> bool {
+        self.config.leave && self.lead.as_ref().is_some_and(|lead| lead.steady.is_none())
     }
 
     /// Whether the primary may write another entry: it serves (G8), the
@@ -1583,6 +1604,7 @@ impl Group {
             (peer.tell, peer.resend) = (None, peer.resend.or(again));
             self.feed(now, lease, node, out);
         }
+        self.lead.as_mut().expect("it leads").steady.take_if(|at| *at <= now);
         if let Some(lead) = self.lead.as_mut().filter(|_| now >= lease) {
             // A member is slow that keeps the primary waiting, not one that
             // the primary sent nothing
@@ -1684,7 +1706,8 @@ mod tests {
         let (resend, idle, slow) = (ms(100), ms(10), ms(1000));
         let (kept, repeat) = (100, ms(60_000));
         let (window, bytes, queue, chunk, pieces, piece) = (4, 1 << 20, 2, 2, 2, 1 << 20);
-        Tuning { resend, idle, slow, window, bytes, queue, chunk, pieces, piece, kept, repeat, names: 2 }
+        let (names, steady) = (2, ms(0));
+        Tuning { resend, idle, slow, window, bytes, queue, chunk, pieces, piece, kept, repeat, names, steady }
     }
 
     fn held(loaded: Loaded, log: Vec<Entry>) -> Held {
@@ -3828,6 +3851,7 @@ mod tests {
         // the primary is to let the group go,
         b.ask(4, expects("a", Expect::Present));
         b.at(1, |group, now, _, out| group.configure(now, Config { leave: true, ..config(1) }, out));
+        b.pass(ms(0));
         b.hand(1);
         b.at(1, |group, now, _, out| group.configure(now, config(1), out));
         // G9: or the blob that it changes part of is whole no more
@@ -4484,6 +4508,54 @@ mod tests {
         assert_eq!((&b.replies[2..], &b.wants), (&[(rid(1), written(1, 1))][..], &vec![(n(1), Want::Release)]));
         b.pass(ms(5000));
         assert_eq!(b.wants.len(), 1);
+    }
+
+    #[test]
+    fn a_primary_lets_the_group_go_when_it_has_been_as_it_is_for_a_while() {
+        let leave = |epoch: u64| Config { leave: true, ..config(epoch) };
+        let bench = || Bench::with(Tuning { steady: ms(500), ..tuning() });
+        fn lets_go_after(b: &mut Bench, rest: u64) -> bool {
+            b.pass(ms(rest - 1));
+            let held = b.wants.is_empty();
+            b.pass(ms(1));
+            held && b.wants == [(n(1), Want::Release)]
+        }
+
+        // 5: until then it serves as before
+        let mut b = bench();
+        let start = b.now;
+        b.settle();
+        assert_eq!(b.group(1).deadline(), None);
+        b.at(1, |group, now, _, out| group.configure(now, leave(1), out));
+        assert_eq!(b.group(1).deadline(), Some(start + ms(500)));
+        b.ask(1, put("a", "x"));
+        b.settle();
+        assert_eq!(b.replies, [(rid(1), written(1, 1))]);
+        assert!(lets_go_after(&mut b, 480));
+        assert_eq!(b.group(1).deadline(), None);
+
+        // A member that has started again, or whose node is up again, may
+        // not stay: the group is as it is from then on,
+        let mut b = bench();
+        b.at(1, |group, now, _, out| group.configure(now, leave(1), out));
+        b.pass(ms(300));
+        let mut again = leave(1);
+        again.replicas.insert(n(2), (Role::InSync, Incarnation(2)));
+        b.at(1, |group, now, _, out| group.configure(now, again, out));
+        assert!(lets_go_after(&mut b, 500));
+
+        let mut b = bench();
+        let down = Config { down: [n(3)].into(), min: 3, ..leave(2) };
+        b.at(1, |group, now, _, out| group.configure(now, down, out));
+        b.pass(ms(300));
+        b.at(1, |group, now, _, out| group.configure(now, Config { min: 3, ..leave(2) }, out));
+        assert!(lets_go_after(&mut b, 500));
+
+        // and so it is from the start of an epoch
+        let mut b = bench();
+        b.pass(ms(300));
+        b.at(1, |group, now, _, out| group.configure(now, leave(2), out));
+        assert!(lets_go_after(&mut b, 500));
     }
 
     #[test]

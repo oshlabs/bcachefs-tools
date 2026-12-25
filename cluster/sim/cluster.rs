@@ -82,6 +82,9 @@ const ELECTION: Duration = Duration::from_millis(400);
 /// A member is taken for slow a little before the map would have its node
 /// down, as with the times of protocol.md, 9.
 const SLOW: Duration = Duration::from_millis(1600);
+/// A group goes to the store that is to lead it when it has been as it is
+/// for this long: longer than a node takes to go down for the map.
+const STEADY: Duration = Duration::from_millis(2000);
 /// How many objects the replicas of a node fetch at one time, where each
 /// fetches two: fewer than two replicas would.
 const FETCHES: usize = 3;
@@ -105,7 +108,8 @@ fn config(tries: u32) -> node::Config {
     let fast = 1_000_000 + settings().rho as u64;
     let (kept, repeat) = (4, ms(2 * 100 * tries as u64).scale_up(fast, 2_000_000 - fast));
     let (queue, chunk, pieces, piece, names) = (4, 3, 2, PIECE, 2);
-    let group = Tuning { resend, idle, slow: SLOW, window, bytes, queue, chunk, pieces, piece, kept, repeat, names };
+    let (slow, steady) = (SLOW, STEADY);
+    let group = Tuning { resend, idle, slow, window, bytes, queue, chunk, pieces, piece, kept, repeat, names, steady };
     node::Config { authority, group, limits: limits(), fetches: FETCHES }
 }
 
@@ -556,8 +560,8 @@ fn newest(w: &World<Party>) -> &Map {
     maps.max_by_key(|map| map.epoch()).expect("a node that is up")
 }
 
-/// Whether every group is led by its primary, on a store that is to keep
-/// it.
+/// Whether every group is led by its primary, and that is not to let it
+/// go.
 fn led(w: &World<Party>) -> bool {
     let map = newest(w);
     map.groups().iter().all(|(id, g)| {
@@ -1619,19 +1623,20 @@ pub fn run(seed: u64) -> Outcome {
 }
 
 /// One run: two stores with a pool of two copies that asks for one of them
-/// in sync, and a witness, under load. The store that leads the groups is
-/// lost: for five seconds, or with @long until the other has dropped from
-/// its logs what follows the last entries of the first. The map has it
-/// down, the other store has it taken out of the in-sync sets and serves
-/// the groups alone (doc/cluster/protocol.md, 3.5). When the first is back
-/// it is a learner of them, and in sync again when it holds what the other
-/// does: a group whose logs join nowhere by a backfill, and no group by
-/// more than one.
+/// in sync, and a witness, under load. Each store has come to lead a group,
+/// and the first is lost: for five seconds, or with @long until the other
+/// has dropped from its logs what follows the last entries of the first.
+/// The map has it down, the other store has it taken out of the in-sync
+/// sets and serves the groups alone (doc/cluster/protocol.md, 3.5). When
+/// the first is back it is a learner of them, and in sync again when it
+/// holds what the other does: a group whose logs join nowhere by a
+/// backfill, and no group by more than one. Then it leads its group again
+/// (5).
 fn lost(seed: u64, long: bool) -> Outcome {
     let mut rng = Rng::new(seed);
     let mut c = Cluster::new(&mut rng, seed, 2, true, (2, 1), TRIES);
     let (first, second) = (NodeId(1), NodeId(2));
-    c.load(&mut rng, 2 * SEC);
+    c.load_until(&mut rng, "a group is not where it is to be", placed);
     c.w.crash(first);
     c.load(&mut rng, 5 * SEC);
     let groups = newest(&c.w).groups().len();
@@ -1657,7 +1662,7 @@ fn lost(seed: u64, long: bool) -> Outcome {
     }
     c.serves(&mut rng);
     let out = c.quiet(&mut rng);
-    assert_eq!((out.moved, out.shrunk, out.promoted), (2, 2, 2));
+    assert_eq!((out.moved, out.shrunk, out.promoted), (3, 2, 2));
     let backfilled = out.backfilled;
     assert!((apart..=groups).contains(&backfilled), "{backfilled} backfills of {groups} groups, {apart} of them apart");
     out
@@ -1738,18 +1743,21 @@ pub fn mends(seed: u64) -> Outcome {
 }
 
 /// One run: as failover(), with a pool that asks for both copies in sync.
-/// The store that the groups go to has the lost one taken out of no set,
+/// The store that has the groups then has the lost one taken out of no set,
 /// and commits nothing. When the first is back the groups go on with both
-/// in sync, and it had nothing to recover (doc/cluster/protocol.md, 3.5).
+/// in sync, it had nothing to recover (doc/cluster/protocol.md, 3.5), and
+/// it leads its group again.
 pub fn waits(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
     let mut c = Cluster::new(&mut rng, seed, 2, true, (2, 2), TRIES);
     let (first, second) = (NodeId(1), NodeId(2));
-    c.load(&mut rng, 2 * SEC);
+    c.load_until(&mut rng, "a group is not where it is to be", placed);
     c.w.crash(first);
+    // What the first store acknowledged before that may be on its way
+    c.load(&mut rng, SEC);
     let committed = |c: &Cluster| c.check.history.logs.values().map(Vec::len).sum::<usize>();
     let before = committed(&c);
-    c.load(&mut rng, 5 * SEC);
+    c.load(&mut rng, 4 * SEC);
     for (id, g) in newest(&c.w).groups() {
         let is = (g.primary(), g.in_sync().collect::<Vec<_>>());
         assert_eq!(is, (Some(second), vec![first, second]), "{id:?}, with the first store lost");
@@ -1758,7 +1766,7 @@ pub fn waits(seed: u64) -> Outcome {
 
     c.w.start(first);
     let out = c.quiet(&mut rng);
-    assert_eq!((out.moved, out.shrunk), (2, 0));
+    assert_eq!((out.moved, out.shrunk), (3, 0));
     out
 }
 
@@ -1774,7 +1782,7 @@ pub fn lowers(seed: u64) -> Outcome {
     let policy = move |min: u8| Change::SetPolicy { pool, policy: Policy { copies: 2, min, apart: Apart::Host } };
     let members = |w: &World<Party>| newest(w).groups().values().map(|g| g.in_sync().count()).collect::<Vec<_>>();
     let min = |w: &World<Party>| newest(w).pools()[&pool].policy.min;
-    c.load(&mut rng, 2 * SEC);
+    c.load_until(&mut rng, "a group is not where it is to be", placed);
     c.w.crash(first);
     c.load(&mut rng, 3 * SEC);
 
@@ -1796,10 +1804,10 @@ pub fn lowers(seed: u64) -> Outcome {
 
 /// One run: two stores without a witness, which is what a cluster is left
 /// as when its witness is lost (doc/cluster/protocol.md, 2.5), under load.
-/// One of the two votes. While it is away the other serves nothing, and
-/// when it is back the groups go on with both in sync. Then the other is
-/// lost, and the one that votes has it taken out and serves the groups
-/// alone.
+/// One of the two votes, and each has come to lead a group. While the one
+/// that votes is away the other serves nothing, and when it is back the
+/// groups go on with both in sync. Then the other is lost, and the one that
+/// votes has it taken out and serves the groups alone.
 pub fn pair(seed: u64) -> Outcome {
     let mut rng = Rng::new(seed);
     let mut c = Cluster::new(&mut rng, seed, 2, false, (2, 1), TRIES);
@@ -1810,14 +1818,15 @@ pub fn pair(seed: u64) -> Outcome {
         newest(&c.w).groups().values().map(|g| (g.primary(), g.in_sync().collect())).collect()
     };
 
-    c.load(&mut rng, 2 * SEC);
-    c.w.crash(voter);
+    c.load_until(&mut rng, "a group is not where it is to be", placed);
+    // What the voter has made of the map may be on its way to the other
     let epoch = newest(&c.w).epoch();
+    c.w.crash(voter);
     c.load(&mut rng, 4 * SEC);
     let (alone, now) = (host(&c.w, other), c.w.local(other));
     let leads = |id: &GroupId| alone.node.group(*id).is_some_and(|g| g.leads(now, alone.node.authority().lease()));
     assert!(!newest(&c.w).groups().keys().any(leads), "{other:?} leads a group, and the voter is away");
-    assert_eq!(newest(&c.w).epoch(), epoch, "the map has changed without its voter");
+    assert!(newest(&c.w).epoch() <= epoch, "the map has changed without its voter");
 
     c.w.start(voter);
     c.load(&mut rng, 4 * SEC);

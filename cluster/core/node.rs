@@ -77,15 +77,15 @@ fn config(map: &Map, id: GroupId) -> Option<group::Config> {
     let group = map.groups().get(&id)?;
     let up = |node: &NodeId| map.nodes()[node].up;
     let primary = group.released.is_none().then_some(group.named);
-    let kept = |node: &NodeId| group.target.contains_key(node) && up(node);
-    let moves = primary.is_some_and(|named| !group.target.contains_key(&named.node));
+    // 5: a member that is to lead before the primary is in sync and up
+    let sooner = |node: NodeId| group.in_sync().any(|other| up(&other) && group.rank(other) < group.rank(node));
     Some(group::Config {
         epoch:    group.epoch,
         primary,
         replicas: group.replicas.iter().map(|(node, r)| (*node, (r.role, map.nodes()[node].incarnation))).collect(),
         down:     group.replicas.keys().copied().filter(|node| !up(node)).collect(),
         min:      map.pools()[&id.pool].policy.min,
-        leave:    moves && group.in_sync().any(|node| kept(&node)),
+        leave:    primary.is_some_and(|named| sooner(named.node)),
     })
 }
 
@@ -504,9 +504,10 @@ mod tests {
             authority::Config { election: ms(1000), round: ms(100), retain: 64, batch: 16, retry: ms(300), fills: 2 };
         let (resend, idle, slow) = (ms(200), ms(20), ms(5000));
         let (window, bytes, queue, chunk, pieces, piece) = (8, 1 << 20, 8, 4, 2, 1 << 20);
-        let (kept, repeat, names) = (100, ms(60_000), 2);
-        let group =
-            group::Tuning { resend, idle, slow, window, bytes, queue, chunk, pieces, piece, kept, repeat, names };
+        let (kept, repeat, names, steady) = (100, ms(60_000), 2, ms(600_000));
+        let group = group::Tuning {
+            resend, idle, slow, window, bytes, queue, chunk, pieces, piece, kept, repeat, names, steady,
+        };
         Config { authority, group, limits: Limits { payload: 16, ..Limits::default() }, fetches: 3 }
     }
 
@@ -958,7 +959,8 @@ mod tests {
 
     #[test]
     fn a_store_gives_its_word_again_when_its_group_has_changed() {
-        let mut b = Bench::of(2, cfg(), 2);
+        let group = group::Tuning { steady: ms(1000), ..cfg().group };
+        let mut b = Bench::of(2, Config { group, ..cfg() }, 2);
         b.pool(1, &[1]);
         // The first store is to go. What the second asks of the leader is
         // lost, and is of an epoch that is past when the group has come to it
@@ -1096,17 +1098,21 @@ mod tests {
             config(&map, g(0)).expect("a group of the map")
         };
         let on = |nodes: &[u32]| nodes.iter().map(|id| (n(*id), 1)).collect();
-        let target = |nodes: &[u32]| Change::Target { group: g(0), target: on(nodes), home: n(nodes[0]) };
+        let target = |nodes: &[u32], home: u32| Change::Target { group: g(0), target: on(nodes), home: n(home) };
         let down = |node: u32| Change::Down { node: n(node), primaries: BTreeMap::new() };
-        let epoch = b.map(1).groups()[&g(0)].epoch;
+        let shrink = |node: u32| Change::Shrink { group: g(0), epoch: b.map(1).groups()[&g(0)].epoch, node: n(node) };
+        let release = Change::Release { group: g(0), epoch: b.map(1).groups()[&g(0)].epoch };
 
-        // 5: the target has no place for the primary,
-        assert!(with(&[target(&[2, 3])]).leave && !with(&[target(&[1, 2])]).leave);
-        // and has one for a member that is in sync and up
-        assert!(with(&[target(&[2, 3]), down(2)]).leave && !with(&[target(&[2]), down(2)]).leave);
-        assert!(!with(&[Change::Shrink { group: g(0), epoch, node: n(2) }, target(&[2])]).leave);
+        // 5: the target has no place for the primary, or has another lead
+        // the group,
+        assert!(with(&[target(&[2, 3], 2)]).leave && with(&[target(&[1, 2], 2)]).leave);
+        assert!(!with(&[target(&[1, 2], 1)]).leave);
+        // and a member that comes before the primary is in sync and up
+        assert!(with(&[target(&[2, 3], 2), down(2)]).leave && !with(&[target(&[2], 2), down(2)]).leave);
+        assert!(!with(&[target(&[1, 2], 2), down(2)]).leave);
+        assert!(!with(&[shrink(2), target(&[2], 2)]).leave && !with(&[shrink(2), target(&[1, 2], 2)]).leave);
         // A group that nobody leads has nobody to let it go
-        assert!(!with(&[Change::Release { group: g(0), epoch }, target(&[2, 3])]).leave);
+        assert!(!with(&[release, target(&[2, 3], 2)]).leave);
 
         let config = with(&[down(2), down(3)]);
         assert_eq!((config.down, config.replicas.len()), ([n(2), n(3)].into(), 3));
@@ -1177,7 +1183,8 @@ mod tests {
 
     #[test]
     fn a_primary_lets_go_of_a_group_that_is_to_leave_its_node() {
-        let mut b = Bench::new(4);
+        let group = group::Tuning { steady: ms(1000), ..cfg().group };
+        let mut b = Bench::with(4, Config { group, ..cfg() });
         let replicas: BTreeMap<NodeId, u8> = (1..=3).map(|id| (n(id), 1)).collect();
         let policy = Policy { copies: 3, min: 2, apart: Apart::Host };
         b.change(Change::CreatePool { name: "data".into(), key: KEY, policy, groups: vec![(replicas, n(1))] });
@@ -1191,6 +1198,24 @@ mod tests {
         assert!(next == n(2) || next == n(3), "{next:?} leads");
         b.ask(next.0, 2, put("a", "y"));
         assert_eq!(b.told(), [(next.0, reply(2, b.written(0, 2)))]);
+    }
+
+    #[test]
+    fn a_group_goes_to_the_store_that_is_to_lead_it_when_it_has_been_as_it_is_for_a_while() {
+        let group = group::Tuning { steady: ms(4000), ..cfg().group };
+        let mut b = Bench::with(3, Config { group, ..cfg() });
+        b.pool(2, &[1, 1]);
+        let groups = |b: &Bench| [0, 1].map(|index| b.map(1).groups()[&g(index)].clone());
+        let led = |b: &Bench| groups(b).map(|group| group.primary().expect("a primary").0);
+
+        // 5: placement has the second store lead a group, as the first does
+        assert_eq!((groups(&b).map(|group| group.home), led(&b)), ([n(2), n(1)], [1, 1]));
+        b.run(2500);
+        assert_eq!(led(&b), [1, 1]);
+        b.run(2000);
+        assert_eq!(led(&b), [2, 1]);
+        b.ask(2, 1, put(&name(0), "x"));
+        assert_eq!(b.told(), [(2, reply(1, b.written(0, 1)))]);
     }
 
     #[test]

@@ -265,10 +265,10 @@ impl Lead {
         }
 
         // A group goes to a node that this command leaves as it is, and
-        // of those to one that placement keeps
+        // of those to the one that is to lead it before the others (5)
         let fit = |n: &NodeId| map.nodes()[n].up && !going.contains(n) && !starting.contains_key(n);
         let heir = |g: &Group, but: Option<NodeId>| {
-            g.in_sync().filter(|n| Some(*n) != but && fit(n)).min_by_key(|n| !g.target.contains_key(n))
+            g.in_sync().filter(|n| Some(*n) != but && fit(n)).min_by_key(|n| g.rank(*n))
         };
         let heirs = |of: NodeId, itself: bool| -> BTreeMap<GroupId, NodeId> {
             map.groups().iter()
@@ -1857,6 +1857,22 @@ mod tests {
     }
 
     #[test]
+    fn the_leader_names_the_store_that_placement_has_lead_a_group() {
+        let mut b = Bench::new(2);
+        let policy = Policy { copies: 2, min: 1, apart: Apart::Host };
+        let groups = vec![(stores(&[(1, 1), (2, 1)]), n(1)); 2];
+        let pool = Change::CreatePool { name: "pool".into(), key: HashKey([0; 16]), policy, groups };
+        assert_eq!(b.ask(1, vec![pool]), [Ok(())]);
+
+        // The copies are where they are to be, and the second store is to
+        // lead as many groups as the first. The primary has to let go
+        let homes: Vec<NodeId> = b.led().groups().values().map(|g| g.home).collect();
+        assert_eq!(homes, [n(2), n(1)]);
+        assert!(b.led().groups().values().all(|g| g.placed() && g.primary() == Some(n(1))));
+        assert!(b.lead().moving.is_empty() && !b.lead().stale);
+    }
+
+    #[test]
     fn a_pool_that_keeps_another_policy_is_placed_again() {
         let mut b = Bench::new(3);
         stacked(&mut b, &[1]);
@@ -1938,6 +1954,35 @@ mod tests {
         b.crash(4);
         b.run(7000);
         assert_eq!(b.group().primary(), Some(n(3)));
+    }
+
+    #[test]
+    fn a_group_goes_to_the_store_that_is_to_lead_it_before_another_that_keeps_it() {
+        let led_from = |b: &mut Bench, home: u32| {
+            let target = Change::Target { group: g(0), target: stores(&[(1, 1), (2, 1), (3, 1)]), home: n(home) };
+            assert_eq!(b.ask(1, vec![target]), [Ok(())]);
+        };
+
+        // P2: when its primary has let it go,
+        let mut b = Bench::new(3);
+        b.pool(&[1, 2, 3]);
+        led_from(&mut b, 3);
+        assert_eq!(b.ask(1, vec![Change::Release { group: g(0), epoch: b.group().epoch }]), [Ok(())]);
+        b.run(1000);
+        assert_eq!(b.group().primary(), Some(n(3)));
+
+        // and when its primary is down, or has started again
+        for starts in [false, true] {
+            let mut b = Bench::new(3);
+            b.pool(&[2, 1, 3]);
+            led_from(&mut b, 3);
+            b.crash(2);
+            if starts {
+                b.start(2);
+            }
+            b.run(7000);
+            assert_eq!((b.group().primary(), b.led().nodes()[&n(2)].up), (Some(n(3)), starts));
+        }
     }
 
     #[test]

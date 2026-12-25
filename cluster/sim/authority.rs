@@ -462,7 +462,8 @@ pub(crate) fn undone(model: &Map, id: GroupId, dead: &BTreeSet<NodeId>) -> Optio
     steps.extend(strays.map(|node| Change::RemoveReplica { group, epoch, node: *node }));
     let down = g.in_sync().filter(|n| !model.nodes()[n].up);
     steps.extend(down.map(|node| Change::Shrink { group, epoch, node }));
-    if g.primary().is_some_and(|p| !kept(&p)) && g.in_sync().any(|n| kept(&n)) {
+    let sooner = |p: NodeId| g.in_sync().any(|n| model.nodes()[&n].up && g.rank(n) < g.rank(p));
+    if g.primary().is_some_and(sooner) {
         steps.push(Change::Release { group, epoch });
     }
 
@@ -550,7 +551,7 @@ impl Shells {
                 match (learner, more) {
                     (Some((node, _)), _) if leads => Some(Change::Promote { group, epoch, node: *node }),
                     (_, Some(copies)) => Some(Change::SetCopies { group, epoch, node: id, copies: *copies }),
-                    _ if leads && !g.target.contains_key(&id) && g.in_sync().any(|m| kept(&m)) => {
+                    _ if leads && g.in_sync().any(|m| up(&m) && g.rank(m) < g.rank(id)) => {
                         Some(Change::Release { group, epoch })
                     }
                     _ => None,
