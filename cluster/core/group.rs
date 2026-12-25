@@ -2799,7 +2799,7 @@ mod tests {
         assert_eq!(b.asked(1), [fetch("a"), fetch_from("a", 4)]);
         // 4.3: the store has not kept what it took: a media error
         b.lose(3, "a");
-        b.tell(3, piece_at("a", 1, 4, "4567", None));
+        b.tell(3, piece_at("a", 1, 4, "4567", Some(8)));
         b.hand(3);
         assert_eq!((b.asked(1), b.missing(3), b.group(3).fetching()), (vec![], vec![blob("a")], 1));
         b.pass(ms(100));
