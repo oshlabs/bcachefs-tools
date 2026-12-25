@@ -998,6 +998,14 @@ Defaults to start the simulation with; none is settled.
 - **Map deltas.** A client whose map is old is sent the whole map. A node
   has the authority's log, and could send what changed since the epoch
   that the client has.
+- **Targets read again.** The leader writes 256 targets into the map with
+  a command, and reads all of them again before the next (5), from a map
+  that has part of them by then. That takes its time, and it moves a
+  little more than one reading would: when one of 16 stores drains from
+  under 16,384 groups, 1,429 groups get another primary, where one
+  reading names 1,082 and the store led 1,024. A leader that kept what it
+  read, for as long as nothing else changed what the targets go by, would
+  save both.
 - **Reads below the minimum.** A primary that also led the configuration
   before, in the same incarnation, knows the group's commit point and could
   go on answering reads while its own entries wait. The first version does
