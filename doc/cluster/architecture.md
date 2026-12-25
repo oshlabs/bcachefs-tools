@@ -66,7 +66,14 @@ Because objects are stored in hash order, a group is a key range in the
 store, and splitting a group later moves no data.
 
 Every object carries a **version**: the id of the log entry that last
-changed it.
+changed it. A key of a map carries the version of the batch that set it.
+
+A write may come with a **precondition**: that its object is absent, that
+it is present, or that it is at a given version. A batch may say the same
+of keys of its map, of those that it changes and of others. A write whose
+precondition does not hold changes nothing, and its client is told so.
+Conditional requests of S3 and the exclusive use of a block image are made
+of these.
 
 Operations are atomic per object. There are no transactions across objects
 in the first version; S3 and the block device do not need them. A batch of

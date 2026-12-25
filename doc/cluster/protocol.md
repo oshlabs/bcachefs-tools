@@ -281,6 +281,17 @@ drops the tail and nothing has to be undone.
    the commit point that it knows, so that one that was lost on the way is
    sent again.
 
+A precondition says what the operation expects of its object, or a batch
+of keys of its map: that it is absent, that it is present, or that it is
+at a version. The primary holds it against the object at the end of its
+log, where the entry of the operation then is: nothing comes between the
+two. Of the entries that its store has yet to apply it knows what they
+change, and it asks the store for the rest. Until the store has answered,
+the operation keeps a place among the entries that wait to be committed. A
+primary that is missing the object (4.3) and holds no entry that says what
+is there has nothing to hold the precondition against: it tells the client
+to come again, or that the object is unfound (4.6).
+
 On each replica the synchronous disk waits are the write of the payload to
 data buckets, which small writes skip by carrying their payload in the
 entry, and one journal flush ([store.md](store.md#writes)). One instance
@@ -677,13 +688,14 @@ that puts it: it is asked once more, and has not answered if it is behind
 again. And a change of the group begins the asking anew.
 
 A read of an object that is unfound to the primary fails with an error of
-its own, and so does a change of part of it. Until then the client is told
-to come again. An entry that changes part of the object and waits to be
-committed is taken as it comes by a replica to which the object is
-unfound, and changes nothing there (G9). The object is there again when a
-client puts it, and gone when a client deletes it: either stands for the
-operator's word that it is lost. A choice between deleting it and going
-back to the newest version that any replica has is not built.
+its own, and so do a change of part of it and a write with a precondition
+on it (3.3). Until then the client is told to come again. An entry that
+changes part of the object and waits to be committed is taken as it comes
+by a replica to which the object is unfound, and changes nothing there
+(G9). The object is there again when a client puts it, and gone when a
+client deletes it, in either case without a precondition: that stands for
+the operator's word that it is lost. A choice between deleting it and
+going back to the newest version that any replica has is not built.
 
 The word of the others is of a moment, and the error is no verdict. A
 replica may get the object back after it has said that it is missing it:
@@ -810,7 +822,7 @@ For the specification and the simulator's checkers.
 | Raft messages | nodes | The authority's log: replicated among the voters, and sent by the leader to every other node of the map. |
 | Heartbeat, acknowledgement | node, leader | L1 to L3. |
 | Map request, map | client, any node | The epoch of the client's map; the epoch of the node's, and that map when it is the newer. |
-| Request, reply | client, primary | An operation on an object of a pool, under its request id; its result, or why there is none: "not the primary" with the epoch of the node's map, busy, below the minimum, too large, or unfound (4.6). |
+| Request, reply | client, primary | An operation on an object of a pool, under its request id, a write with its precondition if it has one; its result, which for such a write may be that the precondition did not hold (3.3), or why there is none: "not the primary" with the epoch of the node's map, busy, below the minimum, too large, or unfound (4.6). |
 | Append, acknowledgement | primary, replica | Entries, the entry before them, the commit point; how far the log is durable and equal to the primary's (G3), the commit point that the replica knows (3.3), and whether the replica is complete as that log leaves it (4.1). |
 | Log position | replica, primary | In answer to an append that the replica cannot take: where its log begins and ends, as far as it is durable, and the epoch of each run of entries in it (4.3). |
 | Log tail | primary, learner | An append of entries that the primary has applied, without their payload (4.3). |

@@ -470,9 +470,11 @@ What a group replica asks:
   up the log of its group.
 - **Reads**: the log, to send it again and for its request ids; for
   clients a range of a blob, an object's version and size, keys of a map;
-  for another replica a piece with its version and how far this replica
-  has applied, or the answer that the piece is missing here, and the
-  names and versions in a range of hashes; the names that are missing.
+  for a write with a precondition the version of its object, and of the
+  keys that it names (3.3); for another replica a piece with its version
+  and how far this replica has applied, or the answer that the piece is
+  missing here, and the names and versions in a range of hashes; the
+  names that are missing.
 
 What the store tells unasked: how much of the log is durable; that an
 object stopped or started being whole; that the local copies it was asked
