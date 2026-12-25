@@ -1985,6 +1985,13 @@ mod tests {
         assert_eq!(appends(&mut n, 2), []);
         n.raft.step(now, NodeId(2), ack(4), &mut n.io, out);
         assert_eq!(appends(&mut n, 2), [(4, 2, 4)]);
+        // An append that takes no entry leaves none on its way: the next
+        // entry does not wait for its answer
+        n.raft.step(now, NodeId(2), ack(6), &mut n.io, out);
+        assert_eq!(appends(&mut n, 2), [(6, 0, 6)]);
+        n.raft.propose(now, Bytes(b"f".to_vec()), &mut n.io, out);
+        n.flush(now);
+        assert_eq!(appends(&mut n, 2), [(6, 1, 6)]);
     }
 
     #[test]
