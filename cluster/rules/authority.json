@@ -731,8 +731,68 @@
       "file": "cluster/core/authority.rs",
       "edits": [
         [
-          "let changes: Vec<Change> = targets.take(BATCH).map(target).collect();",
-          "let changes: Vec<Change> = targets.map(target).collect();"
+          "return self.plan.drain(..self.plan.len().min(BATCH)).collect();",
+          "return self.plan.drain(..).collect();"
+        ]
+      ]
+    },
+    {
+      "name": "the leader asks placement again for every command",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "if self.plan.is_empty() && self.stale {",
+          "if self.stale {"
+        ]
+      ]
+    },
+    {
+      "name": "what placement named outlasts a change to what it goes by",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "                        lead.plan.clear();\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "what placement named outlasts a target that another names",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "if at >= made || !matches!(change, Change::Target { .. }) {",
+          "if !matches!(change, Change::Target { .. }) {"
+        ]
+      ]
+    },
+    {
+      "name": "what placement named outlasts what the leader changes itself",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "if at >= made || !matches!(change, Change::Target { .. }) {",
+          "if at >= made {"
+        ]
+      ]
+    },
+    {
+      "name": "a change that is refused voids what placement named",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "if result.is_ok() && placement::touches(change) {",
+          "if placement::touches(change) {"
+        ]
+      ]
+    },
+    {
+      "name": "a change to anything voids what placement named",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "if result.is_ok() && placement::touches(change) {",
+          "if result.is_ok() {"
         ]
       ]
     },
