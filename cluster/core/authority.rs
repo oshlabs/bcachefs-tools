@@ -183,8 +183,10 @@ struct Lead {
     orphans: BTreeSet<GroupId>,
     /// and those that are not where their targets say.
     moving:  BTreeSet<GroupId>,
-    /// The targets may be others than the map as it is asks for.
+    /// What placement goes by has changed since it was asked,
     stale:   bool,
+    /// and these targets that it named are yet to go into the map.
+    plan:    VecDeque<Change>,
     flight:  Option<Flight>,
     queue:   VecDeque<Proposal>,
     /// The proposals in the queue and in flight.
@@ -305,22 +307,23 @@ impl Lead {
         changes
     }
 
-    /// Placement's part of a command: the targets, until they are those
-    /// that the map as it is asks for, and then a step for each group that
-    /// is not at its target and has one to take.
+    /// Placement's part of a command: the targets that it names for the
+    /// map, a command's worth at a time, and once it names none that the
+    /// map does not have, a step for each group that is not at its target
+    /// and has one to take. Placement goes by the targets that the map has,
+    /// so it is asked again when those that it named are there.
     fn place(&mut self, map: &Map, fills: usize) -> Vec<Change> {
-        if self.stale {
+        if self.plan.is_empty() && self.stale {
             let other = |(id, (target, home)): &(GroupId, (placement::Target, NodeId))| {
                 let g = &map.groups()[id];
                 (&g.target, g.home) != (target, *home)
             };
             let target = |(group, (target, home))| Change::Target { group, target, home };
-            let targets = placement::targets(map).into_iter().filter(other);
-            let changes: Vec<Change> = targets.take(BATCH).map(target).collect();
-            self.stale = !changes.is_empty();
-            if self.stale {
-                return changes;
-            }
+            self.plan = placement::targets(map).into_iter().filter(other).map(target).collect();
+            self.stale = false;
+        }
+        if !self.plan.is_empty() {
+            return self.plan.drain(..self.plan.len().min(BATCH)).collect();
         }
 
         // A learner that nobody fills takes no turn from one that can be
@@ -890,16 +893,26 @@ impl Authority {
                 is(&mut lead.orphans, g.primary().is_none());
                 is(&mut lead.moving, !g.placed());
             }
-            let touched = |(change, result): (&Change, &Result<(), Refused>)| {
-                result.is_ok() && placement::touches(change)
-            };
-            lead.stale |= changes.iter().zip(&applied.results).any(touched);
+            // What placement named holds for as long as nothing but those
+            // targets changes what it goes by
+            let flight = lead.flight.take_if(|f| f.index == index);
+            let made = flight.as_ref().map_or(0, |f| f.own);
+            for (at, (change, result)) in changes.iter().zip(&applied.results).enumerate() {
+                if result.is_ok() && placement::touches(change) {
+                    lead.stale = true;
+                    if at >= made || !matches!(change, Change::Target { .. }) {
+                        lead.plan.clear();
+                    }
+                }
+            }
             lead.dirty = true;
 
-            if let Some(flight) = lead.flight.take_if(|f| f.index == index) {
+            if let Some(flight) = flight {
                 // What the leader changes itself it has made from the map
-                // that the entry met: only a group that the entry changed
-                // before it named a primary for it is another by then
+                // that the entry met, or it is a target, named for a map
+                // that has since changed in nothing a target goes by: only
+                // a group that the entry changed before it named a primary
+                // for it is another by then
                 let taken = |(change, result): (&Change, &Result<(), Refused>)| {
                     result.is_ok() || matches!((change, result), (Change::Name { .. }, Err(Refused::Stale)))
                 };
@@ -1951,6 +1964,116 @@ mod tests {
         };
         assert_eq!(b.nodes[&n(1)].events.iter().map(changes).max(), Some(BATCH));
         assert!(b.led().groups().values().all(|g| g.target == stores(&[(1, 1), (2, 1)])));
+    }
+
+    /// A pool that keeps hosts apart, of three copies on five stores: each
+    /// group on three that come one after the other, and led by the first.
+    fn rowed(b: &mut Bench, groups: u32) {
+        let policy = Policy { copies: 3, min: 2, apart: Apart::Host };
+        let on = |group: u32| (group..group + 3).map(|store| (n(store % 5 + 1), 1)).collect();
+        let groups = (0..groups).map(|group| (on(group), n(group % 5 + 1))).collect();
+        let pool = Change::CreatePool { name: "rowed".into(), key: HashKey([0; 16]), policy, groups };
+        assert_eq!(b.ask(1, vec![pool]), [Ok(())]);
+    }
+
+    fn drain(store: u32) -> Change {
+        Change::State { node: n(store), state: StoreState::Draining }
+    }
+
+    /// What placement names for the leader's map once @change is in it.
+    fn named(b: &Bench, change: Change) -> BTreeMap<GroupId, (placement::Target, NodeId)> {
+        let mut map = b.led().clone();
+        assert_eq!(map.apply(Epoch(map.epoch().0 + 1), &[change]).results, [Ok(())]);
+        placement::targets(&map)
+    }
+
+    /// Of each command with targets that node 1 has applied since its event
+    /// @from: whether one of them names @store.
+    fn written(b: &Bench, from: usize, store: u32) -> Vec<bool> {
+        let names = |c: &Change| match c {
+            Change::Target { target, .. } => Some(target.contains_key(&n(store))),
+            _ => None,
+        };
+        let targets = |e: &Event| match e {
+            Event::Applied { changes, .. } => changes.iter().filter_map(names).reduce(|any, one| any || one),
+            _ => None,
+        };
+        b.nodes[&n(1)].events[from..].iter().filter_map(targets).collect()
+    }
+
+    #[test]
+    fn the_leader_writes_the_targets_as_it_read_them() {
+        let mut b = Bench::new(5);
+        rowed(&mut b, 512);
+
+        // What placement names when a store drains takes two commands. With
+        // the first goes what others ask for meanwhile: something that is
+        // refused, and something that placement does not go by
+        b.park = Some(|from, _, m| from == n(1) && matches!(m, msg::Message::Raft(raft::Message::Append { .. })));
+        let from = b.nodes[&n(1)].events.len();
+        b.request(1, vec![drain(1)]);
+        let read = named(&b, drain(1));
+        let witness = Change::Join { uuid: Uuid([77; 16]), kind: Kind::Witness, about: about("witness") };
+        b.inject(2, 1, Message::Propose { id: 7, changes: vec![Change::Remove { node: n(9) }, witness] });
+        b.release();
+        b.run(1000);
+        assert_eq!(written(&b, from, 1), [false, false]);
+        assert!(b.led().groups().iter().all(|(id, g)| (&g.target, g.home) == (&read[id].0, read[id].1)));
+    }
+
+    #[test]
+    fn the_leader_reads_the_targets_again_when_what_they_go_by_changes_meanwhile() {
+        let held: Park = |from, _, m| from == n(1) && matches!(m, msg::Message::Raft(raft::Message::Append { .. }));
+
+        // Another store drains: after that no target names it
+        let mut b = Bench::new(5);
+        rowed(&mut b, 512);
+        b.park = Some(held);
+        let from = b.nodes[&n(1)].events.len();
+        b.request(1, vec![drain(1)]);
+        b.inject(2, 1, Message::Propose { id: 7, changes: vec![drain(2)] });
+        b.release();
+        b.run(1000);
+        assert_eq!(written(&b, from, 2), [true, false, false]);
+
+        // Somebody names a target, the one that the leader was to write
+        // last: the leader's own would be refused
+        let mut b = Bench::new(5);
+        rowed(&mut b, 512);
+        b.park = Some(held);
+        let from = b.nodes[&n(1)].events.len();
+        b.request(1, vec![drain(1)]);
+        let other = |(id, placed): &(GroupId, (placement::Target, NodeId))| {
+            let g = &b.led().groups()[id];
+            (g.target.clone(), g.home) != *placed
+        };
+        let (group, (target, home)) = named(&b, drain(1)).into_iter().rfind(other).expect("a target to write");
+        b.inject(2, 1, Message::Propose { id: 7, changes: vec![Change::Target { group, target, home }] });
+        b.release();
+        b.run(1000);
+        let refused = |e: &Event| matches!(e, Event::Applied { results, .. } if results.iter().any(Result::is_err));
+        assert!(!b.nodes[&n(1)].events[from..].iter().any(refused));
+
+        // The leader itself takes a store out that has been down for long
+        let mut b = Bench::with(Settings { down_out: Duration::from_secs(20), ..Settings::default() }, 16);
+        b.run(4000);
+        for _ in 0..4 {
+            b.join(1, Kind::Store);
+        }
+        b.run(5000);
+        rowed(&mut b, 512);
+        b.crash(5);
+        b.run(7000);
+        let out = b.lead().nodes[&n(5)].down.expect("the leader knows it down") + b.led().settings().down_out;
+        b.run_to(before(out, ms(50)));
+        b.park = Some(held);
+        let from = b.nodes[&n(1)].events.len();
+        b.request(1, vec![drain(1)]);
+        b.pass();
+        b.run_to(out);
+        b.release();
+        b.run(1000);
+        assert_eq!(written(&b, from, 5), [true, false, false]);
     }
 
     #[test]
