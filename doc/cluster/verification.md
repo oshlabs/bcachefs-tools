@@ -25,8 +25,8 @@ Written before the group code, checked by a model checker.
 - **Language.** Quint. It is typed and reads much like the
   Rust it describes; it has a simulator and a bounded model checker, and
   translates to TLA+ for TLC's exhaustive search. Its traces can be replayed
-  against the Rust cores, which keeps the specification and the code from
-  drifting apart.
+  against the Rust cores, which shows whether the specification and the
+  code have drifted apart.
 - **Where.** `cluster/spec/`. Its README says what is modelled and how to
   run the checks.
 - **Flaws.** A model that holds proves little if its invariants could not
@@ -44,6 +44,25 @@ Written before the group code, checked by a model checker.
   the voters of the authority, preconditions with the entries of refused
   operations, and the pieces that an object is fetched in. Nothing about
   progress is checked.
+- **Traces.** When phase 2 ended, runs of the group model were replayed
+  against the group core, once and by hand. Each step of a run is handed
+  to replicas of the code on model stores, and after it their logs, what
+  is durable, committed and applied, their objects and the learners that
+  their primary proposes are compared with the model; for part of the
+  runs, what they send and answer was also held against what the model
+  allows. With crashes, restarts, leases that run out and changes of the
+  group, 373 776 steps of 960 runs showed no difference. Entries without
+  their payload, backfill, local damage and trimming were left out, and a
+  run of the model never offers the code what it has to refuse. Two places
+  are known where the model allows more than the code does. It proposes a
+  learner as soon as no backfill is under way, where the code waits until
+  the learner is complete (4.1 of protocol.md says why): 41 of the runs
+  ended there. And its acknowledgements do not say which start of a node
+  sent them. Beyond that, replaying says little about the code: of the 237
+  rules of the group's table (section 2) it notices 35 at the most when
+  they are broken, since most of them are about what the model leaves
+  out. The driver is not in the tree (branch `spike/replay`, in
+  `cluster/spike/replay`).
 
 ## 2. Deterministic simulator
 
