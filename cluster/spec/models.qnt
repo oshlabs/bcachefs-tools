@@ -109,6 +109,49 @@ module three {
       .then(fetch("a", piece("c", "g", "y")))
       .expect(at("a").missing == Set() and at("a").data.get("y") == [1])
 
+  /// 4.6 and G9: every replica loses an object, the primary last and with a
+  /// change to part of it in its log. The others do not take the change
+  /// while the primary holds the object, and take it when nobody does: no
+  /// fetch brings the object back, and the group would wait for good.
+  run unfoundTest =
+    init
+      .then(heartbeat("a"))
+      .then(serve("a", "g"))
+      .then(write("a", "g", "w1"))
+      .then(flush("a", "g"))
+      .then(sendFrom("a", "g", "b", 0, false))
+      .then(sendFrom("a", "g", "c", 0, false))
+      .then(deliver("b", "g"))
+      .then(hear("b", "g"))
+      .then(deliver("c", "g"))
+      .then(hear("c", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(sendFrom("a", "g", "b", 1, false))
+      .then(sendFrom("a", "g", "c", 1, false))
+      .then(catchUp("a", "b"))
+      .then(catchUp("a", "c"))
+      .then(apply("b", "g"))
+      .then(apply("c", "g"))
+      .then(damage("b", "g", "x"))
+      .then(damage("c", "g", "x"))
+      .then(write("a", "g", "p1"))
+      .then(flush("a", "g"))
+      .then(sendFrom("a", "g", "b", 1, false))
+      .then(sendFrom("a", "g", "c", 1, false))
+      .expect(net.appends.forall(m => taken(m).rep.log == at(m.to).log))
+      .then(damage("a", "g", "x"))
+      .then(extend("b"))
+      .expect(at("b").log.length() == 2 and at("b").void == Set(2))
+      .then(hear("b", "g"))
+      .then(extend("c"))
+      .then(hear("c", "g"))
+      .then(commit("a", "g"))
+      .then(apply("a", "g"))
+      .then(reply("a", "g", "p1"))
+      .expect(ghost.committed.get("g").length() == 2 and not(ghost.short))
+      .expect(at("a").missing == Set("x") and at("a").data.get("x") == [-3, 1])
+
   /// 3.5: all three fail, one after the other. Each stays in sync, so the
   /// group waits for any of them, and not for the one that failed last.
   run allDown =

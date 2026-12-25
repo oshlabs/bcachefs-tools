@@ -44,8 +44,11 @@ here first. Rule and invariant numbers are the protocol's.
   no rule reads them.
 - **What a replica is missing** only the replica knows. It does not take
   an entry that changes part of an object it does not hold whole, unless
-  the entry is committed (G9), and its acknowledgement says whether it
-  knows what it is missing (4.1).
+  the entry is committed or no replica of its group holds the object (G9,
+  4.6), and its acknowledgement says whether it knows what it is missing
+  (4.1). That no replica holds an object the model takes for known. A
+  replica has the word of the others for it, which is of a moment: the
+  simulator of the code is where that is checked.
 - **Clients** are not modelled. Any request may reach a primary at any
   time, again and again, until some replica trims its entry: by then its
   client has given up (3.7). A primary knows the requests of the entries
@@ -81,7 +84,7 @@ beyond.
 | I13 | `primaryIsUp` | The primary that the map names for a group is a node the map says is up. |
 | I14 | `inSyncAreFilled` | No in-sync member is being backfilled. |
 | G6 | `repliedIsCommitted` | An answered request is committed. |
-| I15 | `partsMeetWholes` | When a change to part of an object is committed, every replica that counted for it holds the object whole, or lost it since it took the change. |
+| I15 | `partsMeetWholes` | When a change to part of an object is committed, every replica that counted for it holds the object whole, or lost it since it took the change, or took the change when no replica held the object. |
 | I16 | `minimumStays` | No change of a group makes its in-sync set smaller than the minimum. |
 | Claim A | `downHasNoLease`, in `lease.qnt` | A node the map says is down holds no lease. |
 
@@ -96,18 +99,20 @@ A model that holds proves little if its invariants could not fail. Each
 name below, put in `Flaws`, switches one rule off, and `check.sh all`
 expects the simulator to find a run that breaks an invariant. The last
 column says which it finds. Most flaws are tried in the bound `three`;
-`unflushed` and `resume` in `two`, the three about fetching and the two
-of G9 in `grow`, and those about trimming and backfill in `fill`, where
-the simulator reaches them far sooner. `confirm-ahead` needs an object
-that is deleted, which the bound `gone` has, and `commit-below` a group
-below its minimum. No shrink leaves one there, so the bound `under`
-starts with one.
+`unflushed` and `resume` in `two`, the three about fetching and
+`write-short` in `grow`, and those about trimming and backfill in `fill`,
+where the simulator reaches them far sooner. `take-short` needs a replica
+that has lost an object when a change to part of it arrives, which the
+usual steps seldom leave: it is tried in `two` with the steps of `sore`,
+whose only trouble is damage. `confirm-ahead` needs an object that is
+deleted, which the bound `gone` has, and `commit-below` a group below its
+minimum. No shrink leaves one there, so the bound `under` starts with one.
 
 | Flaw | The rule it switches off | Breaks |
 |---|---|---|
 | `ack-log-end` | G3: an acknowledgement says how far the log equals the primary's, not where it ends | I3, I12 |
 | `old-epoch` | G2, G7: a replica takes appends only in the epoch it is in | I2, I3, I12 |
-| `take-short` | G9: a replica takes a change to part of an object, unless it is committed, only when it holds the object whole | I15 |
+| `take-short` | G9: a replica takes a change to part of an object, unless it is committed or the object is unfound, only when it holds the object whole | I15 |
 | `write-short` | G9: so does the primary that appends it | I15 |
 | `unflushed` | G4: the commit point is durable on the primary | I3, I4, I12 |
 | `uncounted` | 3.5: a learner counts in G4 once its promotion is proposed | I3 |
@@ -166,8 +171,9 @@ is not looked at. Quint fetches Apalache and its own simulator into
 `~/.quint` when they are first used.
 
 The simulator tries random runs: `calm` is the step of `group.qnt` in
-which trouble is rare enough for runs to get far, and `step` is the plain
-one, for a model checker. To look at one run:
+which trouble is rare enough for runs to get far, `sore` one whose only
+trouble is damage, and `step` is the plain one, for a model checker. To
+look at one run:
 
     node_modules/.bin/quint run models.qnt --main=three --step=calm \
         --max-steps=120 --seed=0x... --verbosity=3

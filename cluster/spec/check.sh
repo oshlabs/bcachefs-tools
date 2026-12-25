@@ -90,9 +90,12 @@ if [ "${1:-}" = all ]; then
         breaks two $flaw calm 120
     done
     breaks under commit-below calm 120
-    for flaw in fetch-ahead fetch-old fetch-missing take-short write-short; do
+    for flaw in fetch-ahead fetch-old fetch-missing write-short; do
         breaks grow $flaw calm 120
     done
+    # The steps of calm seldom leave a replica that has lost an object in
+    # time for a change to part of it.
+    breaks two take-short sore 120
     for flaw in trim-unapplied trim-early base-late base-uncommitted \
             adopt-any scan-behind confirm-any confirm-missing \
             promote-scanning; do

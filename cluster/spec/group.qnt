@@ -66,6 +66,9 @@ module group {
     base: int,
     // The entries, by seq, that came without their payload (4.3).
     nopay: Set[int],
+    // The changes to part of an object, by seq, that it took when no replica
+    // held the object (4.6).
+    void: Set[int],
     // How much of the log is durable.
     flushed: int,
     applied: int,
@@ -404,6 +407,7 @@ module group {
     ...r,
     log: r.log.slice(0, r.flushed),
     nopay: r.nopay.filter(s => s <= r.flushed),
+    void: r.void.filter(s => s <= r.flushed),
     commit: r.applied,
     matched: 0,
     phase: "none",
@@ -504,6 +508,14 @@ module group {
     flaw("take-short"),
   }
 
+  /// 4.6: o is unfound, as n has the group: no replica holds it whole. A
+  /// replica has the word of the others for that, which is taken for the
+  /// truth here.
+  def unfoundTo(n: Node, g: Group, o: Obj): bool = {
+    val c = cfgOf(n, g)
+    c.insync.union(c.learners).forall(m => lacks(replicas.get((m, g)), o))
+  }
+
   /// Whether r lost o when its log held entry s (4.5).
   pure def lostSince(r: Replica, o: Obj, s: int): bool = {
     val d = r.data.get(o)
@@ -584,8 +596,10 @@ module group {
   /// of the epoch it is in and only if it holds the entry before (G2, G7),
   /// which for the last entry it does not hold means: knows its epoch.
   /// Of the entries that are new to it, it takes those before the first
-  /// that it cannot apply (G9). cut is the number of entries it keeps when
-  /// it has to drop a tail.
+  /// that it cannot apply (G9), unless that is a change to an object which
+  /// is unfound: nothing brings it back, and the entry changes nothing
+  /// (4.6). cut is the number of entries it keeps when it has to drop a
+  /// tail.
   def taken(a: Append): { ok: bool, cut: int, rep: Replica } = {
     val me = replicas.get((a.to, a.group))
     val k = a.prev
@@ -609,13 +623,18 @@ module group {
         if (grows) me.nopay.filter(s => s <= k + i).union(a.nopay.filter(s => s > k + i))
         else me.nopay,
     }
+    def lost(s: int): bool = unfoundTo(a.to, a.group, ObjOf.get(full.log[s - 1].req))
     val end =
       if (not(grows)) k + n
       else (k + i + 1).to(k + n)
-        .filter(s => not(takes(full, s, a.commit)))
+        .filter(s => not(takes(full, s, a.commit) or lost(s)))
         .fold(k + n + 1, (x, s) => least(x, s)) - 1
     val log = if (grows) full.log.slice(0, end) else me.log
     val nopay = if (grows) full.nopay.filter(s => s <= end) else me.nopay
+    val void =
+      if (not(grows)) me.void
+      else me.void.filter(s => s <= k + i)
+        .union((k + i + 1).to(end).filter(s => not(takes(full, s, a.commit))))
     val mine = cfgOf(a.to, a.group).epoch
     {
       ok: holdsPrev and (if (flaw("old-epoch")) mine >= a.epoch else mine == a.epoch),
@@ -625,6 +644,7 @@ module group {
         log: log,
         flushed: log.length(),
         nopay: nopay,
+        void: void,
         matched: most(me.matched, end),
         commit: most(me.commit, least(a.commit, end)),
       },
@@ -692,7 +712,8 @@ module group {
 
   /// I15: whether m will hold what entry s of log makes of its object, once
   /// it has applied it. A replica that lost the object when it had the
-  /// entry is not asked (4.5), and one that does not hold the entry is the
+  /// entry is not asked (4.5), nor one that took the entry when no replica
+  /// held the object (4.6), and one that does not hold the entry is the
   /// business of I3.
   def keeps(g: Group, m: Node, log: List[Entry], s: int): bool = {
     val it = replicas.get((m, g))
@@ -702,6 +723,7 @@ module group {
       not(Partial.contains(log[s - 1].req)),
       not(it.nopay.contains(s)) and wholeBefore(it, o, s),
       lostSince(it, o, s),
+      it.void.contains(s),
     }
   }
 
@@ -869,7 +891,7 @@ module group {
       becomes(maps, seen, nodes,
               replicas.set((s.to, s.group), {
                 ...me,
-                log: s.prefix, base: s.base, nopay: Set(), flushed: s.base,
+                log: s.prefix, base: s.base, nopay: Set(), void: Set(), flushed: s.base,
                 applied: s.base, commit: s.base, matched: s.base,
                 unscanned: Objs,
               }),
@@ -999,7 +1021,7 @@ module group {
       seen' = Nodes.mapBy(n => 0),
       nodes' = Nodes.mapBy(n => { alive: true, inc: 1, applied: 0, lease: false }),
       replicas' = tuples(Nodes, Groups).mapBy(k => {
-        log: [], base: 0, nopay: Set(), flushed: 0, applied: 0,
+        log: [], base: 0, nopay: Set(), void: Set(), flushed: 0, applied: 0,
         data: Objs.mapBy(o => []), missing: Set(), unscanned: Set(),
         commit: 0, matched: 0,
         phase: if (k._1 == InitPrimary) "starting" else "none",
@@ -1079,6 +1101,19 @@ module group {
       all { dice == 0, trouble },
       all { dice <= 2, change },
       all { dice == 3, age },
+      work,
+    }
+  }
+
+  /// As calm, with damage for trouble: what G9 is for takes a replica that
+  /// has lost an object, which the trouble of calm seldom leaves in time.
+  action sore = {
+    nondet dice = 0.to(19).oneOf()
+    nondet n = Nodes.oneOf()
+    nondet g = Groups.oneOf()
+    nondet o = Objs.oneOf()
+    any {
+      all { dice <= 1, damage(n, g, o) },
       work,
     }
   }
@@ -1209,7 +1244,7 @@ module group {
 
   /// I15: when a change to part of an object is committed, every replica
   /// that counted for it holds the object whole, or lost it since it took
-  /// the change.
+  /// the change, or took the change when no replica held the object.
   invariant partsMeetWholes = not(ghost.short)
 
   /// I13: the primary that the map names is up.
@@ -1256,4 +1291,9 @@ module group {
   observation unfound =
     Groups.exists(g => Objs.exists(o =>
       cfgNow(g).insync.forall(m => replicas.get((m, g)).missing.contains(o))))
+  observation tookUnfound =
+    tuples(Nodes, Groups).exists(k => {
+      val r = replicas.get(k)
+      r.void.exists(s => s <= r.commit)
+    })
 }
