@@ -51,13 +51,13 @@ in the tree that is worked in.
 
 | Table | Rules |
 |---|---|
-| authority.json | 76 |
+| authority.json | 78 |
 | client.json | 15 |
-| group.json | 229 |
-| map.json | 89 |
+| group.json | 237 |
+| map.json | 98 |
 | model.json | 66 |
-| node.json | 47 |
-| placement.json | 34 |
+| node.json | 48 |
+| placement.json | 43 |
 | raft.json | 30 |
 | voters.json | 19 |
 

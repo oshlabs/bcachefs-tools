@@ -313,6 +313,16 @@
       ]
     },
     {
+      "name": "a group goes to the first member that its target keeps",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "min_by_key(|n| g.rank(*n))",
+          "min_by_key(|n| !g.target.contains_key(n))"
+        ]
+      ]
+    },
+    {
       "name": "a start keeps no group",
       "file": "cluster/core/authority.rs",
       "edits": [
@@ -723,6 +733,16 @@
         [
           "let changes: Vec<Change> = targets.take(BATCH).map(target).collect();",
           "let changes: Vec<Change> = targets.map(target).collect();"
+        ]
+      ]
+    },
+    {
+      "name": "the leader leaves a group led from where placement does not have it",
+      "file": "cluster/core/authority.rs",
+      "edits": [
+        [
+          "(&g.target, g.home) != (target, *home)",
+          "&g.target != target"
         ]
       ]
     },

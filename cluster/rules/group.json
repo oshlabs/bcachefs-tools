@@ -993,8 +993,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            wanted: None,\n            ..was\n        };",
-          "            wanted: None,\n            waiting: VecDeque::new(),\n            ..was\n        };"
+          "            wanted: None,\n            steady: Some(now + self.tuning.steady),\n            ..was\n        };",
+          "            wanted: None,\n            steady: Some(now + self.tuning.steady),\n            waiting: VecDeque::new(),\n            ..was\n        };"
         ]
       ]
     },
@@ -1291,7 +1291,7 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        } else if self.config.leave {\n            // It takes on nothing more, so that it can let the group go\n            Some(Error::Busy)\n        } else {",
+          "        } else if self.leaves() {\n            // It takes on nothing more, so that it can let the group go\n            Some(Error::Busy)\n        } else {",
           "        } else {"
         ]
       ]
@@ -1301,8 +1301,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        let release = (config.leave && idle).then_some(Want::Release);",
-          "        let release = config.leave.then_some(Want::Release);"
+          "        let release = (leaves && idle).then_some(Want::Release);",
+          "        let release = leaves.then_some(Want::Release);"
         ]
       ]
     },
@@ -1311,8 +1311,88 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        let release = (config.leave && idle).then_some(Want::Release);",
+          "        let release = (leaves && idle).then_some(Want::Release);",
           "        let release = None;"
+        ]
+      ]
+    },
+    {
+      "name": "a primary lets its group go when the epoch has only begun",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "            steady: Some(now + self.tuning.steady),\n            ..was",
+          "            steady: None,\n            ..was"
+        ]
+      ]
+    },
+    {
+      "name": "a primary lets its group go to a member that has only started again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "let anew = self.config.replicas.keys().any(|node| started(node) || back(node));",
+          "let anew = self.config.replicas.keys().any(|node| back(node));"
+        ]
+      ]
+    },
+    {
+      "name": "a primary lets its group go to a member whose node is only up again",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "let anew = self.config.replicas.keys().any(|node| started(node) || back(node));",
+          "let anew = self.config.replicas.keys().any(|node| started(node));"
+        ]
+      ]
+    },
+    {
+      "name": "a primary lets its group go without waiting",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "self.config.leave && self.lead.as_ref().is_some_and(|lead| lead.steady.is_none())",
+          "self.config.leave"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that waits to let its group go takes no write",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "        } else if self.leaves() {",
+          "        } else if self.config.leave {"
+        ]
+      ]
+    },
+    {
+      "name": "a primary is not woken when it may let its group go",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "peers.chain(asks).chain(lead.steady.filter(|_| self.config.leave)).min()",
+          "peers.chain(asks).min()"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that keeps its group is woken as one that is to let it go",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "peers.chain(asks).chain(lead.steady.filter(|_| self.config.leave)).min()",
+          "peers.chain(asks).chain(lead.steady).min()"
+        ]
+      ]
+    },
+    {
+      "name": "a primary that is woken when it may let its group go does not",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "steady.take_if(|at| *at <= now)",
+          "steady.take_if(|at| *at < now)"
         ]
       ]
     },

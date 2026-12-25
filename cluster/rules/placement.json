@@ -137,8 +137,8 @@
       "file": "cluster/core/placement.rs",
       "edits": [
         [
-          "            if targets[id].is_empty() {\n                targets.insert(*id, g.target.clone());\n            }\n",
-          ""
+          "                Some(target) if !target.is_empty() => (target, homes[id]),",
+          "                Some(target) => (target, homes.get(id).copied().unwrap_or(g.home)),"
         ]
       ]
     },
@@ -339,6 +339,96 @@
         [
           "        (t.len() < self.policy.min as usize && t.contains_key(&store), in_rack, on_store)",
           "        (t.contains_key(&store), in_rack, on_store)"
+        ]
+      ]
+    },
+    {
+      "name": "a group is led from another store, with a copy on the one that led it",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "                if t.contains_key(&home) != stays {\n                    continue;\n                }",
+          "                if stays {\n                    continue;\n                }"
+        ]
+      ]
+    },
+    {
+      "name": "the groups that the stores lead are not evened out",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "                if above(&leads, &from) - above(&leads, &to) > copies as i128 {",
+          "                if false {"
+        ]
+      ]
+    },
+    {
+      "name": "a store leads as many groups as another, whatever copies they keep",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "            (leads[store] * copies) as i128 - (groups * self.shares[store].load) as i128",
+          "            (leads[store] * copies) as i128 - (groups * copies / self.shares.len() as u128) as i128"
+        ]
+      ]
+    },
+    {
+      "name": "a group is led from a store that its target does not name",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "            *t.keys().min_by_key(|store| above(leads, store)).expect(\"a store of the target\")",
+          "            *self.shares.keys().min_by_key(|store| above(leads, store)).expect(\"a store of the target\")"
+        ]
+      ]
+    },
+    {
+      "name": "a group goes to the store that is furthest above its share of them",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "            *t.keys().min_by_key(|store| above(leads, store)).expect(\"a store of the target\")",
+          "            *t.keys().max_by_key(|store| above(leads, store)).expect(\"a store of the target\")"
+        ]
+      ]
+    },
+    {
+      "name": "a group with nowhere to be is led from another store",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "                _ => (g.target.clone(), g.home),",
+          "                _ => (g.target.clone(), *g.target.keys().next().expect(\"a store\")),"
+        ]
+      ]
+    },
+    {
+      "name": "a group whose store keeps no copy of it goes to the first of its target",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "                let home = if stays { home } else { lowest(&leads, t) };",
+          "                let home = if stays { home } else { *t.keys().next().expect(\"a store\") };"
+        ]
+      ]
+    },
+    {
+      "name": "a store leads two groups more than its share",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "                if above(&leads, &from) - above(&leads, &to) > copies as i128 {",
+          "                if above(&leads, &from) - above(&leads, &to) > 2 * copies as i128 {"
+        ]
+      ]
+    },
+    {
+      "name": "a group that has to go to another store goes before the others say where",
+      "file": "cluster/core/placement.rs",
+      "edits": [
+        [
+          "        for stays in [true, false] {",
+          "        for stays in [false, true] {"
         ]
       ]
     }

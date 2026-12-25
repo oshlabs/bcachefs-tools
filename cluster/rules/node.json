@@ -193,12 +193,12 @@
       ]
     },
     {
-      "name": "a group is to go from a primary that its target names",
+      "name": "a group is to go to a member that is to lead it no sooner",
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "    let moves = primary.is_some_and(|named| !group.target.contains_key(&named.node));",
-          "    let moves = primary.is_some();"
+          "group.rank(other) < group.rank(node))",
+          "group.rank(other) <= group.rank(node))"
         ]
       ]
     },
@@ -207,18 +207,18 @@
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "    let kept = |node: &NodeId| group.target.contains_key(node) && up(node);",
-          "    let kept = |node: &NodeId| group.target.contains_key(node);"
+          "any(|other| up(&other) && group.rank(other) < group.rank(node))",
+          "any(|other| group.rank(other) < group.rank(node))"
         ]
       ]
     },
     {
-      "name": "a group is to go to a member that its target does not keep",
+      "name": "a group is to go to a member that is to lead it later",
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "    let kept = |node: &NodeId| group.target.contains_key(node) && up(node);",
-          "    let kept = |node: &NodeId| up(node);"
+          "group.rank(other) < group.rank(node))",
+          "group.rank(other) != group.rank(node))"
         ]
       ]
     },
@@ -227,8 +227,18 @@
       "file": "cluster/core/node.rs",
       "edits": [
         [
-          "        leave:    moves && group.in_sync().any(|node| kept(&node)),",
-          "        leave:    moves && group.replicas.keys().any(kept),"
+          "group.in_sync().any(|other| up(&other) && group.rank(other) < group.rank(node))",
+          "group.replicas.keys().copied().any(|other| up(&other) && group.rank(other) < group.rank(node))"
+        ]
+      ]
+    },
+    {
+      "name": "a group that nobody leads is to go",
+      "file": "cluster/core/node.rs",
+      "edits": [
+        [
+          "leave:    primary.is_some_and(|named| sooner(named.node)),",
+          "leave:    sooner(group.named.node),"
         ]
       ]
     },
