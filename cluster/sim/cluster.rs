@@ -1379,18 +1379,23 @@ impl Cluster {
 
     /// Every group has @replicas replicas, all in sync, with the copies
     /// that its pool wants between them, and no store keeps two more than
-    /// another.
+    /// another, or leads two groups more.
     fn spread(&self, replicas: usize) {
         let map = newest(&self.w);
         let mut kept: BTreeMap<NodeId, usize> = self.hosts.iter().map(|id| (*id, 0)).collect();
+        let mut led = kept.clone();
         for (id, g) in map.groups() {
             let copies = map.pools()[&id.pool].policy.copies as u32;
             let whole = g.placed() && g.replicas.len() == replicas && g.copies(map.nodes()) == copies;
             assert!(whole, "{id:?} is not {copies} copies on {replicas} stores: {g:?}");
             g.replicas.keys().for_each(|node| *kept.get_mut(node).expect("a store that runs") += 1);
+            *led.get_mut(&g.primary().expect("a primary")).expect("a store that runs") += 1;
         }
-        let even = kept.values().max().zip(kept.values().min()).is_some_and(|(most, least)| most - least <= 1);
-        assert!(even, "the stores keep {kept:?}");
+        let even = |of: &BTreeMap<NodeId, usize>| {
+            of.values().max().zip(of.values().min()).is_some_and(|(most, least)| most - least <= 1)
+        };
+        assert!(even(&kept), "the stores keep {kept:?}");
+        assert!(even(&led), "the stores lead {led:?}");
     }
 
     /// Whatever is asked now is done: of each client a write and then a

@@ -163,19 +163,24 @@ impl Cluster {
 
     /// Every group is at its target, with the copies of its replicas as
     /// @shape has them, the most first; and no store keeps two copies more
-    /// than another.
+    /// than another, or leads two groups more.
     fn placed(&self, shape: &[u8]) {
         let mut kept: BTreeMap<NodeId, u32> = BTreeMap::new();
+        let mut led: BTreeMap<NodeId, u32> = BTreeMap::new();
         for (id, g) in self.check.model.groups() {
             let mut copies: Vec<u8> = g.replicas.values().map(|r| r.copies).collect();
             copies.sort_by(|a, b| b.cmp(a));
             assert!(g.placed() && copies == shape, "{id:?} is not at its target, or not as {shape:?}: {g:?}");
             for (store, r) in &g.replicas {
                 *kept.entry(*store).or_default() += r.copies as u32;
+                *led.entry(*store).or_default() += (g.primary() == Some(*store)) as u32;
             }
         }
-        let even = kept.values().max().zip(kept.values().min()).is_some_and(|(most, least)| most - least <= 1);
-        assert!(even && kept.len() == shape.len(), "the stores keep {kept:?}");
+        let even = |of: &BTreeMap<NodeId, u32>| {
+            of.values().max().zip(of.values().min()).is_some_and(|(most, least)| most - least <= 1)
+        };
+        assert!(even(&kept) && kept.len() == shape.len(), "the stores keep {kept:?}");
+        assert!(even(&led), "the stores lead {led:?}");
     }
 }
 
