@@ -150,6 +150,7 @@ impl Group {
         let whole = self.whole(&name);
         let on = spread(0, disks, self.copies, name.0);
         match (action, payload) {
+            (Action::Refused { .. }, _) => {}
             (Action::Delete { .. }, _) => {
                 self.held.remove(&name);
                 self.found(id, name, events);
@@ -993,6 +994,28 @@ mod tests {
         b.run("a", DELETE, None);
         assert_eq!(b.told(), [Event::Whole(G, blob("a"), false), Event::Whole(G, blob("a"), true)]);
         assert_eq!((b.read("a"), b.missing()), (Ok(None), vec![]));
+    }
+
+    #[test]
+    fn the_entry_of_a_write_that_was_refused_changes_nothing() {
+        let mut b = Bench::new();
+        b.put("a", "x");
+        b.run("m", Action::Batch, Some(batch(&[("k", Some("1"))])));
+        b.run("a", Action::Refused { kind: Kind::Blob }, None);
+        b.run("m", Action::Refused { kind: Kind::Map }, None);
+        let get = Request::Get { name: bytes("m"), keys: vec![bytes("k")] };
+        assert_eq!((b.read("a"), b.ask(get)), (has("x", 1), Answer::Got(Ok(Some(vec![Some((v(2), bytes("1")))])))));
+        // Nor does it make a blob, or a map
+        b.run("b", Action::Refused { kind: Kind::Blob }, None);
+        b.run("n", Action::Refused { kind: Kind::Map }, None);
+        assert_eq!((b.read("b"), b.ask(Request::Stat { object: map("n") })), (Ok(None), Answer::Stat(Ok(None))));
+        assert_eq!((b.missing(), b.events()), (vec![], vec![]));
+
+        // What is missing stays missing as of the entry before
+        let x = b.run("a", Action::Put, None);
+        b.run("a", Action::Refused { kind: Kind::Blob }, None);
+        assert_eq!(b.told(), [Event::Whole(G, blob("a"), false)]);
+        assert!(b.install("a", x, Content::Blob(Some((v(x), bytes("y"))))));
     }
 
     #[test]

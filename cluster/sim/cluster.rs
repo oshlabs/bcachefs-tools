@@ -1106,13 +1106,13 @@ fn op(rng: &mut Rng) -> Op {
     let kind = [object::Kind::Blob, object::Kind::Map][rng.below(2) as usize];
     match rng.below(20) {
         // One put in twelve is larger than a node takes
-        0..5 if rng.chance(1, 12) => Op::Put { name, data: bytes(rng, PAYLOAD + 1, PAYLOAD + 4) },
-        0..5 => Op::Put { name, data: bytes(rng, 0, PAYLOAD) },
-        5..8 => Op::Write { name, at: rng.below(12), data: bytes(rng, 0, 8) },
-        8 => Op::Delete { object: ObjectId { kind, name } },
+        0..5 if rng.chance(1, 12) => Op::Put { name, data: bytes(rng, PAYLOAD + 1, PAYLOAD + 4), expect: None },
+        0..5 => Op::Put { name, data: bytes(rng, 0, PAYLOAD), expect: None },
+        5..8 => Op::Write { name, at: rng.below(12), data: bytes(rng, 0, 8), expect: None },
+        8 => Op::Delete { object: ObjectId { kind, name }, expect: None },
         9..12 => {
             let set = |rng: &mut Rng| (key(rng), rng.chance(2, 3).then(|| bytes(rng, 0, 4)));
-            Op::Batch { name, batch: (0..rng.range(1, 3)).map(|_| set(rng)).collect() }
+            Op::Batch { name, batch: (0..rng.range(1, 3)).map(|_| set(rng)).collect(), expect: None, keys: BTreeMap::new() }
         }
         12..16 => Op::Read { name, at: rng.below(8), len: rng.below(32) },
         16 => Op::Stat { object: ObjectId { kind, name } },
@@ -1314,13 +1314,14 @@ impl Cluster {
                 let of = |name: &Bytes| Op::Read { name: name.clone(), at: 0, len: 9 }.object().hash(&key).group(2);
                 let name = name.take(1000).find(|name| of(name) == index).expect("a name in the group");
                 let op = match read {
-                    false => Op::Put { name, data: Bytes(format!("by {}", user.0).into_bytes()) },
+                    false => Op::Put { name, data: Bytes(format!("by {}", user.0).into_bytes()), expect: None },
                     true => Op::Read { name, at: 0, len: 9 },
                 };
                 last.extend(ask(w, check, user, *pool, op));
             }
             for user in users.iter() {
-                let large = Op::Put { name: Bytes(b"large".to_vec()), data: bytes(rng, PAYLOAD + 1, PAYLOAD + 2) };
+                let data = bytes(rng, PAYLOAD + 1, PAYLOAD + 2);
+                let large = Op::Put { name: Bytes(b"large".to_vec()), data, expect: None };
                 last.extend(ask(w, check, *user, *pool, large));
             }
             wait(w, check, "an operation has no outcome", |w, check| check.idle(w, users));
@@ -1362,7 +1363,7 @@ impl Cluster {
         let lost = unfound(w).expect("what no member holds");
         let patient = *users.last().expect("a client");
         for object in &lost {
-            ask(w, check, patient, *pool, Op::Delete { object: object.clone() });
+            ask(w, check, patient, *pool, Op::Delete { object: object.clone(), expect: None });
         }
         wait(w, check, "what no member holds is not deleted", |w, check| {
             check.idle(w, users) && unfound(w).is_some_and(|unfound| unfound.is_empty())

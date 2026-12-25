@@ -280,7 +280,7 @@ mod tests {
     }
 
     fn put(name: &str) -> Op {
-        Op::Put { name: bytes(name), data: bytes("x") }
+        Op::Put { name: bytes(name), data: bytes("x"), expect: None }
     }
 
     fn change(map: &mut Map, change: Change) {

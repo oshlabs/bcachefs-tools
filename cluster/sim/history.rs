@@ -58,10 +58,10 @@ pub struct Checked {
 /// What a write is in the log, and the bytes that it brings.
 pub(crate) fn write(op: &Op) -> Option<(&Bytes, Action, Option<Bytes>)> {
     match op {
-        Op::Put { name, data } => Some((name, Action::Put, Some(data.clone()))),
-        Op::Write { name, at, data } => Some((name, Action::Write { at: *at }, Some(data.clone()))),
-        Op::Delete { object } => Some((&object.name, Action::Delete { kind: object.kind }, None)),
-        Op::Batch { name, batch } => Some((name, Action::Batch, Some(Bytes(wire::encode(batch, wire::VERSION))))),
+        Op::Put { name, data, .. } => Some((name, Action::Put, Some(data.clone()))),
+        Op::Write { name, at, data, .. } => Some((name, Action::Write { at: *at }, Some(data.clone()))),
+        Op::Delete { object, .. } => Some((&object.name, Action::Delete { kind: object.kind }, None)),
+        Op::Batch { name, batch, .. } => Some((name, Action::Batch, Some(Bytes(wire::encode(batch, wire::VERSION))))),
         Op::Read { .. } | Op::Stat { .. } | Op::Get { .. } | Op::Scan { .. } => None,
     }
 }
@@ -244,7 +244,7 @@ mod tests {
     }
 
     fn put(data: &str) -> Op {
-        Op::Put { name: bytes("a"), data: bytes(data) }
+        Op::Put { name: bytes("a"), data: bytes(data), expect: None }
     }
 
     fn get() -> Op {
@@ -308,7 +308,7 @@ mod tests {
         // and so may one of a blob that was unfound
         b.asks(12, put("three"), 61, Some((70, Outcome::GaveUp { sent: true })));
         b.commits(12, 80);
-        b.asks(15, Op::Write { name: bytes("a"), at: 0, data: bytes("T") }, 61, Some((70, Outcome::Unfound)));
+        b.asks(15, Op::Write { name: bytes("a"), at: 0, data: bytes("T"), expect: None }, 61, Some((70, Outcome::Unfound)));
         b.commits(15, 80);
         b.asks(13, put("four"), 61, None);
         b.commits(13, 81);

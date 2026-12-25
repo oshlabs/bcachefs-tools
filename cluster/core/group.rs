@@ -25,7 +25,7 @@ use core::mem;
 
 use crate::ids::{Epoch, Incarnation, NodeId};
 use crate::map::{Named, Role};
-use crate::object::{Action, Done, Error, HashKey, Kind, NameHash, ObjectId, Op, RequestId, Version};
+use crate::object::{Action, Batch, Done, Error, Expect, HashKey, Kind, NameHash, ObjectId, Op, RequestId, Version};
 use crate::store::{self, Answer, Content, Entry, Loaded, Missing, Payload};
 use crate::time::{Duration, Instant};
 use crate::wire::{self, Bytes};
@@ -220,6 +220,44 @@ impl Peer {
     }
 }
 
+/// A write that has no place in the log yet: its entry, the bytes that it
+/// brings, and what it expects of its object and of keys of its map (3.3).
+struct Write {
+    entry:  Entry,
+    bytes:  Option<Bytes>,
+    expect: Option<Expect>,
+    keys:   BTreeMap<Bytes, Expect>,
+}
+
+/// What an entry changes, to a write that expects something (3.3): its
+/// object; every key of its map, which a delete takes; or one of them.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Object,
+    Keys,
+    Key(Bytes),
+}
+
+/// The parts that @entry changes, each with whether it is there after it.
+fn changes(entry: &Entry, bytes: Option<&Bytes>) -> Vec<(Part, bool)> {
+    match entry.action {
+        Action::Refused { .. } => Vec::new(),
+        Action::Put | Action::Write { .. } => vec![(Part::Object, true)],
+        Action::Delete { kind: Kind::Blob } => vec![(Part::Object, false)],
+        Action::Delete { kind: Kind::Map } => vec![(Part::Object, false), (Part::Keys, false)],
+        Action::Batch => {
+            let bytes = bytes.expect("the pairs of a batch");
+            let batch: Batch = wire::decode(&bytes.0, wire::VERSION).expect("a batch as this node packed it");
+            let keys = batch.into_iter().map(|(key, value)| (Part::Key(key), value.is_some()));
+            [(Part::Object, true)].into_iter().chain(keys).collect()
+        }
+    }
+}
+
+/// What the store has of an object for a write that expects something: its
+/// version and that of each key asked for, or that there is no such object.
+type Versions = Option<(Version, Vec<Option<Version>>)>;
+
 #[derive(Default)]
 struct Lead {
     /// G8: the log that the primary started with is committed.
@@ -227,10 +265,20 @@ struct Lead {
     peers:   BTreeMap<NodeId, Peer>,
     /// The entries after the commit point, with the bytes of their writes,
     held:    VecDeque<(Entry, Option<Bytes>)>,
-    /// how many bytes that is,
+    /// how many bytes that is, with those of the writes that are parked,
     bytes:   usize,
     /// and the writes that wait for room among them.
-    waiting: VecDeque<(Entry, Option<Bytes>)>,
+    waiting: VecDeque<Write>,
+    /// 3.3: what the entries change that the store may not have applied
+    /// when it says what a write expects something of: of each part, the
+    /// last entry that changed it and whether it is there after that,
+    changed: BTreeMap<(ObjectId, Part), (Version, bool)>,
+    /// and the parts by entry.
+    changes: VecDeque<(u64, ObjectId, Vec<Part>)>,
+    /// The writes that have a place and wait for the store's word on what
+    /// they expect, under the number that it was asked with, each with how
+    /// far the log was applied then: the store answers as of that.
+    parked:  BTreeMap<u64, (Write, u64)>,
     /// The number that the store was asked for @held under, by a primary
     /// that did not write them, until it has answered.
     loading: Option<u64>,
@@ -304,8 +352,9 @@ pub struct Group {
     /// and no more.
     epochs:   BTreeMap<u64, Epoch>,
     end:      u64,
-    /// The request of each entry (3.7).
-    requests: BTreeMap<RequestId, u64>,
+    /// The request of each entry, and whether the entry is of a write that
+    /// was refused (3.7).
+    requests: BTreeMap<RequestId, (u64, bool)>,
     /// When the log came to end where, since the node started: an entry is
     /// as old as the replica has held it for certain (3.7).
     written:  VecDeque<(u64, Instant)>,
@@ -462,12 +511,18 @@ impl Group {
     /// the rest starts again (G8): what it was told and what it asked for
     /// was of the group as it was.
     fn start(&mut self, now: Instant, was: Option<Lead>, out: &mut Out) {
-        let was = was.unwrap_or_default();
+        let mut was = was.unwrap_or_default();
         let busy = |request: RequestId| (request, Err(Error::Busy));
         out.reply.extend(was.reads.into_values().map(|(request, _)| busy(request)));
         self.gives.clear();
+        // What the store says would come while the primary may write
+        // nothing (G8): the writes that are parked wait with the others
+        for (write, _) in mem::take(&mut was.parked).into_values().rev() {
+            was.bytes -= write.bytes.as_ref().map_or(0, |bytes| bytes.0.len());
+            was.waiting.push_front(write);
+        }
         if self.config.primary != Some(self.me) {
-            out.reply.extend(was.waiting.into_iter().map(|(entry, _)| busy(entry.request)));
+            out.reply.extend(was.waiting.into_iter().map(|write| busy(write.entry.request)));
             // What the primary before was asked for, this one is asked for
             self.scan.take_if(|scan| matches!(scan, Scan::Asked(_)));
             self.walk(now, out);
@@ -535,13 +590,13 @@ impl Group {
             self.epochs.insert(self.end + 1, entry.epoch);
         }
         self.end += 1;
-        self.requests.insert(entry.request, self.end);
+        self.requests.insert(entry.request, (self.end, matches!(entry.action, Action::Refused { .. })));
     }
 
     fn push(&mut self, now: Instant, entries: Vec<(Entry, Option<Bytes>)>, out: &mut Out) {
         for (entry, bytes) in &entries {
             self.grow(entry);
-            if bytes.is_none() && !matches!(entry.action, Action::Delete { .. }) {
+            if bytes.is_none() && !matches!(entry.action, Action::Delete { .. } | Action::Refused { .. }) {
                 self.unsettled = self.end;
             }
         }
@@ -569,7 +624,7 @@ impl Group {
         let epoch = self.epoch_at(upto);
         self.epochs = self.epochs.split_off(&upto);
         self.epochs.insert(upto, epoch);
-        self.requests.retain(|_, seq| *seq > upto);
+        self.requests.retain(|_, (seq, _)| *seq > upto);
         self.ask(store::Request::Trim { upto }, out);
     }
 
@@ -577,7 +632,7 @@ impl Group {
     fn cut(&mut self, end: u64, out: &mut Out) {
         self.epochs.split_off(&(end + 1));
         self.end = end;
-        self.requests.retain(|_, seq| *seq <= end);
+        self.requests.retain(|_, (seq, _)| *seq <= end);
         self.written.iter_mut().for_each(|(seq, _)| *seq = (*seq).min(end));
         // What was durable of the tail is durable of nothing that the log
         // has now
@@ -1071,8 +1126,11 @@ impl Group {
             // What is committed before that is answered when it is asked for
             // again (3.6)
             if lead.serving {
-                let version = Version { epoch: entry.epoch, seq };
-                out.reply.push((entry.request, Ok(Done::Written { version })));
+                let done = match entry.action {
+                    Action::Refused { .. } => Done::Refused,
+                    _ => Done::Written { version: Version { epoch: entry.epoch, seq } },
+                };
+                out.reply.push((entry.request, Ok(done)));
             }
         }
         if point > self.commit {
@@ -1082,23 +1140,92 @@ impl Group {
             lead.peers.values_mut().for_each(|peer| peer.tell = peer.tell.or(Some(soon)));
         }
         self.apply(point, out);
+        self.forget();
         while self.room() {
-            let Some((entry, bytes)) = self.lead.as_mut().and_then(|lead| lead.waiting.pop_front()) else { break };
-            match self.short(&entry) {
-                Some(error) => out.reply.push((entry.request, Err(error))),
-                None => self.write(now, entry, bytes, out),
+            let Some(write) = self.lead.as_mut().and_then(|lead| lead.waiting.pop_front()) else { break };
+            match self.short(&write.entry) {
+                Some(error) => out.reply.push((write.entry.request, Err(error))),
+                None => self.write(now, write, None, out),
             }
         }
     }
 
+    /// What a client is told of an object that is not whole here. It asks
+    /// again when the object has been fetched; one that no replica holds is
+    /// unfound (4.6).
+    fn lacks(&self, object: &ObjectId) -> Error {
+        if self.unfound.contains(object) { Error::Unfound } else { Error::Busy }
+    }
+
     /// G9: what a change of part of a blob is told while the blob is not
-    /// whole here. It is tried again when the blob has been fetched; one
-    /// that no replica holds is unfound (4.6).
+    /// whole here.
     fn short(&self, entry: &Entry) -> Option<Error> {
         let Action::Write { .. } = entry.action else { return None };
         let blob = ObjectId { kind: Kind::Blob, name: entry.name.clone() };
-        let error = if self.unfound.contains(&blob) { Error::Unfound } else { Error::Busy };
-        self.listed.contains(&blob).then_some(error)
+        self.listed.contains(&blob).then(|| self.lacks(&blob))
+    }
+
+    /// What a write is told that the primary does not take.
+    fn turns_away(&self, entry: &Entry) -> Option<Error> {
+        if self.config.up().count() < self.config.min as usize {
+            // It could not commit it, and has no member taken out for it
+            Some(Error::BelowMinimum)
+        } else if self.config.leave {
+            // It takes on nothing more, so that it can let the group go
+            Some(Error::Busy)
+        } else {
+            self.short(entry)
+        }
+    }
+
+    /// 3.3: whether @write finds what it expects, as the entries of the log
+    /// leave it: by what the last of them change, and for the rest by what
+    /// the store has, @held. None if it takes the store's word and there is
+    /// none.
+    fn finds(&self, write: &Write, held: Option<&Versions>) -> Option<bool> {
+        let lead = self.lead.as_ref().expect("it leads");
+        let object = write.entry.object();
+        let changed = |part: Part| lead.changed.get(&(object.clone(), part));
+        let version = |(version, there): &(Version, bool)| there.then_some(*version);
+        let of_object = || match changed(Part::Object) {
+            Some(change) => Some(version(change)),
+            None => held.map(|held| held.as_ref().map(|(version, _)| *version)),
+        };
+        // The keys of a map that was deleted are gone, but for those that a
+        // batch has set since
+        let deleted = changed(Part::Keys).map(|(version, _)| version.seq);
+        let of_key = |at: usize, key: &Bytes| match changed(Part::Key(key.clone())) {
+            Some(change) if deleted.is_none_or(|deleted| change.0.seq > deleted) => Some(version(change)),
+            _ if deleted.is_some() => Some(None),
+            _ => held.map(|held| held.as_ref().and_then(|(_, keys)| keys[at])),
+        };
+        let of_keys = write.keys.iter().enumerate().map(|(at, (key, expect))| Some(expect.holds(of_key(at, key)?)));
+        let holds = write.expect.map(|expect| Some(expect.holds(of_object()?))).into_iter().chain(of_keys);
+        let mut known = Some(true);
+        for holds in holds {
+            match holds {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => known = None,
+            }
+        }
+        known
+    }
+
+    /// 3.3: what an entry changes the store has when it has applied the
+    /// entry, and has answered every write that asked it before that.
+    fn forget(&mut self) {
+        let lead = self.lead.as_mut().expect("it leads");
+        let known = lead.parked.values().map(|(_, applied)| *applied).fold(self.applied, u64::min);
+        while lead.changes.front().is_some_and(|(seq, ..)| *seq <= known) {
+            let (seq, object, parts) = lead.changes.pop_front().expect("what an entry changes");
+            for part in parts {
+                let part = (object.clone(), part);
+                if lead.changed.get(&part).is_some_and(|(last, _)| last.seq == seq) {
+                    lead.changed.remove(&part);
+                }
+            }
+        }
     }
 
     /// 3.5: one change of the group at a time. A member that the map has
@@ -1128,22 +1255,46 @@ impl Group {
 
     /// Whether the primary may write another entry: it serves (G8), the
     /// members are up that it takes to commit one (3.5), and it has room for
-    /// one among those that are not committed.
+    /// one among those that are not committed. A write that is parked has
+    /// its place among them.
     fn room(&self) -> bool {
-        let fits = |lead: &Lead| lead.held.len() < self.tuning.window && lead.bytes < self.tuning.bytes;
+        let fits = |lead: &Lead| {
+            lead.held.len() + lead.parked.len() < self.tuning.window && lead.bytes < self.tuning.bytes
+        };
         let enough = self.config.up().count() >= self.config.min as usize;
         self.lead.as_ref().is_some_and(|lead| lead.serving && enough && fits(lead))
     }
 
     /// G1: an entry of this epoch after the last, sent at once to every
-    /// replica while the store makes it durable here.
-    fn write(&mut self, now: Instant, entry: Entry, bytes: Option<Bytes>, out: &mut Out) {
+    /// replica while the store makes it durable here. 3.3: a write that
+    /// does not find what it expects gets an entry that changes nothing;
+    /// one of which the store has to say what it finds is parked until the
+    /// store has.
+    fn write(&mut self, now: Instant, write: Write, held: Option<Versions>, out: &mut Out) {
+        let (entry, bytes) = match self.finds(&write, held.as_ref()) {
+            Some(true) => (write.entry, write.bytes),
+            Some(false) => (Entry { action: Action::Refused { kind: write.entry.action.kind() }, ..write.entry }, None),
+            None => {
+                let keys = write.keys.keys().cloned().collect();
+                let asked = self.ask(store::Request::Versions { object: write.entry.object(), keys }, out);
+                let lead = self.lead.as_mut().expect("it leads");
+                lead.bytes += write.bytes.as_ref().map_or(0, |bytes| bytes.0.len());
+                lead.parked.insert(asked, (write, self.applied));
+                return;
+            }
+        };
         // It may have waited since the epoch before
         let entry = Entry { epoch: self.config.epoch, ..entry };
         let (prev, prev_epoch, commit) = (self.end, self.epoch_at(self.end), self.commit);
         self.push(now, vec![(entry.clone(), bytes.clone())], out);
         let slow = (self.end, now + self.tuning.slow);
         let lead = self.lead.as_mut().expect("it leads");
+        let (object, version, mut parts) = (entry.object(), Version { epoch: entry.epoch, seq: self.end }, Vec::new());
+        for (part, there) in changes(&entry, bytes.as_ref()) {
+            lead.changed.insert((object.clone(), part.clone()), (version, there));
+            parts.push(part);
+        }
+        lead.changes.push_back((self.end, object, parts));
         for (node, peer) in &mut lead.peers {
             // One that is brought up to date is sent what it lacks first
             if peer.sent == prev && peer.in_step() {
@@ -1164,11 +1315,14 @@ impl Group {
             return out.reply.push((id, Err(Error::Busy)));
         }
         let object = op.object();
-        let (name, action, bytes) = match op {
-            Op::Put { name, data } => (name, Action::Put, Some(data)),
-            Op::Write { name, at, data } => (name, Action::Write { at }, Some(data)),
-            Op::Delete { object } => (object.name, Action::Delete { kind: object.kind }, None),
-            Op::Batch { name, batch } => (name, Action::Batch, Some(Bytes(wire::encode(&batch, wire::VERSION)))),
+        let none = BTreeMap::new();
+        let (name, action, bytes, expect, keys) = match op {
+            Op::Put { name, data, expect } => (name, Action::Put, Some(data), expect, none),
+            Op::Write { name, at, data, expect } => (name, Action::Write { at }, Some(data), expect, none),
+            Op::Delete { object, expect } => (object.name, Action::Delete { kind: object.kind }, None, expect, none),
+            Op::Batch { name, batch, expect, keys } => {
+                (name, Action::Batch, Some(Bytes(wire::encode(&batch, wire::VERSION))), expect, keys)
+            }
             Op::Read { name, at, len } => return self.read(id, object, store::Request::Read { name, at, len }, out),
             Op::Stat { object: of } => return self.read(id, object, store::Request::Stat { object: of }, out),
             Op::Get { name, keys } => return self.read(id, object, store::Request::Get { name, keys }, out),
@@ -1177,30 +1331,26 @@ impl Group {
             }
         };
         // 3.7: a request has one entry, and one answer
-        if let Some(seq) = self.requests.get(&id) {
+        if let Some((seq, refused)) = self.requests.get(&id) {
             if *seq <= self.commit {
                 let version = Version { epoch: self.epoch_at(*seq), seq: *seq };
-                out.reply.push((id, Ok(Done::Written { version })));
+                out.reply.push((id, Ok(if *refused { Done::Refused } else { Done::Written { version } })));
             }
             return;
         }
-        let waiting = &self.lead.as_ref().expect("it leads").waiting;
-        if waiting.iter().any(|(entry, _)| entry.request == id) {
+        let lead = self.lead.as_ref().expect("it leads");
+        let parked = lead.parked.values().map(|(write, _)| write);
+        if lead.waiting.iter().chain(parked).any(|write| write.entry.request == id) {
             return;
         }
         let entry = Entry { epoch: self.config.epoch, request: id, name, action };
-        if self.config.up().count() < self.config.min as usize {
-            // It could not commit it, and has no member taken out for it
-            out.reply.push((id, Err(Error::BelowMinimum)));
-        } else if self.config.leave {
-            // It takes on nothing more, so that it can let the group go
-            out.reply.push((id, Err(Error::Busy)));
-        } else if let Some(error) = self.short(&entry) {
+        let write = Write { entry, bytes, expect, keys };
+        if let Some(error) = self.turns_away(&write.entry) {
             out.reply.push((id, Err(error)));
         } else if self.room() {
-            self.write(now, entry, bytes, out);
-        } else if waiting.len() < self.tuning.queue {
-            self.lead.as_mut().expect("it leads").waiting.push_back((entry, bytes));
+            self.write(now, write, None, out);
+        } else if lead.waiting.len() < self.tuning.queue {
+            self.lead.as_mut().expect("it leads").waiting.push_back(write);
         } else {
             out.reply.push((id, Err(Error::Busy)));
         }
@@ -1302,6 +1452,21 @@ impl Group {
             let objects = objects.into_iter().map(|(object, version)| (object, version.ok())).collect();
             return out.send.push((to, Body::Records { from, as_of, objects, next }));
         }
+        if let Some((write, _)) = lead.parked.remove(&asked) {
+            lead.bytes -= write.bytes.as_ref().map_or(0, |bytes| bytes.0.len());
+            let id = write.entry.request;
+            let turned = if self.leads(now, lease) { self.turns_away(&write.entry) } else { Some(Error::Busy) };
+            match (turned, answer) {
+                (Some(error), _) => out.reply.push((id, Err(error))),
+                // It has its place: the store's word is held against what
+                // the log has taken since it was asked
+                (None, Answer::Versions(Ok(held))) => self.write(now, write, Some(held), out),
+                // The object is not whole here, and no entry that the store
+                // had yet to apply says what the write would find
+                (None, _) => out.reply.push((id, Err(self.lacks(&write.entry.object())))),
+            }
+            return self.advance(now, lease, out);
+        }
         let Some((id, object)) = lead.reads.remove(&asked) else { return };
         let done = match answer {
             // A node that was stopped for a while finds here that its lease
@@ -1311,9 +1476,8 @@ impl Group {
             Answer::Stat(Ok(object)) => Ok(Done::Stat { object }),
             Answer::Got(Ok(values)) => Ok(Done::Got { values }),
             Answer::Keys(Ok(keys)) => Ok(Done::Keys { keys }),
-            // 4.6: the object is not whole here, and the others hold none
-            _ if self.unfound.contains(&object) => Err(Error::Unfound),
-            _ => Err(Error::Busy),
+            // 4.6: the object is not whole here
+            _ => Err(self.lacks(&object)),
         };
         out.reply.push((id, done));
     }
@@ -1423,7 +1587,7 @@ mod tests {
     }
 
     fn put(name: &str, data: &str) -> Op {
-        Op::Put { name: bytes(name), data: bytes(data) }
+        Op::Put { name: bytes(name), data: bytes(data), expect: None }
     }
 
     fn written(epoch: u64, seq: u64) -> Result<Done, Error> {
@@ -2649,7 +2813,7 @@ mod tests {
 
     /// A change of the first byte of the blob.
     fn part(name: &str) -> Op {
-        Op::Write { name: bytes(name), at: 0, data: bytes("y") }
+        Op::Write { name: bytes(name), at: 0, data: bytes("y"), expect: None }
     }
 
     #[test]
@@ -2998,20 +3162,22 @@ mod tests {
         let mut b = Bench::new();
         // 4.1: an entry that came without the bytes of its write leaves its
         // object missing, which the store says when it has applied the
-        // entry. A delete has no bytes to come without
+        // entry. A delete has no bytes to come without, and neither has
+        // the entry of a write that was refused
         let gone = (Entry { action: Action::Delete { kind: Kind::Blob }, ..write(1, "c", None).0 }, None);
-        b.tell(3, append(0, 0, vec![gone, write(2, "a", Some("x"))], 0));
-        assert_eq!(b.complete(3, 2, 0), Some(true));
-        b.tell(3, append(2, 1, vec![write(3, "b", None)], 0));
-        assert_eq!((b.complete(3, 3, 0), b.complete(3, 3, 3)), (Some(false), Some(false)));
+        let void = (Entry { action: Action::Refused { kind: Kind::Blob }, ..write(2, "c", None).0 }, None);
+        b.tell(3, append(0, 0, vec![gone, void, write(3, "a", Some("x"))], 0));
+        assert_eq!(b.complete(3, 3, 0), Some(true));
+        b.tell(3, append(3, 1, vec![write(4, "b", None)], 0));
+        assert_eq!((b.complete(3, 4, 0), b.complete(3, 4, 4)), (Some(false), Some(false)));
         b.hand(3);
         // Nor is it with an object missing, or with a piece on its way into
         // the store, where a crash could take it back
-        assert_eq!(b.complete(3, 3, 3), Some(false));
-        b.tell(3, piece("b", 3));
-        assert_eq!((b.missing(3), b.complete(3, 3, 3)), (vec![], Some(false)));
+        assert_eq!(b.complete(3, 4, 4), Some(false));
+        b.tell(3, piece("b", 4));
+        assert_eq!((b.missing(3), b.complete(3, 4, 4)), (vec![], Some(false)));
         b.hand(3);
-        assert_eq!(b.complete(3, 3, 3), Some(true));
+        assert_eq!(b.complete(3, 4, 4), Some(true));
     }
 
     #[test]
@@ -3145,7 +3311,7 @@ mod tests {
         b.run();
         (1..=3).for_each(|node| b.flush(node));
         b.run();
-        b.ask(4, Op::Delete { object: ObjectId { kind: Kind::Blob, name: bytes("a") } });
+        b.ask(4, Op::Delete { object: ObjectId { kind: Kind::Blob, name: bytes("a") }, expect: None });
         assert_eq!((b.log(1).0, b.group(1).lead.as_ref().expect("it leads").bytes), (vec![1, 2, 3, 4], 0));
     }
 
@@ -3185,7 +3351,7 @@ mod tests {
     fn the_keys_of_a_map_are_written_and_read() {
         let mut b = Bench::new();
         let batch = [(bytes("k"), Some(bytes("v"))), (bytes("l"), Some(bytes("w")))];
-        b.ask(1, Op::Batch { name: bytes("m"), batch: batch.into() });
+        b.ask(1, Op::Batch { name: bytes("m"), batch: batch.into(), expect: None, keys: BTreeMap::new() });
         b.run();
         (1..=3).for_each(|node| b.flush(node));
         b.run();
@@ -3199,6 +3365,286 @@ mod tests {
             (rid(2), Ok(Done::Got { values: Some(vec![Some((version, bytes("v"))), None]) })),
             (rid(3), Ok(Done::Keys { keys: Some((first, true)) })),
         ]);
+    }
+
+    fn v(seq: u64) -> Version {
+        Version { epoch: Epoch(1), seq }
+    }
+
+    /// A put of @name that expects this of it.
+    fn expects(name: &str, expect: Expect) -> Op {
+        Op::Put { name: bytes(name), data: bytes("x"), expect: Some(expect) }
+    }
+
+    /// The requests in the primary's log whose writes were refused.
+    fn refusals(b: &mut Bench) -> Vec<u64> {
+        let Answer::Loaded(loaded) = b.store(1, Request::Load) else { panic!("no answer to a load") };
+        let read = Request::ReadLog { after: loaded.base, upto: loaded.end, payloads: false };
+        let Answer::Log(log) = b.store(1, read) else { panic!("no log") };
+        let refused = |(entry, _): &(Entry, Option<Bytes>)| matches!(entry.action, Action::Refused { .. });
+        log.into_iter().filter(refused).map(|(entry, _)| entry.request.number).collect()
+    }
+
+    /// Of the primary: the writes that wait for its store's word, those
+    /// that wait for room, and the bytes that it counts.
+    fn waits(b: &Bench) -> (usize, usize, usize) {
+        let lead = b.group(1).lead.as_ref().expect("it leads");
+        (lead.parked.len(), lead.waiting.len(), lead.bytes)
+    }
+
+    #[test]
+    fn a_write_that_does_not_find_what_it_expects_gets_an_entry_that_changes_nothing() {
+        let mut b = Bench::new();
+        // 3.3: the store says what there is, and the write waits for that
+        b.ask(1, expects("a", Expect::Absent));
+        assert_eq!((b.log(1).0, waits(&b)), (vec![], (1, 0, 1)));
+        b.hand(1);
+        b.settle();
+        assert_eq!((b.log(1), &b.replies), ((vec![1], 1), &vec![(rid(1), written(1, 1))]));
+
+        b.ask(2, expects("a", Expect::Absent));
+        b.hand(1);
+        b.settle();
+        // Every replica has the entry, and applies it
+        assert_eq!((b.log(1), b.log(3), refusals(&mut b)), ((vec![1, 2], 2), (vec![1, 2], 2), vec![2]));
+        assert_eq!(b.replies[1..], [(rid(2), Ok(Done::Refused))]);
+        // 3.7: it is the one answer of the request
+        b.ask(2, expects("a", Expect::Absent));
+        assert_eq!(b.replies[2..], [(rid(2), Ok(Done::Refused))]);
+        let blob = Some((bytes("x"), 1, v(1)));
+        assert_eq!(told(&mut b, 3, read("a")), Some(Ok(Done::Read { blob })));
+    }
+
+    #[test]
+    fn what_a_write_expects_is_held_against_the_entries_that_the_store_has_yet_to_apply() {
+        let mut b = Bench::new();
+        let delete = |expect| Op::Delete { object: blob("a"), expect: Some(expect) };
+        // 3.3: none of these is committed, and the store is asked of none
+        b.ask(1, put("a", "x"));
+        b.ask(2, expects("a", Expect::Absent));
+        b.ask(3, delete(Expect::At { version: v(1) }));
+        b.ask(4, expects("a", Expect::Present));
+        assert_eq!((b.log(1).0, refusals(&mut b), waits(&b).0), (vec![1, 2, 3, 4], vec![2, 4], 0));
+        b.settle();
+
+        // What is applied the store has
+        b.ask(5, expects("a", Expect::Absent));
+        assert_eq!(waits(&b).0, 1);
+        b.hand(1);
+        // A change of part of a blob makes it, and is its version
+        b.ask(6, Op::Write { name: bytes("b"), at: 0, data: bytes("y"), expect: None });
+        b.ask(7, expects("b", Expect::At { version: v(5) }));
+        b.ask(8, expects("b", Expect::At { version: v(6) }));
+        assert_eq!((b.log(1).0, refusals(&mut b), waits(&b).0), (vec![1, 2, 3, 4, 5, 6, 7, 8], vec![2, 4, 7], 0));
+    }
+
+    #[test]
+    fn a_write_that_asked_the_store_is_held_against_what_the_store_has_applied_since() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        // The store says that the blob is there, as it was when it was asked
+        b.ask(2, Op::Delete { object: blob("a"), expect: Some(Expect::Present) });
+        b.ask(3, Op::Delete { object: blob("a"), expect: None });
+        b.settle();
+        assert_eq!((b.log(1), waits(&b).0), ((vec![1, 3], 2), 1));
+        // 3.3: by then a delete has been written, committed and applied
+        b.hand(1);
+        b.settle();
+        assert_eq!((b.log(1).0, refusals(&mut b)), (vec![1, 3, 2], vec![2]));
+        assert_eq!(b.replies[2..], [(rid(2), Ok(Done::Refused))]);
+        // Of what the store has applied, and has answered for, nothing is kept
+        let lead = b.group(1).lead.as_ref().expect("it leads");
+        assert!(lead.changed.is_empty() && lead.changes.is_empty());
+    }
+
+    #[test]
+    fn what_an_entry_changed_is_known_when_the_log_has_dropped_the_entry() {
+        let mut b = Bench::with(short());
+        b.ask(1, expects("a", Expect::At { version: v(1) }));
+        let primary = b.replicas.get_mut(&n(1)).expect("the primary");
+        let (asked, word) = primary.answers.pop_back().expect("the word of the store");
+        // While the write waits for that, the blob is put, and the head of the
+        // log goes with the entry that put it (4.3)
+        b.committed(2);
+        for number in 3..=6 {
+            b.ask(number, put("b", "x"));
+            b.settle();
+        }
+        b.pass(ms(1000));
+        b.hand(1);
+        assert_eq!((b.begins(1), waits(&b).0), (3, 1));
+        b.at(1, |group, now, lease, out| group.answer(now, lease, asked, word, out));
+        b.settle();
+        assert_eq!((b.log(1).0, refusals(&mut b)), (vec![5, 6, 1], vec![]));
+    }
+
+    #[test]
+    fn of_what_two_entries_change_the_second_is_known_when_the_first_is_applied() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.run();
+        (1..=3).for_each(|node| b.flush(node));
+        // The second is written before the primary learns that the first is
+        // committed
+        b.ask(2, put("a", "y"));
+        b.run();
+        assert_eq!((b.group(1).commit(), b.log(1)), (1, (vec![1, 2], 1)));
+        b.ask(3, expects("a", Expect::At { version: v(1) }));
+        b.ask(4, expects("a", Expect::At { version: v(2) }));
+        assert_eq!((b.log(1).0, refusals(&mut b), waits(&b).0), (vec![1, 2, 3, 4], vec![3], 0));
+    }
+
+    #[test]
+    fn a_write_that_waits_for_the_store_has_its_place_among_those_that_are_not_committed() {
+        let mut b = Bench::new();
+        let names = ["a", "b", "c", "d", "e"];
+        (1..=5).for_each(|number| b.ask(number, expects(names[number as usize - 1], Expect::Absent)));
+        assert_eq!((b.log(1).0, waits(&b)), (vec![], (4, 1, 4)));
+        // A request that waits so is not taken twice
+        b.ask(2, expects("b", Expect::Absent));
+        assert_eq!(waits(&b), (4, 1, 4));
+        // It is an entry when the store has answered, whatever came since
+        b.hand(1);
+        assert_eq!((b.log(1).0, waits(&b)), (vec![1, 2, 3, 4], (0, 1, 4)));
+        b.settle();
+        b.hand(1);
+        assert_eq!(b.log(1).0, [1, 2, 3, 4, 5]);
+
+        // Its bytes count as those of an entry do
+        let mut b = Bench::new();
+        b.replicas.get_mut(&n(1)).expect("the primary").group.tuning.bytes = 5;
+        b.ask(1, Op::Put { name: bytes("a"), data: bytes("four"), expect: Some(Expect::Absent) });
+        b.ask(2, expects("b", Expect::Absent));
+        b.ask(3, put("c", "z"));
+        assert_eq!((b.log(1).0, waits(&b)), (vec![], (2, 1, 5)));
+        b.hand(1);
+        assert_eq!((b.log(1).0, waits(&b)), (vec![1, 2], (0, 1, 5)));
+        b.settle();
+        assert_eq!((b.log(1).0, waits(&b)), (vec![1, 2, 3], (0, 0, 1)));
+    }
+
+    #[test]
+    fn a_write_that_waits_for_the_store_waits_with_the_others_when_the_epoch_changes() {
+        let mut b = Bench::new();
+        b.replicas.get_mut(&n(1)).expect("the primary").group.tuning.window = 1;
+        b.ask(1, expects("a", Expect::Absent));
+        b.ask(2, put("b", "x"));
+        (1..=3).for_each(|node| b.at(node, |group, now, _, out| group.configure(now, config(2), out)));
+        // It is the first of them,
+        assert_eq!(waits(&b), (0, 2, 0));
+        b.pass(ms(0));
+        assert_eq!(waits(&b), (1, 1, 1));
+        // and the store is asked again: what it said in the epoch before is
+        // dropped
+        b.hand(1);
+        b.settle();
+        b.settle();
+        assert_eq!(b.log(1).0, [1, 2]);
+        assert_eq!(b.replies, [(rid(1), written(2, 1)), (rid(2), written(2, 2))]);
+
+        // A primary that is one no more tells both to come again
+        b.ask(3, expects("c", Expect::Absent));
+        b.ask(4, put("d", "x"));
+        let other = Config { primary: Some(start(2)), ..config(3) };
+        b.at(1, |group, now, _, out| group.configure(now, other, out));
+        assert_eq!(b.replies[2..], [(rid(3), Err(Error::Busy)), (rid(4), Err(Error::Busy))]);
+        b.hand(1);
+        assert_eq!((b.log(1).0, b.replies.len()), (vec![1, 2], 4));
+    }
+
+    #[test]
+    fn a_write_that_waited_for_the_store_is_turned_away_as_one_that_comes_then() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        let (held, min) = (b.lease, b.replies.len());
+        // P1: the lease has run out,
+        b.ask(2, expects("a", Expect::Present));
+        b.lease = b.now;
+        b.hand(1);
+        b.lease = held;
+        // 3.5: too few members are up,
+        b.ask(3, expects("a", Expect::Present));
+        b.at(1, |group, now, _, out| group.configure(now, Config { down: [n(2), n(3)].into(), ..config(1) }, out));
+        b.hand(1);
+        b.at(1, |group, now, _, out| group.configure(now, config(1), out));
+        // the primary is to let the group go,
+        b.ask(4, expects("a", Expect::Present));
+        b.at(1, |group, now, _, out| group.configure(now, Config { leave: true, ..config(1) }, out));
+        b.hand(1);
+        b.at(1, |group, now, _, out| group.configure(now, config(1), out));
+        // G9: or the blob that it changes part of is whole no more
+        b.ask(5, Op::Write { name: bytes("a"), at: 0, data: bytes("y"), expect: Some(Expect::Present) });
+        b.lose(1, "a");
+        b.hand(1);
+        let told = [Error::Busy, Error::BelowMinimum, Error::Busy, Error::Busy];
+        assert_eq!(b.replies[min..], [2, 3, 4, 5].map(|number| (rid(number), Err(told[number as usize - 2]))));
+        assert_eq!((b.log(1).0, waits(&b)), (vec![1], (0, 0, 0)));
+    }
+
+    #[test]
+    fn a_write_that_waits_for_room_has_that_of_one_that_the_store_cannot_answer() {
+        let mut b = Bench::new();
+        b.replicas.get_mut(&n(1)).expect("the primary").group.tuning.window = 1;
+        b.ask(1, put("a", "x"));
+        b.settle();
+        b.lose(1, "a");
+        b.ask(2, expects("a", Expect::Present));
+        b.ask(3, put("b", "x"));
+        assert_eq!((b.log(1).0, waits(&b)), (vec![1], (1, 1, 1)));
+        b.hand(1);
+        assert_eq!((b.log(1).0, waits(&b)), (vec![1, 3], (0, 0, 1)));
+        assert_eq!(b.replies.last(), Some(&(rid(2), Err(Error::Busy))));
+    }
+
+    #[test]
+    fn a_write_expects_nothing_of_an_object_that_is_not_whole_here() {
+        let mut b = Bench::new();
+        b.ask(1, put("a", "x"));
+        b.settle();
+        (1..=3).for_each(|node| b.lose(node, "a"));
+        // The store cannot say what there is: until the blob is fetched,
+        assert_eq!(told(&mut b, 2, expects("a", Expect::Present)), Some(Err(Error::Busy)));
+        talk(&mut b);
+        // or, with none to fetch it from, for good (4.6)
+        assert_eq!(told(&mut b, 3, expects("a", Expect::Present)), Some(Err(Error::Unfound)));
+        // What a put leaves, the entries say
+        b.ask(4, put("a", "z"));
+        b.ask(5, expects("a", Expect::Present));
+        assert_eq!((b.log(1).0, refusals(&mut b), waits(&b).0), (vec![1, 4, 5], vec![], 0));
+    }
+
+    #[test]
+    fn a_batch_is_held_against_the_keys_that_it_expects_something_of() {
+        let mut b = Bench::new();
+        let batch = |pairs: &[(&str, Option<&str>)], expect: Option<Expect>, keys: &[(&str, Expect)]| Op::Batch {
+            name: bytes("m"),
+            batch: pairs.iter().map(|(key, value)| (bytes(key), value.map(bytes))).collect(),
+            expect,
+            keys: keys.iter().map(|(key, expect)| (bytes(key), *expect)).collect(),
+        };
+        b.ask(1, batch(&[("k", Some("1")), ("p", Some("1"))], None, &[]));
+        b.settle();
+        // What is applied the store has, key by key
+        b.ask(2, batch(&[("l", Some("2"))], None, &[("k", Expect::At { version: v(1) }), ("j", Expect::Absent)]));
+        assert_eq!(waits(&b).0, 1);
+        b.hand(1);
+        // 3.3: what the entries since have set and deleted is known,
+        b.ask(3, batch(&[("k", None)], None, &[("l", Expect::At { version: v(2) })]));
+        b.ask(4, batch(&[("x", Some("y"))], None, &[("k", Expect::Present)]));
+        // and so is that one thing is not as expected, whatever the rest is
+        b.ask(5, batch(&[], Some(Expect::Absent), &[("u", Expect::Present)]));
+        assert_eq!((b.log(1).0, refusals(&mut b), waits(&b).0), (vec![1, 2, 3, 4, 5], vec![4, 5], 0));
+        b.settle();
+
+        // The keys of a map that was deleted are gone, but for those that a
+        // batch has set since
+        b.ask(6, batch(&[("z", Some("1"))], None, &[]));
+        b.ask(7, Op::Delete { object: ObjectId { kind: Kind::Map, name: bytes("m") }, expect: None });
+        b.ask(8, batch(&[("l", Some("3"))], None, &[("z", Expect::Absent), ("p", Expect::Absent)]));
+        b.ask(9, batch(&[], Some(Expect::At { version: v(8) }), &[("l", Expect::At { version: v(8) })]));
+        assert_eq!((b.log(1).0, refusals(&mut b), waits(&b).0), ((1..=9).collect(), vec![4, 5], 0));
     }
 
     #[test]
@@ -3312,7 +3758,7 @@ mod tests {
         b.restart(2, config(1));
         let g = b.group(2);
         assert_eq!((g.end(), g.durable(), g.commit(), g.matched), (2, 2, 1, 0));
-        assert_eq!(g.requests, BTreeMap::from([(rid(1), 1), (rid(2), 2)]));
+        assert_eq!(g.requests, BTreeMap::from([(rid(1), (1, false)), (rid(2), (2, false))]));
 
         // It joins where the primary sends from, and acknowledges what it
         // had: the store counts its changes from the start of the node

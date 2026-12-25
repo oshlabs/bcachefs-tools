@@ -478,7 +478,7 @@ mod tests {
     }
 
     fn put(name: &str, data: &str) -> Op {
-        Op::Put { name: bytes(name), data: bytes(data) }
+        Op::Put { name: bytes(name), data: bytes(data), expect: None }
     }
 
     /// Names whose objects are in group @index of a pool of two.

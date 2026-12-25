@@ -59,16 +59,42 @@ pub enum Action {
     Delete { kind: Kind },
     /// Sets and deletes keys of a map, all or none. Makes it.
     Batch,
+    /// Nothing: the write did not find what it expected
+    /// (doc/cluster/protocol.md, 3.3).
+    Refused { kind: Kind },
 }
 
-wire_sum!(Action { Put = 1 {}, Write = 2 { at }, Delete = 3 { kind }, Batch = 4 {} });
+wire_sum!(Action { Put = 1 {}, Write = 2 { at }, Delete = 3 { kind }, Batch = 4 {}, Refused = 5 { kind } });
 
 impl Action {
     pub fn kind(&self) -> Kind {
         match self {
             Action::Put | Action::Write { .. } => Kind::Blob,
-            Action::Delete { kind } => *kind,
+            Action::Delete { kind } | Action::Refused { kind } => *kind,
             Action::Batch => Kind::Map,
+        }
+    }
+}
+
+/// What a write expects of its object, or of a key of a map, as the writes
+/// before it leave it. If it is not so, the write changes nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Expect {
+    Absent,
+    Present,
+    /// It is there, and this is the write that changed it last.
+    At { version: Version },
+}
+
+wire_sum!(Expect { Absent = 1 {}, Present = 2 {}, At = 3 { version } });
+
+impl Expect {
+    /// Whether it is so of what is at version @is, or with none is not there.
+    pub fn holds(&self, is: Option<Version>) -> bool {
+        match self {
+            Expect::Absent => is.is_none(),
+            Expect::Present => is.is_some(),
+            Expect::At { version } => is == Some(*version),
         }
     }
 }
@@ -80,13 +106,15 @@ pub type Batch = BTreeMap<Bytes, Option<Bytes>>;
 pub type Keys = BTreeMap<Bytes, (Version, Bytes)>;
 
 /// What a client asks of an object (doc/cluster/architecture.md, Data
-/// model): the four writes, and the four reads.
+/// model): the four writes, and the four reads. A write may say what it
+/// expects of its object, and a batch of keys of its map as well: of those
+/// that it changes, or of others.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Op {
-    Put { name: Bytes, data: Bytes },
-    Write { name: Bytes, at: u64, data: Bytes },
-    Delete { object: ObjectId },
-    Batch { name: Bytes, batch: Batch },
+    Put { name: Bytes, data: Bytes, expect: Option<Expect> },
+    Write { name: Bytes, at: u64, data: Bytes, expect: Option<Expect> },
+    Delete { object: ObjectId, expect: Option<Expect> },
+    Batch { name: Bytes, batch: Batch, expect: Option<Expect>, keys: BTreeMap<Bytes, Expect> },
     /// The bytes of a blob from @at on, @len at most.
     Read { name: Bytes, at: u64, len: u64 },
     Stat { object: ObjectId },
@@ -96,10 +124,10 @@ pub enum Op {
 }
 
 wire_sum!(Op {
-    Put    = 1 { name, data },
-    Write  = 2 { name, at, data },
-    Delete = 3 { object },
-    Batch  = 4 { name, batch },
+    Put    = 1 { name, data, expect },
+    Write  = 2 { name, at, data, expect },
+    Delete = 3 { object, expect },
+    Batch  = 4 { name, batch, expect, keys },
     Read   = 5 { name, at, len },
     Stat   = 6 { object },
     Get    = 7 { name, keys },
@@ -111,7 +139,7 @@ impl Op {
         let (kind, name) = match self {
             Op::Put { name, .. } | Op::Write { name, .. } | Op::Read { name, .. } => (Kind::Blob, name),
             Op::Batch { name, .. } | Op::Get { name, .. } | Op::Scan { name, .. } => (Kind::Map, name),
-            Op::Delete { object } | Op::Stat { object } => return object.clone(),
+            Op::Delete { object, .. } | Op::Stat { object } => return object.clone(),
         };
         ObjectId { kind, name: name.clone() }
     }
@@ -123,6 +151,8 @@ impl Op {
 pub enum Done {
     /// The entry of the write: the object is at this version from it on.
     Written { version: Version },
+    /// The write did not find what it expected, and changed nothing.
+    Refused,
     /// The bytes, and the blob's size and version.
     Read { blob: Option<(Bytes, u64, Version)> },
     /// The version, and the size: the bytes of a blob, the keys of a map.
@@ -139,6 +169,7 @@ wire_sum!(Done {
     Stat    = 3 { object },
     Got     = 4 { values },
     Keys    = 5 { keys },
+    Refused = 6 {},
 });
 
 /// Why an operation was not carried out. A write that is told so may be
@@ -174,7 +205,8 @@ pub struct Limits {
     pub batch:   usize,
     /// and a key with its value.
     pub pair:    usize,
-    /// How many keys a get or a scan takes away.
+    /// How many keys a get or a scan takes away, and a batch expects
+    /// something of.
     pub keys:    usize,
 }
 
@@ -193,9 +225,10 @@ impl Limits {
                 data.0.len() <= self.payload && at.checked_add(data.0.len() as u64).is_some_and(|end| end <= self.blob)
             }
             Op::Delete { .. } | Op::Stat { .. } => true,
-            Op::Batch { batch, .. } => {
+            Op::Batch { batch, keys, .. } => {
                 let pairs = batch.iter().all(|(key, value)| pair(key, value.as_ref().map_or(0, |v| v.0.len())));
-                pairs && wire::encode(batch, wire::VERSION).len() <= self.batch
+                let expected = keys.len() <= self.keys && keys.keys().all(|key| pair(key, 0));
+                pairs && expected && wire::encode(batch, wire::VERSION).len() <= self.batch
             }
             Op::Read { len, .. } => *len <= self.payload as u64,
             Op::Get { keys, .. } => keys.len() <= self.keys && keys.iter().all(|key| pair(key, 0)),
@@ -356,6 +389,16 @@ mod tests {
         let kinds = [Action::Put, Action::Write { at: 0 }, Action::Batch].map(|a| a.kind());
         assert_eq!(kinds, [Kind::Blob, Kind::Blob, Kind::Map]);
         assert_eq!([Kind::Blob, Kind::Map].map(|kind| Action::Delete { kind }.kind()), [Kind::Blob, Kind::Map]);
+        assert_eq!([Kind::Blob, Kind::Map].map(|kind| Action::Refused { kind }.kind()), [Kind::Blob, Kind::Map]);
+    }
+
+    #[test]
+    fn what_a_write_expects_is_held_against_a_version_or_none() {
+        let (v, other) = (Version { epoch: Epoch(3), seq: 9 }, Version { epoch: Epoch(3), seq: 8 });
+        let holds = |expect: Expect| [None, Some(v), Some(other)].map(|is| expect.holds(is));
+        assert_eq!(holds(Expect::Absent), [true, false, false]);
+        assert_eq!(holds(Expect::Present), [false, true, true]);
+        assert_eq!(holds(Expect::At { version: v }), [false, true, false]);
     }
 
     fn b(s: &str) -> Bytes {
@@ -366,18 +409,18 @@ mod tests {
     fn an_operation_is_on_one_object() {
         let (blob, map) = (object(Kind::Blob, b"a"), object(Kind::Map, b"a"));
         let on_blob = [
-            Op::Put { name: b("a"), data: b("x") },
-            Op::Write { name: b("a"), at: 1, data: b("x") },
+            Op::Put { name: b("a"), data: b("x"), expect: None },
+            Op::Write { name: b("a"), at: 1, data: b("x"), expect: None },
             Op::Read { name: b("a"), at: 0, len: 1 },
-            Op::Delete { object: blob.clone() },
+            Op::Delete { object: blob.clone(), expect: None },
             Op::Stat { object: blob.clone() },
         ];
         assert!(on_blob.iter().all(|op| op.object() == blob));
         let on_map = [
-            Op::Batch { name: b("a"), batch: Batch::new() },
+            Op::Batch { name: b("a"), batch: Batch::new(), expect: None, keys: BTreeMap::new() },
             Op::Get { name: b("a"), keys: vec![] },
             Op::Scan { name: b("a"), from: b(""), to: None, limit: 1 },
-            Op::Delete { object: map.clone() },
+            Op::Delete { object: map.clone(), expect: None },
             Op::Stat { object: map.clone() },
         ];
         assert!(on_map.iter().all(|op| op.object() == map));
@@ -391,11 +434,13 @@ mod tests {
             }
         }
         let version = Version { epoch: Epoch(3), seq: 9 };
+        let batch = Batch::from([(b("k"), Some(b("v"))), (b("l"), None)]);
+        let keys = BTreeMap::from([(b("k"), Expect::Absent), (b("j"), Expect::At { version })]);
         crosses([
-            Op::Put { name: b("a"), data: b("x") },
-            Op::Write { name: b("a"), at: 7, data: b("x") },
-            Op::Delete { object: object(Kind::Map, b"m") },
-            Op::Batch { name: b("m"), batch: Batch::from([(b("k"), Some(b("v"))), (b("l"), None)]) },
+            Op::Put { name: b("a"), data: b("x"), expect: None },
+            Op::Write { name: b("a"), at: 7, data: b("x"), expect: Some(Expect::Present) },
+            Op::Delete { object: object(Kind::Map, b"m"), expect: Some(Expect::At { version }) },
+            Op::Batch { name: b("m"), batch, expect: Some(Expect::Absent), keys },
             Op::Read { name: b("a"), at: 1, len: 2 },
             Op::Stat { object: object(Kind::Blob, b"a") },
             Op::Get { name: b("m"), keys: vec![b("k"), b("l")] },
@@ -408,8 +453,10 @@ mod tests {
             Done::Stat { object: Some((version, 4)) },
             Done::Got { values: Some(vec![Some((version, b("v"))), None]) },
             Done::Keys { keys: Some((Keys::from([(b("k"), (version, b("v")))]), true)) },
+            Done::Refused,
         ]);
         crosses([Error::NotPrimary { epoch: Epoch(4) }, Error::Busy, Error::BelowMinimum, Error::TooLarge]);
+        crosses([Action::Put, Action::Write { at: 7 }, Action::Batch, Action::Refused { kind: Kind::Map }]);
     }
 
     #[test]
@@ -417,30 +464,38 @@ mod tests {
         let limits = Limits { name: 3, payload: 4, blob: 10, batch: 1 << 10, pair: 6, keys: 2 };
         let allow = |op: Op| limits.allow(&op);
 
-        assert!(allow(Op::Delete { object: object(Kind::Blob, b"abc") }));
-        assert!(!allow(Op::Delete { object: object(Kind::Blob, b"abcd") }));
+        assert!(allow(Op::Delete { object: object(Kind::Blob, b"abc"), expect: None }));
+        assert!(!allow(Op::Delete { object: object(Kind::Blob, b"abcd"), expect: None }));
         assert!(!allow(Op::Stat { object: object(Kind::Map, b"abcd") }));
 
-        assert!(allow(Op::Put { name: b("a"), data: b("1234") }));
-        assert!(!allow(Op::Put { name: b("a"), data: b("12345") }));
-        assert!(!allow(Op::Put { name: b("abcd"), data: b("1") }));
+        let put = |name: &str, data: &str| Op::Put { name: b(name), data: b(data), expect: None };
+        assert!(allow(put("a", "1234")));
+        assert!(!allow(put("a", "12345")));
+        assert!(!allow(put("abcd", "1")));
 
         // A write of a part ends within what a blob may be
-        assert!(allow(Op::Write { name: b("a"), at: 6, data: b("1234") }));
-        assert!(!allow(Op::Write { name: b("a"), at: 7, data: b("1234") }));
-        assert!(!allow(Op::Write { name: b("a"), at: 0, data: b("12345") }));
-        assert!(!allow(Op::Write { name: b("a"), at: u64::MAX, data: b("1") }));
+        let write = |at: u64, data: &str| Op::Write { name: b("a"), at, data: b(data), expect: None };
+        assert!(allow(write(6, "1234")));
+        assert!(!allow(write(7, "1234")));
+        assert!(!allow(write(0, "12345")));
+        assert!(!allow(write(u64::MAX, "1")));
 
         assert!(allow(Op::Read { name: b("a"), at: 99, len: 4 }));
         assert!(!allow(Op::Read { name: b("a"), at: 0, len: 5 }));
 
-        let batch = |pairs: &[(&str, Option<&str>)]| {
-            Op::Batch { name: b("m"), batch: pairs.iter().map(|(key, value)| (b(key), value.map(b))).collect() }
+        let expects = |keys: &[&str]| keys.iter().map(|key| (b(key), Expect::Present)).collect();
+        let batch = |pairs: &[(&str, Option<&str>)], keys: &[&str]| {
+            let batch = pairs.iter().map(|(key, value)| (b(key), value.map(b))).collect();
+            Op::Batch { name: b("m"), batch, expect: None, keys: expects(keys) }
         };
-        assert!(allow(batch(&[("key", Some("val")), ("keykey", None)])));
-        assert!(!allow(batch(&[("key", Some("val")), ("key2", Some("val"))])));
-        assert!(!allow(batch(&[("keykeyk", None)])));
-        let pairs = batch(&[("k1", Some("v")), ("k2", Some("v")), ("k3", None)]);
+        assert!(allow(batch(&[("key", Some("val")), ("keykey", None)], &[])));
+        assert!(!allow(batch(&[("key", Some("val")), ("key2", Some("val"))], &[])));
+        assert!(!allow(batch(&[("keykeyk", None)], &[])));
+        // Of as many keys as a read takes away, it may expect something
+        assert!(allow(batch(&[], &["keykey", "l"])));
+        assert!(!allow(batch(&[], &["k", "l", "m"])));
+        assert!(!allow(batch(&[], &["keykeyk"])));
+        let pairs = batch(&[("k1", Some("v")), ("k2", Some("v")), ("k3", None)], &[]);
         let Op::Batch { batch: packed, .. } = &pairs else { unreachable!() };
         let size = encode(packed, VERSION).len();
         assert!(Limits { batch: size, ..limits }.allow(&pairs));
