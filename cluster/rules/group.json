@@ -603,8 +603,18 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "self.listed.iter().filter(|object| !self.fetches.contains_key(*object) && !self.resting.contains_key(*object))",
-          "self.listed.iter().filter(|object| !self.resting.contains_key(*object))"
+          "self.listed.keys().filter(|object| !self.fetches.contains_key(*object) && !self.resting.contains_key(*object))",
+          "self.listed.keys().filter(|object| !self.resting.contains_key(*object))"
+        ]
+      ]
+    },
+    {
+      "name": "a replica asks for every piece from the start of its object",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "from: self.listed[&object].clone() }));",
+          "from: Place::start(object.kind) }));"
         ]
       ]
     },
@@ -643,8 +653,28 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                if known {\n                    let asked = self.ask(store::Request::Fetch { object: object.clone() }, out);",
-          "                {\n                    let asked = self.ask(store::Request::Fetch { object: object.clone() }, out);"
+          "                if known && at.kind() == object.kind {",
+          "                if at.kind() == object.kind {"
+        ]
+      ]
+    },
+    {
+      "name": "a replica asks its store for a piece from a place of the other kind",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                if known && at.kind() == object.kind {",
+          "                if known {"
+        ]
+      ]
+    },
+    {
+      "name": "a replica gives all of an object at once",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    let limit = self.tuning.piece;",
+          "                    let limit = u32::MAX;"
         ]
       ]
     },
@@ -669,12 +699,22 @@
       ]
     },
     {
+      "name": "a piece is taken that does not begin where the object is asked for",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    Ok((_, piece)) if self.listed.get(&object) != Some(&piece.from) => {}\n",
+          ""
+        ]
+      ]
+    },
+    {
       "name": "the store is handed a piece before the log is applied as far as the piece is of",
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "            self.apply_to(as_of, out);\n            let Some(Fetch::Came(round, _, content))",
-          "            let Some(Fetch::Came(round, _, content))"
+          "            self.apply_to(as_of, out);\n            let Some(Fetch::Came(round, _, piece))",
+          "            let Some(Fetch::Came(round, _, piece))"
         ]
       ]
     },
@@ -705,6 +745,36 @@
         [
           "            self.apply(self.commit, out);\n            return self.fetch(now, out);",
           "            self.apply(self.commit, out);\n            return;"
+        ]
+      ]
+    },
+    {
+      "name": "a replica asks again for the piece that its store has taken",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    self.listed.insert(object.clone(), next);\n                    self.ask_of(now, object, Round { again: false, ..round }, out);",
+          "                    self.ask_of(now, object, Round { again: false, ..round }, out);"
+        ]
+      ]
+    },
+    {
+      "name": "the next piece is asked of the first replica, not of the one that gave the last",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    self.listed.insert(object.clone(), next);\n                    self.ask_of(now, object, Round { again: false, ..round }, out);",
+          "                    self.listed.insert(object.clone(), next);"
+        ]
+      ]
+    },
+    {
+      "name": "a replica that was asked once more for one piece is not for the next",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "self.ask_of(now, object, Round { again: false, ..round }, out);",
+          "self.ask_of(now, object, round, out);"
         ]
       ]
     },
@@ -1629,8 +1699,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "self.listed.iter().filter(|object| !self.fetches.contains_key(*object) && !self.resting.contains_key(*object))",
-          "self.listed.iter().filter(|object| !self.fetches.contains_key(*object))"
+          "self.listed.keys().filter(|object| !self.fetches.contains_key(*object) && !self.resting.contains_key(*object))",
+          "self.listed.keys().filter(|object| !self.fetches.contains_key(*object))"
         ]
       ]
     },
@@ -1729,8 +1799,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                if known {\n                    let asked = self.ask(store::Request::Fetch { object: object.clone() }, out);",
-          "                if known && self.lead.is_some() {\n                    let asked = self.ask(store::Request::Fetch { object: object.clone() }, out);"
+          "                if known && at.kind() == object.kind {",
+          "                if known && self.lead.is_some() && at.kind() == object.kind {"
         ]
       ]
     },
@@ -1859,8 +1929,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                if round.again {\n                    self.follow(now, object, round, false, out);\n                } else {\n                    self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));",
-          "                if true {\n                    self.follow(now, object, round, false, out);\n                } else {\n                    self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));"
+          "                    if round.again {\n                        self.follow(now, object, round, false, out);",
+          "                    if true {\n                        self.follow(now, object, round, false, out);"
         ]
       ]
     },
@@ -1869,8 +1939,18 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "                if round.again {\n                    self.follow(now, object, round, false, out);\n                } else {\n                    self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));",
-          "                if round.again {\n                    self.follow(now, object, round, true, out);\n                } else {\n                    self.fetches.insert(object, Fetch::Asked(round, now + self.tuning.resend));"
+          "                    if round.again {\n                        self.follow(now, object, round, false, out);",
+          "                    if round.again {\n                        self.follow(now, object, round, true, out);"
+        ]
+      ]
+    },
+    {
+      "name": "a replica asks on from where its store took no piece",
+      "file": "cluster/core/group.rs",
+      "edits": [
+        [
+          "                    self.listed.insert(object.clone(), Place::start(object.kind));\n                    if round.again {",
+          "                    if round.again {"
         ]
       ]
     },
@@ -1959,8 +2039,8 @@
       "file": "cluster/core/group.rs",
       "edits": [
         [
-          "        self.listed.contains(&blob).then(|| self.lacks(&blob))",
-          "        self.listed.contains(&blob).then_some(Error::Busy)"
+          "        self.listed.contains_key(&blob).then(|| self.lacks(&blob))",
+          "        self.listed.contains_key(&blob).then_some(Error::Busy)"
         ]
       ]
     },

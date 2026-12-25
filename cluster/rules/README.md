@@ -53,9 +53,9 @@ in the tree that is worked in.
 |---|---|
 | authority.json | 76 |
 | client.json | 15 |
-| group.json | 215 |
+| group.json | 223 |
 | map.json | 65 |
-| model.json | 48 |
+| model.json | 67 |
 | node.json | 47 |
 | placement.json | 31 |
 | raft.json | 23 |

@@ -37,8 +37,28 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "        if self.missing.insert(name.clone(), x).is_none() {",
-          "        if !self.missing.contains_key(&name) && self.missing.insert(name.clone(), x).is_none() {"
+          "            Some(lack) => lack.x = x,\n            None => self.lost(id, name, x, events),",
+          "            Some(_) => {}\n            None => self.lost(id, name, x, events),"
+        ]
+      ]
+    },
+    {
+      "name": "a write to a blob that is being filled leaves nothing filled",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                self.passed(id, name, seq, events);\n            }\n            // What is not whole takes the keys",
+          "                self.lost(id, name, seq, events);\n            }\n            // What is not whole takes the keys"
+        ]
+      ]
+    },
+    {
+      "name": "a write to a blob that is being filled does not change what is filled",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                    data[at..end].copy_from_slice(&bytes.0[..end - at]);",
+          "                    let _ = (at, end, &bytes);"
         ]
       ]
     },
@@ -59,6 +79,26 @@
         [
           "            (Action::Batch, Some(bytes)) => {",
           "            (Action::Batch, Some(bytes)) if whole => {"
+        ]
+      ]
+    },
+    {
+      "name": "a batch leaves nothing filled of its map",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                if !whole {\n                    self.passed(id, name, seq, events);\n                }",
+          "                if !whole {\n                    self.lost(id, name, seq, events);\n                }"
+        ]
+      ]
+    },
+    {
+      "name": "what is filled of an object stays when it is lost again",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        if self.missing.insert(name.clone(), Lack { x, fill: None }).is_none() {\n            events.push(Event::Whole(id, name.1, false));\n        }",
+          "        match self.missing.get_mut(&name) {\n            Some(lack) => lack.x = x,\n            None => {\n                self.missing.insert(name.clone(), Lack { x, fill: None });\n                events.push(Event::Whole(id, name.1, false));\n            }\n        }"
         ]
       ]
     },
@@ -97,8 +137,8 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "                map.0 = version;",
-          ""
+          "                map.0 = version;\n                if !whole {",
+          "                if !whole {"
         ]
       ]
     },
@@ -137,8 +177,8 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "        if self.missing.get(&name).is_none_or(|x| as_of < *x) {",
-          "        if self.missing.get(&name).is_some_and(|x| as_of < *x) {"
+          "        if !self.missing.get(&name).is_some_and(taken) {",
+          "        if self.missing.get(&name).is_some_and(|lack| !taken(lack)) {"
         ]
       ]
     },
@@ -147,8 +187,8 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "        if self.missing.get(&name).is_none_or(|x| as_of < *x) {",
-          "        if self.missing.get(&name).is_none() {"
+          "let taken = |lack: &Lack| lack.x <= as_of && (first || lack.fill.as_ref() == Some(&piece.from));",
+          "let taken = |lack: &Lack| first || lack.fill.as_ref() == Some(&piece.from);"
         ]
       ]
     },
@@ -157,8 +197,88 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "        self.found(id, name, events);\n        true",
-          "        true"
+          "            None => self.found(id, name, events),\n        }\n        true",
+          "            None => {}\n        }\n        true"
+        ]
+      ]
+    },
+    {
+      "name": "a piece is taken wherever it begins",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "lack.x <= as_of && (first || lack.fill.as_ref() == Some(&piece.from))",
+          "lack.x <= as_of"
+        ]
+      ]
+    },
+    {
+      "name": "a piece that is taken does not move where the next is to begin",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "Some(next) => self.missing.get_mut(&name).expect(\"it is listed\").fill = Some(next),",
+          "Some(_) => {}"
+        ]
+      ]
+    },
+    {
+      "name": "the first piece of a blob is added to what the replica held",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "            (Content::Blob(Some((version, bytes))), _) if first => {",
+          "            (Content::Blob(Some((version, bytes))), _) if first && !self.held.contains_key(&name) => {"
+        ]
+      ]
+    },
+    {
+      "name": "a later piece of a blob takes the place of what was filled",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                data.extend(bytes.0);\n                *held = version;",
+          "                *data = bytes.0;\n                *held = version;"
+        ]
+      ]
+    },
+    {
+      "name": "a later piece does not give its blob its version",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                data.extend(bytes.0);\n                *held = version;",
+          "                data.extend(bytes.0);\n                let _ = (held, version);"
+        ]
+      ]
+    },
+    {
+      "name": "a piece of a map leaves the keys that the map held from there on",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                held.retain(|key, _| *key < from);\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "a piece of a map takes away the keys before it",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "held.retain(|key, _| *key < from);",
+          "held.clear();"
+        ]
+      ]
+    },
+    {
+      "name": "a piece does not give its map its version",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "                held.extend(keys);\n                map.0 = version;",
+          "                held.extend(keys);"
         ]
       ]
     },
@@ -167,8 +287,18 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "                self.missing.values_mut().for_each(|x| *x = base);",
-          ""
+          "self.missing.values_mut().for_each(|lack| *lack = Lack { x: base, fill: None });",
+          "self.missing.values_mut().for_each(|lack| lack.fill = None);"
+        ]
+      ]
+    },
+    {
+      "name": "what is filled of an object stays when its log begins again",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "self.missing.values_mut().for_each(|lack| *lack = Lack { x: base, fill: None });",
+          "self.missing.values_mut().for_each(|lack| lack.x = base);"
         ]
       ]
     },
@@ -217,8 +347,58 @@
       "file": "cluster/core/model.rs",
       "edits": [
         [
-          "                (self.applied, content)",
-          "                (self.end(), content)"
+          "                Answer::Fetched(held.map(|held| (self.applied, piece(held, from, limit))))",
+          "                Answer::Fetched(held.map(|held| (self.end(), piece(held, from, limit))))"
+        ]
+      ]
+    },
+    {
+      "name": "a piece of a blob is a byte longer than was asked for",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "let end = data.len().min(at.saturating_add(limit));",
+          "let end = data.len().min(at.saturating_add(limit + 1));"
+        ]
+      ]
+    },
+    {
+      "name": "a piece of a blob does not say that there is more",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "let next = (end < data.len()).then_some(Place::Byte(end as u64));",
+          "let next = (end > data.len()).then_some(Place::Byte(end as u64));"
+        ]
+      ]
+    },
+    {
+      "name": "a piece of a map begins at the first key of the map",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "for (key, held) in keys.range(from.clone()..) {",
+          "for (key, held) in keys.iter() {"
+        ]
+      ]
+    },
+    {
+      "name": "a piece of a map takes a key beyond what was asked for",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "if size > limit && !taken.is_empty() {",
+          "if size > limit + 1 && !taken.is_empty() {"
+        ]
+      ]
+    },
+    {
+      "name": "a piece of a map may be without a key",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "if size > limit && !taken.is_empty() {",
+          "if size > limit {"
         ]
       ]
     },
@@ -259,6 +439,16 @@
         [
           "        let whole = matches!(request, Request::Apply { .. } | Request::Install { .. }) && self.events.len() > told;",
           "        let whole = matches!(request, Request::Apply { .. }) && self.events.len() > told;"
+        ]
+      ]
+    },
+    {
+      "name": "a piece that is not the last of its object waits to be durable",
+      "file": "cluster/core/model.rs",
+      "edits": [
+        [
+          "        let whole = matches!(request, Request::Apply { .. } | Request::Install { .. }) && self.events.len() > told;",
+          "        let whole = matches!(request, Request::Apply { .. }) && self.events.len() > told\n            || matches!(request, Request::Install { .. });"
         ]
       ]
     },
