@@ -122,20 +122,25 @@ seed that fails.
   no step may be left to take for a group whose primary lives, so that
   each is led from where its target has it led; a million seeds have
   passed so. The pools of these runs have four groups at the most, and
-  what placement names for them goes into the map with one command: that
-  the leader keeps what it read from one command to the next, and drops
-  it when something else changes what the targets depend on
-  (protocol.md, 5), is held by the unit tests alone, on a pool of 512
-  groups. Three scenarios are an operator's steps under the same
-  faults, with a rest after each step (`operator.rs`): a cluster grows
-  from one node to three and shrinks back, its three copies placed at
-  every rest as the table in architecture.md has them, and no store
-  leading two groups more than another; of two stores with a witness one
-  goes for good, and the other leads every group without anyone's doing;
-  and of two stores without one, the store that has no vote changes
-  nothing and serves nothing while the other is away. Each has passed
-  a million seeds. In the second the store is lost while nothing else is
-  wrong: two copies are for one fault at a time (protocol.md, 3.5).
+  each start of a node draws how many changes it puts into a command
+  when it leads, from one to four (protocol.md, 9). So what placement
+  names goes into the map at once under one leader and with several
+  commands under another, and about once in three runs something else
+  changes what the targets depend on before the rest is written
+  (protocol.md, 5). A leader that reads the targets anew for every
+  command, or that writes the rest of a reading that is void, is
+  noticed within five thousand seeds; while a command took 256 changes
+  here as well, neither was. Three scenarios are an operator's steps
+  under the same faults, with a rest after each step (`operator.rs`): a
+  cluster grows from one node to three and shrinks back, its three
+  copies placed at every rest as the table in architecture.md has them,
+  and no store leading two groups more than another; of two stores with
+  a witness one goes for good, and the other leads every group without
+  anyone's doing; and of two stores without one, the store that has no
+  vote changes nothing and serves nothing while the other is away. Each
+  has passed a million seeds. In the second the store is lost while
+  nothing else is wrong: two copies are for one fault at a time
+  (protocol.md, 3.5).
   The cores of a group, of a node and of a client run under it too
   (`cluster.rs`): one to three stores, with a witness beside two and
   perhaps beside three, each a node on a store in memory of its own, with
@@ -174,9 +179,11 @@ seed that fails.
   history shows it. Placement takes its steps with the groups themselves:
   a store that it gives a replica fills it as a learner, a store that is
   to keep more copies on its own disks makes them and says so, and a
-  store drops the replica that placement takes from it (5). A node may
-  have three objects under way at a time, fewer than its two replicas ask
-  for, and a primary four reads at its store (3.4). After every event, what
+  store drops the replica that placement takes from it (5). The
+  targets of the two groups go into the map with one command or with
+  two, as the start of the leader has drawn. A node may have three
+  objects under way at a time, fewer than its two replicas ask for,
+  and a primary four reads at its store (3.4). After every event, what
   a primary has committed has to be durable on every member of the in-sync
   set, in its log with the bytes or applied (I12), but for a member whose
   replica the map has taken from it since, and that set no smaller than the
@@ -192,7 +199,7 @@ seed that fails.
   may have taken no change of part of a blob that it is missing, unless it
   lost the blob with the entry in its log or the blob is unfound to it (G9);
   what it took as unfound no other member in sync may hold, unless that
-  one got it as a piece since, which three runs in a million show (4.6);
+  one got it as a piece since, which a few runs in a million show (4.6);
   a client may be told that an object is unfound only if a fault took it
   from a replica; the map may have no more copies of a member than its
   store keeps (5); a node may have no more objects under way than its
