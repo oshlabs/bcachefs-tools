@@ -263,43 +263,33 @@ seed that fails.
   that break no rule and are listed with the reason. Both are in
   `cluster/rules`, which says how they are run, and both are run when a
   phase ends. The simulators are run against the tables too, which shows
-  what they can see. Those of phase 1 noticed more than half of the rules
-  of their cores within five thousand seeds, and the map's most. The
-  authority's does not see stores that are copied or records that are
-  damaged, which it does not make; rules that only cost time; or a wrong
-  choice of voters or of targets, where it asks the code which choice is
-  right. The scenarios see some of those choices, since they say where
-  the copies and the votes are to be. The simulator of the cluster, its
-  scenarios included, noticed 57 of the 100 rules that the group, the
-  node and the client had before a replica that returns was brought up to
-  date. Of the 43 others, 20 only cost time or messages.
-  Twenty stand behind another rule or change nothing that a client can
-  tell: a read passes the lease twice, when it is taken and when it is
-  answered, and a stale read shows only with both checks taken out,
-  within a few hundred seeds then; and no run has a group with fewer
-  members in sync than its pool asks for, so what such a group may not
-  do is left to the unit tests and to the specification. The last three
-  are a fault of a store, which the simulator did not make then, and two
-  rules that need a coincidence which five thousand seeds do not bring.
-  Of the 36 rules that the store in memory had then it noticed those of
-  flush and crash, 6: what a store answers is held against a store of the
-  same code. The rules written since, of the log that is sent from where
-  it joins, of the objects that are fetched, of the promotion, of the
-  short logs, of the backfill, of the drop, of the room that a node has
-  for what it fetches, of the group at rest, of the disks, of the replicas
-  that are asked in turn, of what is unfound, of what a write expects, of
-  the pieces that an object comes in and of the reads at a store, have
-  yet to be run against the simulator. Three of them were tried by hand.
-  A replica that says it is complete while it lacks objects is noticed
-  within a few hundred seeds. A store that answers an apply which makes
-  an object whole before that is durable is not noticed in twenty
-  thousand: the stores of the simulator flush within milliseconds, and a
-  promotion takes longer than that. The unit tests hold that rule, on the
-  side of the store and on the side of the replica. A replica that starts
-  with objects missing and asks for none until it is spoken to is not
-  noticed in twelve thousand either: whatever is said to a replica gives
-  it its turn, and a primary asks a learner at intervals whether it is
-  complete. The unit tests of the node hold that rule.
+  what they can see. When phase 2 ended they noticed 349 of the 670 rules
+  within five thousand seeds: the map's 68 of its 98 and Raft's 21 of its
+  48; the authority's with the operator's scenarios, 51 of the authority's
+  90, 21 of placement's 48 and 9 of the voters' 19; and the cluster's,
+  which also runs all its scenarios over two hundred seeds, 102 of the
+  group's 237, 28 of the node's 49, 7 of the client's 15 and 42 of the
+  store's 66. What they did not notice was sorted rule by rule for the
+  hundred rules that the group, the node and the client had early in phase
+  2, and not again; the kinds are those found then. Rules that only cost
+  time or messages, which no checker measures: most of the rules of
+  handing a lead over are of that kind. Rules that stand behind another: a
+  read passes the lease twice, when it is taken and when it is answered,
+  and a stale read shows only with both checks taken out, within a few
+  hundred seeds then. Rules for a state that no run reaches: no run has a
+  group with fewer members in sync than its pool asks for, so what such a
+  group may not do is left to the unit tests and to the specification.
+  Choices that a simulator asks the code for: the authority's asks it
+  which voters and which targets are right, and the scenarios, which say
+  where the votes and the copies are to be, see some of those. Faults that
+  a simulator does not make: the authority's copies no store and damages
+  no record. A store that does more than it has to, as one that keeps a
+  blob whose disks have died. And rules that need a coincidence which five
+  thousand seeds do not bring: two of Raft's are noticed within twenty
+  thousand, and a replica that starts with objects missing and asks for
+  none until it is spoken to is not noticed in twelve thousand, since
+  whatever is said to a replica gives it its turn, and a primary asks a
+  learner at intervals whether it is complete.
 
 ## 3. The store
 
