@@ -285,7 +285,8 @@ work belongs on one executor, connections included.
 
 ### Layout
 
-Proposed layout:
+Proposed layout. The four directories of `cluster/` from `core` to
+`rules` exist; the other rows are to come.
 
 | Path | Content |
 |---|---|

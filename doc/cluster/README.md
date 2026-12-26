@@ -1,9 +1,11 @@
 # bcachefs cluster: design
 
-**Status: design proposal.** Nothing described here is implemented yet. These
-documents are the first deliverable of the `cluster` branch and exist to be
-argued with. Each section says whether its content is *decided*, *proposed*
-or *open*.
+**Status: a design, built in part.** The protocol exists as code that runs
+in a simulator: the cores of `cluster/core`, checked by `cluster/sim` and
+against the specification in `cluster/spec` (phases 1 and 2 of
+[plan.md](plan.md)). The store in `fs/`, the node daemon and the front ends
+are not implemented yet. These documents exist to be argued with. Each
+section says whether its content is *decided*, *proposed* or *open*.
 
 ## What this is
 

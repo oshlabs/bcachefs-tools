@@ -1,6 +1,8 @@
 # Implementation plan
 
-Status: *proposed*. Phases are ordered, not scheduled.
+Status: phase 1 is done; phase 2 is built and waits for its review; of
+phase 0, the measurements and the test infrastructure wait for phase 3.
+The phases after that are *proposed*. Phases are ordered, not scheduled.
 
 ## Shape
 
@@ -121,6 +123,9 @@ invariants hold over thousands of seeds. Two nodes with a witness fail over
 by themselves. Of two nodes without one, the node that has no vote stops
 when the other is lost, and goes on when it is back.
 
+Done. Each sentence of the exit is a scenario of the simulator, run over a
+million seeds ([verification.md](verification.md#2-deterministic-simulator)).
+
 ## Phase 2: groups and the client
 
 - Objects and their operations; the seam to the store; the model store:
@@ -141,6 +146,14 @@ when the other is lost, and goes on when it is back.
 Exit: linearizable through crashes, partitions and dead disks while the
 cluster grows and shrinks. A disk that dies under single local copies heals
 from peers.
+
+Built, and to be reviewed. The exit is the simulator of the cluster
+([verification.md](verification.md#2-deterministic-simulator)): its random
+runs over a million seeds, and over 100 000 each the scenarios of a cluster
+that grows from one store to three and shrinks under load, and of a disk
+that dies. The traces of the specification were replayed in their fixed
+time and showed no difference; the driver is not in the tree
+(verification.md, section 1).
 
 ## Phase 3: the native store
 
