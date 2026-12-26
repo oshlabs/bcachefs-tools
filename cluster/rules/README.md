@@ -11,7 +11,7 @@ changes that were written by hand, one for a rule.
 [cargo-mutants](https://mutants.rs) changes what can be changed without
 knowing the code: one operator for another, the body of a function for a
 value, a field or a match arm left out. Of the core that is some 2000
-changes, and eleven minutes:
+changes, and thirteen minutes:
 
     cargo mutants --config cluster/rules/mutants.toml \
         -p bcachefs-cluster-core -j 12 -o /tmp/mutants
@@ -19,7 +19,7 @@ changes, and eleven minutes:
 It works on copies of the tree and leaves the tree alone. The run is
 good when it counts no change as missed: its last line names none, and
 `missed.txt` in `/tmp/mutants/mutants.out` is empty. The exit status
-does not tell. Some two dozen changes end in a timeout, because under
+does not tell. Nearly thirty changes end in a timeout, because under
 them a loop does not end or a test runs for too long, and for those the
 tool exits with 3 whether it missed a change or not.
 
@@ -49,48 +49,41 @@ it, and puts them back. Run it in a checkout of its own
 (`git worktree add`): a run that is killed then leaves no broken rule
 in the tree that is worked in.
 
-| Table | Rules |
-|---|---|
-| authority.json | 90 |
-| client.json | 15 |
-| group.json | 237 |
-| map.json | 98 |
-| model.json | 66 |
-| node.json | 49 |
-| placement.json | 48 |
-| raft.json | 48 |
-| voters.json | 19 |
+| Table | Rules | Noticed with `--sim` |
+|---|---|---|
+| authority.json | 90 | 51 |
+| client.json | 15 | 7 |
+| group.json | 237 | 102 |
+| map.json | 98 | 68 |
+| model.json | 66 | 42 |
+| node.json | 49 | 28 |
+| placement.json | 48 | 21 |
+| raft.json | 48 | 21 |
+| voters.json | 19 | 9 |
 
-As of 2026-12-25. The unit tests catch every rule, and that is kept: a
-rule comes with a test that catches it. What a simulator notices is not
-kept, since it measures the simulator rather than sets a bar: of 236
-rules that the simulators were run against before the tables were cut,
-they noticed 140. The voters and the targets are chosen by functions
-that the simulator of the authority asks too, so its runs notice a wrong
-choice only when the cluster then fails to settle; the scenarios, which
-say where the votes and the copies are to be, notice some more.
+As of 2026-12-26, when phase 2 ended. The unit tests catch every rule,
+and that is kept: a rule comes with a test that catches it. What a
+simulator notices is not kept, since it measures the simulator rather
+than sets a bar: 349 of the 670 that day.
+
+The tables of the authority, of placement and of the voters are run
+against the random runs of the authority's simulator and the scenarios
+of the operator, Raft's against its random runs and its scenario, and
+the map's against its random runs. The voters and the targets are
+chosen by functions that the simulator of the authority asks too, so
+its runs notice a wrong choice only when the cluster then fails to
+settle; the scenarios, which say where the votes and the copies are to
+be, notice some more.
 
 The tables of the group, the client, the node and the store in memory
 are run against the simulator of the cluster: its random runs over five
-thousand seeds, and then those and its three scenarios over two hundred.
-It noticed 35 rules of the group, 6 of the client, 16 of the node and 6
-of the store. Of the 43 of the first three that it did not notice,
-nearly half only cost time or messages. Others stand behind a second
-rule: a read passes the lease when it is taken and when it is answered,
-and the simulator notices a stale read only with both checks taken out.
-No run has a group with fewer members in sync than its pool asks for,
-since no member is taken out of one that needs it, so what such a group
-may not do is left to the unit tests. It holds what its stores answer
-against a store of the same code, so of their rules it sees those of
-flush and crash.
-
-Those counts are of the tables as they were before a replica that
-returns was brought up to date: the group had 67 rules then, the node
-21 and the store 36. The rules written since, of the log that is sent
-from where it joins, of the pieces, of the promotion, of the logs that
-are kept short, of the backfill, of the drop and of the room that a
-node has for pieces, have yet to be run against the simulator. That is
-done when the phase ends.
+thousand seeds, and then all its tests over two hundred. Much of what
+it does not notice only costs time or messages. Other rules stand
+behind a second rule: a read passes the lease when it is taken and when
+it is answered, and the simulator notices a stale read only with both
+checks taken out. No run has a group with fewer members in sync than
+its pool asks for, since no member is taken out of one that needs it,
+so what such a group may not do is left to the unit tests.
 
 ## What is left to the tool
 
@@ -122,7 +115,11 @@ no longer finds its place, before it runs anything.
 
 A rule that the script calls "does not build" or "does not end" is a
 fault of the table, not of the tests: the edit is to be one that
-compiles, and that a test can fail on.
+compiles, and that a test can fail on. With `--sim` it can also be the
+machine. Under a broken rule the runs can be slow: two rules, one of
+Raft and one of the group, take four or five minutes to fail when the
+machine does nothing else, and on a busy one more than the ten that the
+script gives a rule. `--timeout` gives it longer.
 
 A commit that changes a file here changes nothing else, so that the
 directory can be left out of a series without a commit of the code

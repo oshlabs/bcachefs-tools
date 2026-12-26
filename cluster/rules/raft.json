@@ -1,6 +1,6 @@
 {
   "test": "cargo test -p bcachefs-cluster-core raft",
-  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim raft::tests::seeds",
+  "sim": "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true SIM_SEEDS=5000 cargo test --release -p bcachefs-cluster-sim raft::tests",
   "rules": [
     {
       "name": "messages do not wait for persists",
